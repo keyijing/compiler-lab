@@ -1,3 +1,5 @@
+use std::fmt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SourcePos {
     pub byte: usize,
@@ -80,99 +82,88 @@ impl TokenKind {
         }
     }
 
-    pub const fn fixed_lexeme(&self) -> Option<&'static str> {
+    pub fn lexeme(&self) -> &str {
         match self {
-            Self::KwConst => Some("const"),
-            Self::KwInt => Some("int"),
-            Self::KwBool => Some("bool"),
-            Self::KwVoid => Some("void"),
-            Self::KwIf => Some("if"),
-            Self::KwElse => Some("else"),
-            Self::KwWhile => Some("while"),
-            Self::KwBreak => Some("break"),
-            Self::KwContinue => Some("continue"),
-            Self::KwReturn => Some("return"),
-            Self::BoolLiteral(true) => Some("true"),
-            Self::BoolLiteral(false) => Some("false"),
-            Self::Plus => Some("+"),
-            Self::Minus => Some("-"),
-            Self::Star => Some("*"),
-            Self::Slash => Some("/"),
-            Self::Percent => Some("%"),
-            Self::Assign => Some("="),
-            Self::Eq => Some("=="),
-            Self::NotEq => Some("!="),
-            Self::Less => Some("<"),
-            Self::LessEq => Some("<="),
-            Self::Greater => Some(">"),
-            Self::GreaterEq => Some(">="),
-            Self::Not => Some("!"),
-            Self::AndAnd => Some("&&"),
-            Self::OrOr => Some("||"),
-            Self::Comma => Some(","),
-            Self::Semicolon => Some(";"),
-            Self::LParen => Some("("),
-            Self::RParen => Some(")"),
-            Self::LBracket => Some("["),
-            Self::RBracket => Some("]"),
-            Self::LBrace => Some("{"),
-            Self::RBrace => Some("}"),
-            Self::Identifier(_) | Self::IntLiteral(_) => None,
+            Self::Identifier(identifier) | Self::IntLiteral(identifier) => identifier,
+            Self::BoolLiteral(true) => "true",
+            Self::BoolLiteral(false) => "false",
+            Self::KwConst => "const",
+            Self::KwInt => "int",
+            Self::KwBool => "bool",
+            Self::KwVoid => "void",
+            Self::KwIf => "if",
+            Self::KwElse => "else",
+            Self::KwWhile => "while",
+            Self::KwBreak => "break",
+            Self::KwContinue => "continue",
+            Self::KwReturn => "return",
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Star => "*",
+            Self::Slash => "/",
+            Self::Percent => "%",
+            Self::Assign => "=",
+            Self::Eq => "==",
+            Self::NotEq => "!=",
+            Self::Less => "<",
+            Self::LessEq => "<=",
+            Self::Greater => ">",
+            Self::GreaterEq => ">=",
+            Self::Not => "!",
+            Self::AndAnd => "&&",
+            Self::OrOr => "||",
+            Self::Comma => ",",
+            Self::Semicolon => ";",
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
+            Self::LBrace => "{",
+            Self::RBrace => "}",
         }
     }
+}
 
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::Identifier(_) => "identifier",
-            Self::IntLiteral(_) => "integer literal",
-            Self::BoolLiteral(_) => "boolean literal",
-            Self::KwConst => "`const`",
-            Self::KwInt => "`int`",
-            Self::KwBool => "`bool`",
-            Self::KwVoid => "`void`",
-            Self::KwIf => "`if`",
-            Self::KwElse => "`else`",
-            Self::KwWhile => "`while`",
-            Self::KwBreak => "`break`",
-            Self::KwContinue => "`continue`",
-            Self::KwReturn => "`return`",
-            Self::Plus => "`+`",
-            Self::Minus => "`-`",
-            Self::Star => "`*`",
-            Self::Slash => "`/`",
-            Self::Percent => "`%`",
-            Self::Assign => "`=`",
-            Self::Eq => "`==`",
-            Self::NotEq => "`!=`",
-            Self::Less => "`<`",
-            Self::LessEq => "`<=`",
-            Self::Greater => "`>`",
-            Self::GreaterEq => "`>=`",
-            Self::Not => "`!`",
-            Self::AndAnd => "`&&`",
-            Self::OrOr => "`||`",
-            Self::Comma => "`,`",
-            Self::Semicolon => "`;`",
-            Self::LParen => "`(`",
-            Self::RParen => "`)`",
-            Self::LBracket => "`[`",
-            Self::RBracket => "`]`",
-            Self::LBrace => "`{`",
-            Self::RBrace => "`}`",
-        }
+impl fmt::Display for SourcePos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.column)
+    }
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.start, self.end)
+    }
+}
+
+impl fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.lexeme())
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} @ {}", self.kind, self.span)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TokenKind;
+    use super::{SourcePos, Span, Token, TokenKind};
 
     #[test]
     fn classify_keywords_and_literals() {
         assert_eq!(TokenKind::from_identifier("int"), TokenKind::KwInt);
         assert_eq!(TokenKind::from_identifier("bool"), TokenKind::KwBool);
-        assert_eq!(TokenKind::from_identifier("true"), TokenKind::BoolLiteral(true));
-        assert_eq!(TokenKind::from_identifier("false"), TokenKind::BoolLiteral(false));
+        assert_eq!(
+            TokenKind::from_identifier("true"),
+            TokenKind::BoolLiteral(true)
+        );
+        assert_eq!(
+            TokenKind::from_identifier("false"),
+            TokenKind::BoolLiteral(false)
+        );
     }
 
     #[test]
@@ -184,8 +175,32 @@ mod tests {
     }
 
     #[test]
-    fn expose_fixed_lexeme_for_punctuation() {
-        assert_eq!(TokenKind::AndAnd.fixed_lexeme(), Some("&&"));
-        assert_eq!(TokenKind::Identifier("x".into()).fixed_lexeme(), None);
+    fn expose_source_lexeme_for_all_tokens() {
+        assert_eq!(TokenKind::Identifier("answer".into()).lexeme(), "answer");
+        assert_eq!(TokenKind::IntLiteral("42".into()).lexeme(), "42");
+        assert_eq!(TokenKind::BoolLiteral(true).lexeme(), "true");
+        assert_eq!(TokenKind::KwWhile.lexeme(), "while");
+        assert_eq!(TokenKind::Semicolon.lexeme(), ";");
+    }
+
+    #[test]
+    fn display_tokens_format() {
+        let token = Token {
+            kind: TokenKind::Identifier("flag".into()),
+            span: Span {
+                start: SourcePos {
+                    byte: 0,
+                    line: 1,
+                    column: 1,
+                },
+                end: SourcePos {
+                    byte: 4,
+                    line: 1,
+                    column: 5,
+                },
+            },
+        };
+
+        assert_eq!(token.to_string(), "flag @ 1:1..1:5");
     }
 }

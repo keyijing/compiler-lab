@@ -23,6 +23,10 @@ Related token definitions:
 
 `src/frontend/token.rs`
 
+Runnable token printing example:
+
+`examples/lexer_tokens.rs`
+
 ## 3. Public Types
 
 ### `LexError`
@@ -45,6 +49,52 @@ Current error kinds:
 ### `Lexer<'src>`
 
 The main lexer type. It owns no source text; it borrows the input string.
+
+### `Token`
+
+Represents one lexed token together with its source span.
+
+Fields:
+
+1. `kind: TokenKind` - the token category and payload.
+2. `span: Span` - the covered source range.
+
+Display behavior:
+
+`Token` prints as `token-kind @ start..end`.
+
+### `TokenKind`
+
+Represents the token category.
+
+Payload-bearing variants keep the original source text or value:
+
+1. `Identifier(String)`
+2. `IntLiteral(String)`
+3. `BoolLiteral(bool)`
+
+Keyword, operator, and delimiter variants are represented by dedicated enum cases.
+
+### `TokenKind::lexeme`
+
+```rust
+let kind = TokenKind::Identifier("answer".into());
+assert_eq!(kind.lexeme(), "answer");
+```
+
+Usage:
+
+Return the source-text form of any token kind.
+
+Examples:
+
+1. `TokenKind::KwIf.lexeme()` returns `"if"`
+2. `TokenKind::Plus.lexeme()` returns `"+"`
+3. `TokenKind::IntLiteral("42".into()).lexeme()` returns `"42"`
+
+Display behavior:
+
+`TokenKind` prints as its lexeme.
 
 ## 4. Public API Usage
 
@@ -86,7 +136,7 @@ Usage:
 let lexer = Lexer::new("a + b");
 for token in lexer {
     let token = token?;
-    println!("{:?}", token.kind);
+    println!("{}", token.kind);
 }
 ```
 
@@ -258,7 +308,7 @@ For input:
 const bool flag = true && false;
 ```
 
-The lexer produces tokens equivalent to:
+The lexer produces tokens whose `TokenKind` values are equivalent to:
 
 ```text
 KwConst
@@ -269,6 +319,25 @@ BoolLiteral(true)
 AndAnd
 BoolLiteral(false)
 Semicolon
+```
+
+If printed through `Display`, the same tokens look like:
+
+```text
+const @ 1:1..1:6
+bool @ 1:7..1:11
+flag @ 1:12..1:16
+= @ 1:17..1:18
+true @ 1:19..1:23
+&& @ 1:24..1:26
+false @ 1:27..1:32
+; @ 1:32..1:33
+```
+
+To run a complete demo:
+
+```bash
+cargo run --example lexer_tokens
 ```
 
 ## 9. Current Notes

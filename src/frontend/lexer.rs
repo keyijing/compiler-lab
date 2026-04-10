@@ -387,7 +387,10 @@ mod tests {
     #[test]
     fn lex_basic_program() {
         let tokens = Lexer::tokenize("const bool flag = true && false;").unwrap();
-        let kinds = tokens.into_iter().map(|token| token.kind).collect::<Vec<_>>();
+        let kinds = tokens
+            .into_iter()
+            .map(|token| token.kind)
+            .collect::<Vec<_>>();
 
         assert_eq!(
             kinds,
@@ -407,7 +410,10 @@ mod tests {
     #[test]
     fn skip_whitespace_and_comments() {
         let tokens = Lexer::tokenize("// line\n/* block */return 0;").unwrap();
-        let kinds = tokens.into_iter().map(|token| token.kind).collect::<Vec<_>>();
+        let kinds = tokens
+            .into_iter()
+            .map(|token| token.kind)
+            .collect::<Vec<_>>();
 
         assert_eq!(
             kinds,
