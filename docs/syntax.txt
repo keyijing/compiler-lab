@@ -2,7 +2,7 @@ CompUnit      ::= (Decl | FuncDef) [CompUnit];
 
 Decl          ::= ConstDecl | VarDecl;
 ConstDecl     ::= "const" BType ConstDef {"," ConstDef} ";";
-BType         ::= "int";
+BType         ::= "int" | "bool";
 ConstDef      ::= IDENT "=" ConstInitVal;
 ConstInitVal  ::= ConstExp;
 VarDecl       ::= BType VarDef {"," VarDef} ";";
@@ -10,14 +10,13 @@ VarDef        ::= IDENT | IDENT "=" InitVal;
 InitVal       ::= Exp;
 
 FuncDef       ::= FuncType IDENT "(" [FuncFParams] ")" Block;
-FuncType      ::= "void" | "int";
+FuncType      ::= "void" | "int" | "bool";
 FuncFParams   ::= FuncFParam {"," FuncFParam};
 FuncFParam    ::= BType IDENT;
 
 Block         ::= "{" {BlockItem} "}";
 BlockItem     ::= Decl | Stmt;
-Stmt          ::= LVal "=" Exp ";"
-                | [Exp] ";"
+Stmt          ::= [Exp] ";"
                 | Block
                 | "if" "(" Exp ")" Stmt ["else" Stmt]
                 | "while" "(" Exp ")" Stmt

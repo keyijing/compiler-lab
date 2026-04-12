@@ -196,7 +196,8 @@ The AST should remain syntax-oriented. Suggested node groups:
 
 1. `CompUnit`, `FuncDef`, `Decl`, `Stmt`, `Expr`.
 2. Expression nodes for literals, identifiers, unary operators, binary operators, calls, and indexing.
-3. Statement nodes for block, declaration statement, assignment, branch, loop, break, continue, and return.
+3. Statement nodes for block, expression statement, branch, loop, break, continue, and return.
+4. Type syntax can be represented by one shared frontend `Type` node, while parser entry points still enforce the different grammar constraints for variable types and function return types.
 
 The AST should store spans, but not backend information.
 

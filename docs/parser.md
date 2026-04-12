@@ -224,3 +224,4 @@ Current parser tests cover:
 9. Right-associative assignment parsing.
 10. Comma-expression parsing.
 11. Keeping call-argument separators outside nested argument expressions.
+12. Parsing assignment statements as expression statements rather than a dedicated assignment-statement AST node.

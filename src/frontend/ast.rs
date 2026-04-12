@@ -3,6 +3,181 @@ use std::fmt;
 use crate::frontend::token::{Span, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeKind {
+    Int,
+    Bool,
+    Void,
+}
+
+impl TypeKind {
+    pub fn lexeme(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::Bool => "bool",
+            Self::Void => "void",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Type {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+impl Type {
+    pub fn lexeme(self) -> &'static str {
+        self.kind.lexeme()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompUnit {
+    pub items: Vec<CompUnitItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CompUnitItem {
+    Decl(Decl),
+    FuncDef(FuncDef),
+}
+
+impl CompUnitItem {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Decl(decl) => decl.span(),
+            Self::FuncDef(func) => func.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Decl {
+    Const(ConstDecl),
+    Var(VarDecl),
+}
+
+impl Decl {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Const(decl) => decl.span,
+            Self::Var(decl) => decl.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConstDecl {
+    pub btype: Type,
+    pub defs: Vec<ConstDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConstDef {
+    pub name: String,
+    pub init: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VarDecl {
+    pub btype: Type,
+    pub defs: Vec<VarDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VarDef {
+    pub name: String,
+    pub init: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncDef {
+    pub return_type: Type,
+    pub name: String,
+    pub params: Vec<FuncParam>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncParam {
+    pub btype: Type,
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Block {
+    pub items: Vec<BlockItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BlockItem {
+    Decl(Decl),
+    Stmt(Stmt),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StmtKind {
+    Expr(Option<Expr>),
+    Block(Block),
+    If {
+        condition: Expr,
+        then_branch: Box<Stmt>,
+        else_branch: Option<Box<Stmt>>,
+    },
+    While {
+        condition: Expr,
+        body: Box<Stmt>,
+    },
+    Break,
+    Continue,
+    Return(Option<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ExprKind {
+    Identifier(String),
+    IntLiteral(String),
+    BoolLiteral(bool),
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Positive,
     Negative,
@@ -129,34 +304,10 @@ impl BinaryOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Expr {
-    pub kind: ExprKind,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ExprKind {
-    Identifier(String),
-    IntLiteral(String),
-    BoolLiteral(bool),
-    Unary {
-        op: UnaryOp,
-        operand: Box<Expr>,
-    },
-    Binary {
-        op: BinaryOp,
-        lhs: Box<Expr>,
-        rhs: Box<Expr>,
-    },
-    Call {
-        callee: Box<Expr>,
-        args: Vec<Expr>,
-    },
-    Index {
-        base: Box<Expr>,
-        index: Box<Expr>,
-    },
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.lexeme())
+    }
 }
 
 impl fmt::Display for UnaryOp {
@@ -173,8 +324,36 @@ impl fmt::Display for BinaryOp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Associativity, BinaryOp, Expr, ExprKind, UnaryOp};
+    use super::{Associativity, BinaryOp, Expr, ExprKind, Stmt, StmtKind, Type, TypeKind, UnaryOp};
     use crate::frontend::token::{Span, TokenKind};
+
+    #[test]
+    fn display_frontend_types() {
+        assert_eq!(
+            Type {
+                kind: TypeKind::Int,
+                span: Span::default(),
+            }
+            .to_string(),
+            "int"
+        );
+        assert_eq!(
+            Type {
+                kind: TypeKind::Bool,
+                span: Span::default(),
+            }
+            .to_string(),
+            "bool"
+        );
+        assert_eq!(
+            Type {
+                kind: TypeKind::Void,
+                span: Span::default(),
+            }
+            .to_string(),
+            "void"
+        );
+    }
 
     #[test]
     fn map_unary_operators_from_tokens() {
@@ -262,5 +441,20 @@ mod tests {
 
         assert_eq!(expr.span, span);
         assert!(matches!(expr.kind, ExprKind::Binary { .. }));
+    }
+
+    #[test]
+    fn build_statement_tree_with_spans() {
+        let span = Span::default();
+        let stmt = Stmt {
+            kind: StmtKind::Return(Some(Expr {
+                kind: ExprKind::IntLiteral("0".into()),
+                span,
+            })),
+            span,
+        };
+
+        assert_eq!(stmt.span, span);
+        assert!(matches!(stmt.kind, StmtKind::Return(Some(_))));
     }
 }
