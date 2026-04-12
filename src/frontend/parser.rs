@@ -29,10 +29,6 @@ pub fn never_stop(_kind: &TokenKind) -> bool {
     false
 }
 
-fn stop_at_semicolon(kind: &TokenKind) -> bool {
-    matches!(kind, TokenKind::Semicolon)
-}
-
 #[derive(Debug)]
 pub struct ParserState {
     tokens: Vec<Token>,
@@ -137,14 +133,17 @@ where
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct TokenParser {
-    predicate: fn(&TokenKind) -> bool,
+#[derive(Clone, Copy)]
+pub struct TokenParser<F> {
+    predicate: F,
     expected: &'static str,
 }
 
-impl TokenParser {
-    pub fn new(predicate: fn(&TokenKind) -> bool, expected: &'static str) -> TokenParser {
+impl<F> TokenParser<F>
+where
+    F: FnOnce(&TokenKind) -> bool,
+{
+    pub fn new(predicate: F, expected: &'static str) -> TokenParser<F> {
         Self {
             predicate,
             expected,
@@ -152,7 +151,10 @@ impl TokenParser {
     }
 }
 
-impl Parser for TokenParser {
+impl<F> Parser for TokenParser<F>
+where
+    F: FnOnce(&TokenKind) -> bool,
+{
     type Output = Token;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
@@ -377,8 +379,7 @@ impl Parser for ConstDefParser {
         let ident = IdentifierParser.parse(state)?;
         TokenParser::new(|kind| matches!(kind, TokenKind::Assign), "'='").parse(state)?;
         let init =
-            StopConditionParser::new(ExpressionParser, |kind| matches!(kind, TokenKind::Comma))
-                .parse(state)?;
+            StopConditionParser::new(ExpressionParser, |kind| matches!(kind, TokenKind::Comma)).parse(state)?;
         let end = init.span.end;
 
         Ok(ConstDef {
@@ -427,8 +428,7 @@ impl Parser for VarDefParser {
         let init = if state.peek_matches(|kind| matches!(kind, TokenKind::Assign)) {
             state.next_token();
             Some(
-                StopConditionParser::new(ExpressionParser, |kind| matches!(kind, TokenKind::Comma))
-                    .parse(state)?,
+                StopConditionParser::new(ExpressionParser, |kind| matches!(kind, TokenKind::Comma)).parse(state)?
             )
         } else {
             None
@@ -655,13 +655,9 @@ impl Parser for StmtParser {
                     span: block.span,
                     kind: StmtKind::Block(block),
                 })
-            },
-            Some(TokenKind::KwIf) => {
-                IfParser.parse(state)
-            },
-            Some(TokenKind::KwWhile) => {
-                WhileParser.parse(state)
-            },
+            }
+            Some(TokenKind::KwIf) => IfParser.parse(state),
+            Some(TokenKind::KwWhile) => WhileParser.parse(state),
             Some(TokenKind::KwBreak) => {
                 let keyword =
                     TokenParser::new(|kind| matches!(kind, TokenKind::KwBreak), "break").parse(state)?;
@@ -674,7 +670,7 @@ impl Parser for StmtParser {
                         end: semicolon.span.end,
                     },
                 })
-            },
+            }
             Some(TokenKind::KwContinue) => {
                 let keyword =
                     TokenParser::new(|kind| matches!(kind, TokenKind::KwContinue), "continue").parse(state)?;
@@ -687,14 +683,14 @@ impl Parser for StmtParser {
                         end: semicolon.span.end,
                     },
                 })
-            },
+            }
             Some(TokenKind::KwReturn) => {
                 let keyword =
                     TokenParser::new(|kind| matches!(kind, TokenKind::KwReturn), "continue").parse(state)?;
                 let value = if state.peek_matches(|kind| matches!(kind, TokenKind::Semicolon)) {
                     None
                 } else {
-                    Some(StopConditionParser::new(ExpressionParser, stop_at_semicolon).parse(state)?)
+                    Some(ExpressionParser.parse(state)?)
                 };
                 let semicolon =
                     TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "';'").parse(state)?;
@@ -714,10 +710,9 @@ impl Parser for StmtParser {
                     span: semicolon.span,
                     kind: StmtKind::Expr(None),
                 })
-            },
+            }
             _ => {
-                let expr =
-                    StopConditionParser::new(ExpressionParser, stop_at_semicolon).parse(state)?;
+                let expr = ExpressionParser.parse(state)?;
                 let semicolon =
                     TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "';'").parse(state)?;
 
@@ -728,7 +723,7 @@ impl Parser for StmtParser {
                     },
                     kind: StmtKind::Expr(Some(expr)),
                 })
-            },
+            }
         }
     }
 }
@@ -843,21 +838,24 @@ impl Parser for UnaryExpressionParser {
     type Output = Expr;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        if let Some(op) = state.peek_kind().and_then(UnaryOp::from_token_kind) {
-            let token = state.next_token().expect("peeked token must exist");
-            let operand = UnaryExpressionParser.parse(state)?;
-            let span = Span {
-                start: token.span.start,
-                end: operand.span.end,
-            };
+        if let Some(token) = state.peek_token() {
+            if let Some(op) = UnaryOp::from_token_kind(&token.kind) {
+                let start = token.span.start;
+                state.next_token();
+                let operand = UnaryExpressionParser.parse(state)?;
+                let span = Span {
+                    start,
+                    end: operand.span.end,
+                };
 
-            return Ok(Expr {
-                kind: ExprKind::Unary {
-                    op,
-                    operand: Box::new(operand),
-                },
-                span,
-            });
+                return Ok(Expr {
+                    kind: ExprKind::Unary {
+                        op,
+                        operand: Box::new(operand),
+                    },
+                    span,
+                });
+            }
         }
 
         PostfixExpressionParser.parse(state)
@@ -887,11 +885,10 @@ impl Parser for CallExpressionParser {
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         TokenParser::new(|kind| matches!(kind, TokenKind::LParen), "'('").parse(state)?;
-        let (args, close) = if state.peek_matches(|kind| matches!(kind, TokenKind::RParen)) {
-            (
-                Vec::new(),
-                state.next_token().expect("peeked token must exist"),
-            )
+        let (args, close) = if let Some(close) = try_parse(
+            TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "')'"), state
+        ) {
+            (Vec::new(), close)
         } else {
             let mut args = Vec::new();
 
@@ -977,8 +974,8 @@ impl Parser for PrimaryExpressionParser {
             TokenKind::LParen => {
                 let mut expr =
                     StopConditionParser::new(ExpressionParser, never_stop).parse(state)?;
-                let close = TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "')'")
-                    .parse(state)?;
+                let close =
+                    TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "')'").parse(state)?;
                 expr.span = Span {
                     start: token.span.start,
                     end: close.span.end,
