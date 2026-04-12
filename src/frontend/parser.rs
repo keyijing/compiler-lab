@@ -37,33 +37,6 @@ pub fn never_stop(_kind: &TokenKind) -> bool {
     false
 }
 
-#[derive(Debug)]
-pub struct ExpressionParser;
-
-#[derive(Debug)]
-struct BinaryExpressionParser {
-    min_precedence: u8,
-}
-
-#[derive(Debug)]
-struct UnaryExpressionParser;
-
-#[derive(Debug)]
-struct PostfixExpressionParser;
-
-#[derive(Debug)]
-struct CallExpressionParser {
-    callee: Expr,
-}
-
-#[derive(Debug)]
-struct IndexExpressionParser {
-    base: Expr,
-}
-
-#[derive(Debug)]
-struct PrimaryExpressionParser;
-
 impl<I> ParserState<I>
 where
     I: Iterator<Item = Token>,
@@ -152,8 +125,100 @@ where
     }
 }
 
-impl ExpressionParser {
-    pub fn parse<I>(state: &mut ParserState<I>) -> Result<Expr, ParseError>
+pub trait Parser {
+    type Output;
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
+    where
+        I: Iterator<Item = Token>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ThenParser<P1, P2> {
+    first: P1,
+    second: P2,
+}
+
+impl<P1, P2> Parser for ThenParser<P1, P2> where P1: Parser, P2: Parser {
+    type Output = (P1::Output, P2::Output);
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
+    where
+        I: Iterator<Item = Token>,
+    {
+        let first = self.first.parse(state)?;
+        let second = self.second.parse(state)?;
+
+        Ok((first, second))
+    }
+}
+
+macro_rules! sequencial_parser {
+    () => {
+        ()
+    };
+    ($x:expr) => {
+        $x
+    };
+    ($x:expr, $($rest:expr),+ $(,)?) => {
+        $crate::frontend::parser::ThenParser {
+            first: $x,
+            second: sequencial_parser!($($rest),+),
+        }
+    };
+}
+
+pub(crate) use sequencial_parser;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpressionParser;
+
+#[derive(Debug, Clone, Copy)]
+struct BinaryExpressionParser {
+    min_precedence: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct UnaryExpressionParser;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PostfixExpressionParser;
+
+#[derive(Debug, Clone)]
+struct CallExpressionParser {
+    callee: Expr,
+}
+
+#[derive(Debug, Clone)]
+struct IndexExpressionParser {
+    base: Expr,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PrimaryExpressionParser;
+
+impl BinaryExpressionParser {
+    fn new(min_precedence: u8) -> Self {
+        Self { min_precedence }
+    }
+}
+
+impl CallExpressionParser {
+    fn new(callee: Expr) -> Self {
+        Self { callee }
+    }
+}
+
+impl IndexExpressionParser {
+    fn new(base: Expr) -> Self {
+        Self { base }
+    }
+}
+
+impl Parser for ExpressionParser {
+    type Output = Expr;
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
@@ -161,16 +226,14 @@ impl ExpressionParser {
     }
 }
 
-impl BinaryExpressionParser {
-    pub fn new(min_precedence: u8) -> BinaryExpressionParser {
-        Self {min_precedence}
-    }
+impl Parser for BinaryExpressionParser {
+    type Output = Expr;
 
-    fn parse<I>(&self, state: &mut ParserState<I>) -> Result<Expr, ParseError>
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
-        let mut lhs = UnaryExpressionParser::parse(state)?;
+        let mut lhs = UnaryExpressionParser.parse(state)?;
 
         loop {
             let Some(token) = state.peek_token() else {
@@ -188,7 +251,7 @@ impl BinaryExpressionParser {
                 Associativity::Left => op.precedence() + 1,
                 Associativity::Right => op.precedence(),
             };
-            let rhs = Self::new(next_min_precedence).parse(state)?;
+            let rhs = BinaryExpressionParser::new(next_min_precedence).parse(state)?;
             let span = Span {
                 start: lhs.span.start,
                 end: rhs.span.end,
@@ -207,15 +270,17 @@ impl BinaryExpressionParser {
     }
 }
 
-impl UnaryExpressionParser {
-    fn parse<I>(state: &mut ParserState<I>) -> Result<Expr, ParseError>
+impl Parser for UnaryExpressionParser {
+    type Output = Expr;
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
         if let Some(token) = state.peek_token() {
             if let Some(op) = UnaryOp::from_token_kind(&token.kind) {
                 let token = state.next_token().expect("peeked token must exist");
-                let operand = UnaryExpressionParser::parse(state)?;
+                let operand = UnaryExpressionParser.parse(state)?;
                 let span = Span {
                     start: token.span.start,
                     end: operand.span.end,
@@ -231,16 +296,18 @@ impl UnaryExpressionParser {
             }
         }
 
-        PostfixExpressionParser::parse(state)
+        PostfixExpressionParser.parse(state)
     }
 }
 
-impl PostfixExpressionParser {
-    fn parse<I>(state: &mut ParserState<I>) -> Result<Expr, ParseError>
+impl Parser for PostfixExpressionParser {
+    type Output = Expr;
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
-        let mut expr = PrimaryExpressionParser::parse(state)?;
+        let mut expr = PrimaryExpressionParser.parse(state)?;
 
         loop {
             if state.peek_matches(|kind| matches!(kind, TokenKind::LParen)) {
@@ -260,12 +327,10 @@ impl PostfixExpressionParser {
     }
 }
 
-impl CallExpressionParser {
-    pub fn new(callee: Expr) -> CallExpressionParser {
-        Self { callee }
-    }
+impl Parser for CallExpressionParser {
+    type Output = Expr;
 
-    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Expr, ParseError>
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
@@ -277,7 +342,7 @@ impl CallExpressionParser {
         } else {
             loop {
                 args.push(
-                    state.with_stop_condition(|kind| matches!(kind, TokenKind::Comma), ExpressionParser::parse)?,
+                    state.with_stop_condition(|kind| matches!(kind, TokenKind::Comma), |state| ExpressionParser.parse(state))?,
                 );
 
                 let token = state.expect_token("',' or ')'", |kind| matches!(kind, TokenKind::Comma | TokenKind::RParen))?;
@@ -302,17 +367,15 @@ impl CallExpressionParser {
     }
 }
 
-impl IndexExpressionParser {
-    pub fn new(base: Expr) -> IndexExpressionParser {
-        Self { base }
-    }
+impl Parser for IndexExpressionParser {
+    type Output = Expr;
 
-    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Expr, ParseError>
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
         state.expect_token("'['", |kind| matches!(kind, TokenKind::LBracket))?;
-        let index = state.with_stop_condition(never_stop, ExpressionParser::parse)?;
+        let index = state.with_stop_condition(never_stop, |state| ExpressionParser.parse(state))?;
         let closing = state.expect_token("']'", |kind| matches!(kind, TokenKind::RBracket))?;
         let span = Span {
             start: self.base.span.start,
@@ -321,7 +384,7 @@ impl IndexExpressionParser {
 
         Ok(Expr {
             kind: ExprKind::Index {
-                base: Box::new(self.base),
+                base: Box::new(self.base.clone()),
                 index: Box::new(index),
             },
             span,
@@ -329,8 +392,10 @@ impl IndexExpressionParser {
     }
 }
 
-impl PrimaryExpressionParser {
-    fn parse<I>(state: &mut ParserState<I>) -> Result<Expr, ParseError>
+impl Parser for PrimaryExpressionParser {
+    type Output = Expr;
+
+    fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
     where
         I: Iterator<Item = Token>,
     {
@@ -352,7 +417,7 @@ impl PrimaryExpressionParser {
                 span: token.span,
             }),
             TokenKind::LParen => {
-                let mut expr = state.with_stop_condition(never_stop, ExpressionParser::parse)?;
+                let mut expr = state.with_stop_condition(never_stop, |state| ExpressionParser.parse(state))?;
                 let closing = state.expect_token("')'", |kind| matches!(kind, TokenKind::RParen))?;
                 expr.span = Span {
                     start: token.span.start,
@@ -394,14 +459,41 @@ impl std::error::Error for ParseError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpressionParser, ParseError, ParseErrorKind, ParserState};
+    use super::{ExpressionParser, ParseError, ParseErrorKind, Parser, ParserState, sequencial_parser};
     use crate::frontend::ast::{BinaryOp, Expr, ExprKind, UnaryOp};
     use crate::frontend::lexer::Lexer;
     use crate::frontend::token::{Token, TokenKind};
 
+    #[derive(Debug, Clone, Copy, Default)]
+    struct IdentifierParser;
+
+    impl Parser for IdentifierParser {
+        type Output = String;
+
+        fn parse<I>(self, state: &mut ParserState<I>) -> Result<Self::Output, ParseError>
+        where
+            I: Iterator<Item = Token>,
+        {
+            match state.next_token() {
+                Some(Token {
+                    kind: TokenKind::Identifier(name),
+                    ..
+                }) => Ok(name),
+                Some(token) => Err(ParseError {
+                    kind: ParseErrorKind::UnexpectedToken {
+                        expected: "identifier",
+                        found: token.kind,
+                    },
+                    span: token.span,
+                }),
+                None => Err(state.unexpected_end("identifier")),
+            }
+        }
+    }
+
     fn parse_complete_expression(tokens: Vec<Token>) -> Result<Expr, ParseError> {
         let mut state = ParserState::new(tokens.into_iter());
-        let expr = ExpressionParser::parse(&mut state)?;
+        let expr = ExpressionParser.parse(&mut state)?;
 
         if let Some(token) = state.peek_token() {
             return Err(ParseError {
@@ -414,6 +506,51 @@ mod tests {
         }
 
         Ok(expr)
+    }
+
+    #[test]
+    fn parser_trait_gives_unified_interface() {
+        let tokens = Lexer::tokenize("1 + 2").unwrap();
+        let mut state = ParserState::new(tokens.into_iter());
+
+        let expr = ExpressionParser.parse(&mut state).unwrap();
+
+        assert!(matches!(
+            expr.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn sequencial_parser_runs_concrete_parsers_in_order() {
+        let tokens = Lexer::tokenize("foo bar baz").unwrap();
+        let mut state = ParserState::new(tokens.into_iter());
+        let parser = sequencial_parser!(IdentifierParser, IdentifierParser, IdentifierParser);
+
+        let names = parser.parse(&mut state).unwrap();
+
+        assert_eq!(
+            names,
+            (
+                "foo".to_string(),
+                ("bar".to_string(), "baz".to_string())
+            )
+        );
+        assert!(state.peek_token().is_none());
+    }
+
+    #[test]
+    fn sequencial_parser_can_compose_distinct_parsers() {
+        let tokens = Lexer::tokenize("foo bar").unwrap();
+        let mut state = ParserState::new(tokens.into_iter());
+        let parser = sequencial_parser!(IdentifierParser, IdentifierParser);
+
+        let value = parser.parse(&mut state).unwrap();
+
+        assert_eq!(value, ("foo".to_string(), "bar".to_string()));
     }
 
     #[test]
@@ -518,7 +655,7 @@ mod tests {
     fn parser_can_stop_after_one_expression() {
         let tokens = Lexer::tokenize("foo(1) + bar[0] || baz").unwrap();
         let mut state = ParserState::new(tokens.into_iter());
-        let expr = ExpressionParser::parse(&mut state).unwrap();
+        let expr = ExpressionParser.parse(&mut state).unwrap();
 
         assert!(matches!(
             expr.kind,

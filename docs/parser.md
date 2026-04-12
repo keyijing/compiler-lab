@@ -2,15 +2,17 @@
 
 ## 1. Purpose
 
-The parser consumes a token iterator and produces expression AST nodes.
+The parser consumes a token iterator and produces AST nodes.
 
 Current implementation goals:
 
 1. Parse expressions into `Expr` values from `src/frontend/ast.rs`.
-2. Respect unary, binary, call, and index precedence.
-3. Respect binary operator associativity, including right-associative assignment.
-4. Preserve source spans on every constructed expression.
-5. Report structured parse errors with the failing span.
+2. Keep each parser as a distinct concrete type.
+3. Expose all parsers through one uniform interface: `parser.parse(&mut state)`.
+4. Allow parsers to be combined sequentially without type erasure.
+5. Respect unary, binary, call, and index precedence.
+6. Preserve source spans on every constructed expression.
+7. Report structured parse errors with the failing span.
 
 The current parser only handles expressions. It does not yet parse declarations, statements, or full translation units.
 
@@ -50,6 +52,39 @@ Current error kinds:
 1. `UnexpectedToken { expected, found }`
 2. `UnexpectedEnd { expected }`
 
+### `Parser`
+
+Represents a parser with an associated output type.
+
+Key properties:
+
+1. Every concrete parser type implements the same `Parser` trait.
+2. Parsing always goes through `parser.parse(&mut state)`.
+3. Parsers are consumed by value through `self`, so parser values are expected to be cheap to copy or move.
+4. No parser is stored behind trait objects in the public design.
+
+### `ExpressionParser`
+
+The public entry parser for expressions.
+
+Usage:
+
+Construct the zero-sized parser value directly as `ExpressionParser` and call `.parse(&mut state)`.
+
+### `sequencial_parser!`
+
+Builds a parser that runs several concrete parsers left to right on the same `ParserState`.
+
+Expansion model:
+
+1. One parser expands to that parser directly.
+2. Multiple parsers expand into nested `ThenParser` values.
+3. The output type is right-nested tuples.
+
+Example output shape:
+
+`sequencial_parser!(p1, p2, p3)` returns `(O1, (O2, O3))`.
+
 ### `ParserState<I>`
 
 Owns the shared token stream and parser-local state.
@@ -62,23 +97,7 @@ Fields managed internally:
 
 Usage:
 
-Use `ParserState` when you want to parse one expression from a token stream while keeping the remaining tokens available for later parsing.
-
-### Parser structs
-
-The expression parser is split into specialized parser structs that cooperate through shared `ParserState`.
-
-Current parser structs:
-
-1. `ExpressionParser`
-2. `BinaryExpressionParser`
-3. `UnaryExpressionParser`
-4. `PostfixExpressionParser`
-5. `CallExpressionParser`
-6. `IndexExpressionParser`
-7. `PrimaryExpressionParser`
-
-Only `ExpressionParser` is part of the external parsing entry surface. The others are internal implementation details.
+Use `ParserState` when you want to parse one grammar fragment from a token stream while keeping the remaining tokens available for later parsing.
 
 ## 4. Public API Usage
 
@@ -86,36 +105,48 @@ Only `ExpressionParser` is part of the external parsing entry surface. The other
 
 ```rust
 use lab::frontend::lexer::Lexer;
-use lab::frontend::parser::{ExpressionParser, ParserState};
+use lab::frontend::parser::{ExpressionParser, Parser, ParserState};
 
 let tokens = Lexer::tokenize("foo(1) + bar")?;
 let mut state = ParserState::new(tokens.into_iter());
-let expr = ExpressionParser::parse(&mut state)?;
+let expr = ExpressionParser.parse(&mut state)?;
 ```
 
 Usage:
 
 Construct shared parser state over an existing token iterator.
 
-### `ExpressionParser::parse`
+### `ExpressionParser`
 
 Usage:
 
-Parse the next expression from the iterator without requiring the iterator to be exhausted.
+Parse the next expression without requiring the iterator to be exhausted.
 
 This is intended for larger parsers that will later consume additional grammar after an expression.
 
-Return type:
-
-`Result<Expr, ParseError>`
-
-### `ParserState::peek_token`
+### `sequencial_parser!`
 
 Usage:
 
-Inspect the next visible token. If the current stop condition matches the next token kind, `peek_token` behaves as though the stream has ended for the current parser layer.
+Combine several concrete parsers into one parser that runs them left-to-right on the same `ParserState`.
 
-This is how call-argument parsing can stop at `,` without treating the separator as part of the current argument expression.
+Example:
+
+```rust
+use lab::frontend::parser::{ExpressionParser, Parser, ParserState, sequencial_parser};
+
+let parser = sequencial_parser!(ExpressionParser, ExpressionParser);
+let mut state = ParserState::new(tokens.into_iter());
+let (lhs, rhs) = parser.parse(&mut state)?;
+```
+
+For three or more parsers, the result is right-associated:
+
+```rust
+let parser = sequencial_parser!(p1, p2, p3);
+let value = parser.parse(&mut state)?;
+// value: (o1, (o2, o3))
+```
 
 ## 5. Supported Expression Forms
 
@@ -130,7 +161,7 @@ The current expression parser supports:
 7. Function calls such as `foo(1, x)`
 8. Index expressions such as `arr[i + 1]`
 
-Call arguments are parsed by repeatedly parsing a single expression under a temporary stop condition that hides `,` from the inner expression parser. The call parser then consumes either `,` or the closing `)` itself.
+Call arguments are parsed by repeatedly parsing one expression under a temporary stop condition that hides `,` from the inner expression parser. The call parser then consumes either `,` or the closing `)` itself.
 
 Associativity rules:
 
@@ -182,12 +213,14 @@ Rules:
 
 Current parser tests cover:
 
-1. Binary precedence
-2. Unary plus postfix chaining
-3. Grouped-expression span preservation
-4. Trailing-token rejection for complete parses
-5. Missing closing delimiter reporting
-6. Incremental parsing through `ExpressionParser::parse`
-7. Right-associative assignment parsing
-8. Comma-expression parsing
-9. Keeping call-argument separators outside nested argument expressions
+1. Uniform parser usage through `parser.parse(&mut state)`.
+2. Sequential composition through `sequencial_parser!`.
+3. Binary precedence.
+4. Unary plus postfix chaining.
+5. Grouped-expression span preservation.
+6. Trailing-token rejection for complete parses.
+7. Missing closing delimiter reporting.
+8. Incremental parsing through `ExpressionParser`.
+9. Right-associative assignment parsing.
+10. Comma-expression parsing.
+11. Keeping call-argument separators outside nested argument expressions.
