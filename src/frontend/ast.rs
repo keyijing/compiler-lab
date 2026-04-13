@@ -3,13 +3,13 @@ use std::fmt;
 use crate::frontend::token::{Span, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TypeKind {
+pub enum BTypeKind {
     Int,
     Bool,
     Void,
 }
 
-impl TypeKind {
+impl BTypeKind {
     pub fn lexeme(self) -> &'static str {
         match self {
             Self::Int => "int",
@@ -20,12 +20,12 @@ impl TypeKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Type {
-    pub kind: TypeKind,
+pub struct BType {
+    pub kind: BTypeKind,
     pub span: Span,
 }
 
-impl Type {
+impl BType {
     pub fn lexeme(self) -> &'static str {
         self.kind.lexeme()
     }
@@ -69,7 +69,7 @@ impl Decl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstDecl {
-    pub btype: Type,
+    pub btype: BType,
     pub defs: Vec<ConstDef>,
     pub span: Span,
 }
@@ -83,7 +83,7 @@ pub struct ConstDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VarDecl {
-    pub btype: Type,
+    pub btype: BType,
     pub defs: Vec<VarDef>,
     pub span: Span,
 }
@@ -97,7 +97,7 @@ pub struct VarDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncDef {
-    pub return_type: Type,
+    pub return_type: BType,
     pub name: String,
     pub params: Vec<FuncParam>,
     pub body: Block,
@@ -106,7 +106,7 @@ pub struct FuncDef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncParam {
-    pub btype: Type,
+    pub btype: BType,
     pub name: String,
     pub span: Span,
 }
@@ -304,7 +304,7 @@ impl BinaryOp {
     }
 }
 
-impl fmt::Display for Type {
+impl fmt::Display for BType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.lexeme())
     }
@@ -519,32 +519,32 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Associativity, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, Expr, ExprKind, FuncDef,
-        Stmt, StmtKind, Type, TypeKind, UnaryOp,
+        Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, Expr,
+        ExprKind, FuncDef, Stmt, StmtKind, UnaryOp,
     };
     use crate::frontend::token::{Span, TokenKind};
 
     #[test]
     fn display_frontend_types() {
         assert_eq!(
-            Type {
-                kind: TypeKind::Int,
+            BType {
+                kind: BTypeKind::Int,
                 span: Span::default(),
             }
             .to_string(),
             "int"
         );
         assert_eq!(
-            Type {
-                kind: TypeKind::Bool,
+            BType {
+                kind: BTypeKind::Bool,
                 span: Span::default(),
             }
             .to_string(),
             "bool"
         );
         assert_eq!(
-            Type {
-                kind: TypeKind::Void,
+            BType {
+                kind: BTypeKind::Void,
                 span: Span::default(),
             }
             .to_string(),
@@ -660,8 +660,8 @@ mod tests {
         let span = Span::default();
         let unit = CompUnit {
             items: vec![CompUnitItem::FuncDef(FuncDef {
-                return_type: Type {
-                    kind: TypeKind::Int,
+                return_type: BType {
+                    kind: BTypeKind::Int,
                     span,
                 },
                 name: "main".into(),

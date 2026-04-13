@@ -22,6 +22,10 @@ Related AST definitions:
 
 `src/frontend/ast.rs`
 
+Current syntax type nodes:
+
+`BType` and `BTypeKind`
+
 Runnable parsing example:
 
 `examples/parse_ast.rs`

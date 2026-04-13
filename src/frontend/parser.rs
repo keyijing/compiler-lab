@@ -1,8 +1,8 @@
 use std::fmt;
 
 use crate::frontend::ast::{
-    Associativity, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl, ConstDef, Decl,
-    Expr, ExprKind, FuncDef, FuncParam, Stmt, StmtKind, Type, TypeKind, UnaryOp, VarDecl, VarDef,
+    Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
+    ConstDef, Decl, Expr, ExprKind, FuncDef, FuncParam, Stmt, StmtKind, UnaryOp, VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
 
@@ -414,7 +414,7 @@ impl Parser for VarDefParser {
 }
 
 impl Parser for BTypeParser {
-    type Output = Type;
+    type Output = BType;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         let token = TokenParser::new(
@@ -424,12 +424,12 @@ impl Parser for BTypeParser {
         .parse(state)?;
 
         match token.kind {
-            TokenKind::KwInt => Ok(Type {
-                kind: TypeKind::Int,
+            TokenKind::KwInt => Ok(BType {
+                kind: BTypeKind::Int,
                 span: token.span,
             }),
-            TokenKind::KwBool => Ok(Type {
-                kind: TypeKind::Bool,
+            TokenKind::KwBool => Ok(BType {
+                kind: BTypeKind::Bool,
                 span: token.span,
             }),
             found => Err(ParseError {
@@ -444,7 +444,7 @@ impl Parser for BTypeParser {
 }
 
 impl Parser for FuncTypeParser {
-    type Output = Type;
+    type Output = BType;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         let token = TokenParser::new(
@@ -459,16 +459,16 @@ impl Parser for FuncTypeParser {
         .parse(state)?;
 
         match token.kind {
-            TokenKind::KwInt => Ok(Type {
-                kind: TypeKind::Int,
+            TokenKind::KwInt => Ok(BType {
+                kind: BTypeKind::Int,
                 span: token.span,
             }),
-            TokenKind::KwBool => Ok(Type {
-                kind: TypeKind::Bool,
+            TokenKind::KwBool => Ok(BType {
+                kind: BTypeKind::Bool,
                 span: token.span,
             }),
-            TokenKind::KwVoid => Ok(Type {
-                kind: TypeKind::Void,
+            TokenKind::KwVoid => Ok(BType {
+                kind: BTypeKind::Void,
                 span: token.span,
             }),
             found => Err(ParseError {
@@ -622,9 +622,11 @@ impl Parser for StmtParser {
             Some(TokenKind::KwWhile) => WhileParser.parse(state),
             Some(TokenKind::KwBreak) => {
                 let keyword =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::KwBreak), "`break`").parse(state)?;
+                    TokenParser::new(|kind| matches!(kind, TokenKind::KwBreak), "`break`")
+                        .parse(state)?;
                 let semicolon =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`").parse(state)?;
+                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`")
+                        .parse(state)?;
                 Ok(Stmt {
                     kind: StmtKind::Break,
                     span: Span {
@@ -650,14 +652,16 @@ impl Parser for StmtParser {
             }
             Some(TokenKind::KwReturn) => {
                 let keyword =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::KwReturn), "`return`").parse(state)?;
+                    TokenParser::new(|kind| matches!(kind, TokenKind::KwReturn), "`return`")
+                        .parse(state)?;
                 let value = if state.peek_matches(|kind| matches!(kind, TokenKind::Semicolon)) {
                     None
                 } else {
                     Some(ExpressionParser.parse(state)?)
                 };
                 let semicolon =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`").parse(state)?;
+                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`")
+                        .parse(state)?;
 
                 Ok(Stmt {
                     kind: StmtKind::Return(value),
@@ -679,7 +683,8 @@ impl Parser for StmtParser {
             _ => {
                 let expr = ExpressionParser.parse(state)?;
                 let semicolon =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`").parse(state)?;
+                    TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`")
+                        .parse(state)?;
 
                 Ok(Stmt {
                     span: Span {
@@ -851,7 +856,8 @@ impl Parser for CallExpressionParser {
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         TokenParser::new(|kind| matches!(kind, TokenKind::LParen), "`(`").parse(state)?;
         let (args, close) = if let Some(close) = try_parse(
-            TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`"), state,
+            TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`"),
+            state,
         ) {
             (Vec::new(), close)
         } else {
@@ -933,8 +939,8 @@ impl Parser for PrimaryExpressionParser {
             }),
             TokenKind::LParen => {
                 let mut expr = ExpressionParser.parse(state)?;
-                let close =
-                    TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
+                let close = TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`")
+                    .parse(state)?;
                 expr.span = Span {
                     start: token.span.start,
                     end: close.span.end,
@@ -986,7 +992,7 @@ mod tests {
         StmtParser,
     };
     use crate::frontend::ast::{
-        BinaryOp, BlockItem, CompUnitItem, Decl, Expr, ExprKind, Stmt, StmtKind, TypeKind, UnaryOp,
+        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, Expr, ExprKind, Stmt, StmtKind, UnaryOp,
     };
     use crate::frontend::lexer::Lexer;
     use crate::frontend::token::{Token, TokenKind};
@@ -1258,7 +1264,7 @@ mod tests {
         assert!(matches!(items[1], CompUnitItem::Decl(Decl::Var(_))));
         match &items[2] {
             CompUnitItem::FuncDef(func) => {
-                assert_eq!(func.return_type.kind, TypeKind::Int);
+                assert_eq!(func.return_type.kind, BTypeKind::Int);
                 assert_eq!(func.name, "add");
                 assert_eq!(func.params.len(), 2);
             }
