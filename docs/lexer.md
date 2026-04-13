@@ -38,6 +38,10 @@ Fields:
 1. `kind: LexErrorKind` - the error category.
 2. `span: Span` - the source range where the error happened.
 
+Display behavior:
+
+`LexError` prints as `message @ start..end`.
+
 ### `LexErrorKind`
 
 Current error kinds:
@@ -45,6 +49,12 @@ Current error kinds:
 1. `UnexpectedCharacter(char)`
 2. `InvalidNumberLiteral`
 3. `UnterminatedBlockComment`
+
+Display behavior:
+
+1. `UnexpectedCharacter('&')` prints as `unexpected character \`&\``
+2. `InvalidNumberLiteral` prints as `invalid number literal`
+3. `UnterminatedBlockComment` prints as `unterminated block comment`
 
 ### `Lexer<'src>`
 

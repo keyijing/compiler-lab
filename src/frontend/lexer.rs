@@ -1,3 +1,4 @@
+use std::fmt;
 use std::iter::Peekable;
 use std::str::CharIndices;
 
@@ -15,6 +16,24 @@ pub enum LexErrorKind {
     InvalidNumberLiteral,
     UnterminatedBlockComment,
 }
+
+impl fmt::Display for LexErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedCharacter(ch) => write!(f, "unexpected character `{ch}`"),
+            Self::InvalidNumberLiteral => f.write_str("invalid number literal"),
+            Self::UnterminatedBlockComment => f.write_str("unterminated block comment"),
+        }
+    }
+}
+
+impl fmt::Display for LexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} @ {}", self.kind, self.span)
+    }
+}
+
+impl std::error::Error for LexError {}
 
 pub struct Lexer<'src> {
     source: &'src str,
@@ -381,8 +400,8 @@ fn is_valid_number_literal(literal: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LexErrorKind, Lexer};
-    use crate::frontend::token::{Token, TokenKind};
+    use super::{LexError, LexErrorKind, Lexer};
+    use crate::frontend::token::{Span, Token, TokenKind};
 
     #[test]
     fn lex_basic_program() {
@@ -471,5 +490,15 @@ mod tests {
     fn reject_lone_logical_operator_character() {
         let error = Lexer::tokenize("a & b").unwrap_err();
         assert_eq!(error.kind, LexErrorKind::UnexpectedCharacter('&'));
+    }
+
+    #[test]
+    fn display_lex_error() {
+        let error = LexError {
+            kind: LexErrorKind::UnexpectedCharacter('&'),
+            span: Span::default(),
+        };
+
+        assert_eq!(error.to_string(), "unexpected character `&` @ 0:0..0:0");
     }
 }
