@@ -80,6 +80,8 @@ Important semantic node kinds:
 
 The main visitor-based pass is `Analyzer` in `src/sema/analyze.rs`.
 
+The IR-generation pass under `src/ir/gen.rs` is intentionally not visitor-based right now. It needs explicit control over current basic block, terminators, and short-circuit lowering, so hand-written recursive lowering is clearer than trying to fit everything into `default_visit(...)`.
+
 `Analyzer` uses:
 
 1. `type Output = Option<NodeValue>`

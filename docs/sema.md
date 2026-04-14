@@ -253,6 +253,8 @@ The visitor API is intentionally minimal:
 
 The main current visitor client is `Analyzer`.
 
+The new IR-generation layer does not currently use `AstVisitor`; it uses explicit recursive lowering because IR emission needs tighter control over insertion points, basic-block creation, and short-circuit control flow than `default_visit(...)` naturally provides.
+
 See also:
 
 `docs/visitor.md`

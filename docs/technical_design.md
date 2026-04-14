@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This document describes the current implemented frontend and semantic-analysis design in this repository.
+This document describes the current implemented frontend, semantic-analysis, and IR-generation design in this repository.
 
 Implemented:
 
@@ -12,18 +12,22 @@ Implemented:
 4. semantic AST normalization
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
+7. Koopa IR generation from the semantic tree
 
 Not implemented yet:
 
-1. IR generation
-2. optimization passes
-3. backend lowering
+1. optimization passes
+2. backend lowering beyond Koopa IR text/in-memory generation
 
 This document is the top-level design overview.
 
 Detailed semantic-analysis design now lives in:
 
 `docs/sema.md`
+
+Detailed IR-generation design now lives in:
+
+`docs/ir.md`
 
 ## 2. Current Pipeline
 
@@ -37,6 +41,7 @@ Source
 -> sema::ast::Node
 -> sema::analyze::Analyzer
 -> SymbolTable or SemanticError
+-> ir::generate_program / ir::generate_koopa_text
 ```
 
 The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree.
@@ -60,6 +65,11 @@ src/
 │   ├── tests.rs
 │   ├── types.rs
 │   └── visitor.rs
+├── ir/
+│   ├── error.rs
+│   ├── gen.rs
+│   ├── mod.rs
+│   └── tests.rs
 ├── lib.rs
 └── main.rs
 ```
@@ -131,6 +141,7 @@ Files:
 
 1. `src/sema/error.rs`
 2. `src/frontend/token.rs`
+3. `src/ir/error.rs`
 
 Diagnostics are structured enums plus span information.
 
@@ -152,11 +163,21 @@ Current semantic error groups include:
 14. missing return value
 15. unexpected return value
 
+IR-generation errors currently wrap:
+
+1. semantic-analysis failures from the pre-lowering validation step
+2. local lowering errors such as unsupported runtime situations or unresolved types
+3. I/O failures when rendering Koopa text through the backend generator
+
 ## 7. Tests
 
 Primary semantic tests live in:
 
 `src/sema/tests.rs`
+
+Primary IR-generation tests live in:
+
+`src/ir/tests.rs`
 
 ## 8. Near-Term Extension Points
 
@@ -164,12 +185,14 @@ The current design leaves clear next steps:
 
 1. extend frontend declarators beyond the current array form
 2. extend semantic `Type` with more scalar kinds
-3. add an IR layer after semantic checking
-4. preserve additional semantic facts only when later passes need them
+3. add optimization passes on top of Koopa IR
+4. lower Koopa IR further to a backend target
+5. preserve additional semantic facts only when later passes need them
 
 The important separation to keep is:
 
 1. frontend AST stays syntax-oriented
 2. semantic `Node` stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
-4. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
+4. IR lowering consumes semantic facts but does not mutate the semantic tree
+5. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
