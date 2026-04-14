@@ -338,8 +338,9 @@ fn preserve_pointer_array_declarator_shape() {
 
 #[test]
 fn decay_array_params_to_pointer_types() {
-    let symbols =
-        analyze("int first(int values[]) { return values[0]; } int main() { int values[3]; return first(values); }");
+    let symbols = analyze(
+        "int first(int values[]) { return values[0]; } int main() { int values[3]; return first(values); }",
+    );
     let first = symbols
         .symbols
         .iter()

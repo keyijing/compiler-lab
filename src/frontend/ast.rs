@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::frontend::token::{Span, TokenKind};
+use crate::frontend::token::{SourcePos, Span, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BTypeKind {
@@ -110,11 +110,11 @@ pub struct Declarator {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeclaratorOp {
     Pointer {
-        start: crate::frontend::token::SourcePos,
+        start: SourcePos,
     },
     Array {
         length: Option<Expr>,
-        end: crate::frontend::token::SourcePos,
+        end: SourcePos,
     },
 }
 
@@ -462,7 +462,10 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
                 }
                 Ok(())
             }
-            None => self.line(indent, format_args!("IdentifierDecl name={}", declarator.ident.name)),
+            None => self.line(
+                indent,
+                format_args!("IdentifierDecl name={}", declarator.ident.name),
+            ),
         }
     }
 

@@ -3,8 +3,7 @@ use std::fmt;
 use crate::frontend::ast::{
     Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
     ConstDef, Decl, Declarator, DeclaratorOp, Expr, ExprKind, FuncDef, FuncParam, Ident, Stmt,
-    StmtKind, UnaryOp,
-    VarDecl, VarDef,
+    StmtKind, UnaryOp, VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
 
@@ -305,7 +304,7 @@ impl Parser for CompUnitParser {
         Ok(CompUnit {
             span: Span {
                 start: start.span().start,
-                end: end.span().end
+                end: end.span().end,
             },
             items,
         })
@@ -1079,8 +1078,8 @@ mod tests {
         ParserState, StmtParser, VarDeclParser,
     };
     use crate::frontend::ast::{
-        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, DeclaratorOp, Expr,
-        ExprKind, Stmt, StmtKind, UnaryOp,
+        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, DeclaratorOp, Expr, ExprKind, Stmt,
+        StmtKind, UnaryOp,
     };
     use crate::frontend::lexer::Lexer;
     use crate::frontend::token::{Token, TokenKind};

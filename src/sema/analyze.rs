@@ -1,4 +1,4 @@
-use crate::frontend::ast::{BinaryOp, UnaryOp};
+use crate::frontend::ast::{BinaryOp, CompUnit, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{Node, NodeKind, normalize_comp_unit};
 use crate::sema::visitor::{AstVisitor, default_visit};
@@ -11,9 +11,7 @@ pub struct NodeValue {
     pub value: Option<i64>,
 }
 
-pub fn analyze_comp_unit(
-    unit: &crate::frontend::ast::CompUnit,
-) -> Result<SymbolTable, SemanticError> {
+pub fn analyze_comp_unit(unit: &CompUnit) -> Result<SymbolTable, SemanticError> {
     let ast = normalize_comp_unit(unit);
     let mut analyzer = Analyzer::new();
     analyzer.visit(&ast)?;
@@ -117,11 +115,15 @@ impl Analyzer {
         in_param_context: bool,
     ) -> Result<Type, SemanticError> {
         match ty {
-            Type::Pointer(pointee) => Ok(Type::Pointer(Box::new(
-                self.resolve_type(pointee, span, false, in_param_context)?,
-            ))),
+            Type::Pointer(pointee) => Ok(Type::Pointer(Box::new(self.resolve_type(
+                pointee,
+                span,
+                false,
+                in_param_context,
+            )?))),
             Type::Array { element, length } => {
-                let element = Box::new(self.resolve_type(element, span, false, in_param_context)?);
+                let element =
+                    Box::new(self.resolve_type(element, span, false, in_param_context)?);
                 match length {
                     ArrayLength::Omitted => {
                         if allow_outer_unsized_array {
@@ -140,11 +142,12 @@ impl Analyzer {
                     ArrayLength::Expr(length) => Ok(Type::Array {
                         element,
                         length: ArrayLength::Const(
-                            u64::try_from(self.eval_const_expr(&length, "array length")?)
-                                .map_err(|_| SemanticError {
+                            u64::try_from(self.eval_const_expr(&length, "array length")?).map_err(
+                                |_| SemanticError {
                                     kind: SemanticErrorKind::InvalidArrayLength,
                                     span: length.span,
-                                })?,
+                                },
+                            )?,
                         ),
                     }),
                     ArrayLength::Const(length) => Ok(Type::Array {
@@ -154,7 +157,8 @@ impl Analyzer {
                 }
             }
             Type::BType { kind, is_const } => Ok(Type::BType {
-                kind: *kind, is_const: *is_const
+                kind: *kind,
+                is_const: *is_const,
             }),
             Type::Function(function) => Ok(Type::Function(function.clone())),
         }

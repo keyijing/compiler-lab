@@ -1,5 +1,5 @@
-pub mod ast;
 pub mod analyze;
+pub mod ast;
 pub mod error;
 pub mod symbol;
 pub mod types;

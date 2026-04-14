@@ -223,13 +223,14 @@ fn normalize_var(btype: BType, declarator: &syntax::Declarator, is_const: bool) 
 }
 
 fn normalize_type(btype: BType, declarator: &syntax::Declarator, is_const: bool) -> Type {
-    declarator
-        .ops
-        .iter()
-        .rev()
-        .fold(Type::from_btype(btype).with_const(is_const), |ty, op| match op {
+    declarator.ops.iter().rev().fold(
+        Type::from_btype(btype).with_const(is_const),
+        |ty, op| match op {
             syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
-            syntax::DeclaratorOp::Array { length: Some(length), .. } => Type::Array {
+            syntax::DeclaratorOp::Array {
+                length: Some(length),
+                ..
+            } => Type::Array {
                 element: Box::new(ty),
                 length: ArrayLength::Expr(Box::new(normalize_expr(length))),
             },
@@ -237,7 +238,8 @@ fn normalize_type(btype: BType, declarator: &syntax::Declarator, is_const: bool)
                 element: Box::new(ty),
                 length: ArrayLength::Omitted,
             },
-        })
+        },
+    )
 }
 
 fn normalize_block(block: &syntax::Block) -> Node {
