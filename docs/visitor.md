@@ -62,18 +62,17 @@ Important semantic node kinds:
 1. `Seq`
 2. `FuncDef`
 3. `Decl`
-4. `Param`
-5. `Block`
-6. `If`
-7. `While`
-8. `Return`
-9. `Identifier`
-10. `IntLiteral`
-11. `BoolLiteral`
-12. `Unary`
-13. `Binary`
-14. `Call`
-15. `Index`
+4. `Block`
+5. `If`
+6. `While`
+7. `Return`
+8. `Identifier`
+9. `IntLiteral`
+10. `BoolLiteral`
+11. `Unary`
+12. `Binary`
+13. `Call`
+14. `Index`
 
 `Node::iter()` and `seq_iter(...)` are convenience helpers for flattening `Seq` chains when iteration is easier than a visitor.
 
@@ -87,7 +86,7 @@ The main visitor-based pass is `Checker` in `src/sema/check.rs`.
 2. `None` for non-expression nodes
 3. `Some(NodeValue)` for expression nodes
 
-This matches the current semantic model: only expressions synthesize a value category and type.
+This matches the current semantic model: only expressions synthesize a value category, type, and optional folded constant value.
 
 `NodeValue` currently contains:
 
@@ -95,6 +94,7 @@ This matches the current semantic model: only expressions synthesize a value cat
 NodeValue {
     ty: Type,
     is_lvalue: bool,
+    value: Option<i64>,
 }
 ```
 

@@ -1,6 +1,7 @@
 use crate::frontend::ast as syntax;
 use crate::frontend::ast::{BType, BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
+use crate::sema::types::{ArrayLength, Type};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -48,7 +49,6 @@ pub enum NodeKind {
     },
     FuncDef(FuncDef),
     Decl(Decl),
-    Param(Param),
     Block {
         item: Box<Node>,
     },
@@ -90,23 +90,20 @@ pub enum NodeKind {
 pub struct FuncDef {
     pub return_type: BType,
     pub name: String,
-    pub params: Vec<Node>,
+    pub params: Vec<Var>,
     pub body: Box<Node>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decl {
-    pub btype: BType,
-    pub name: String,
+    pub var: Var,
     pub init: Box<Node>,
-    pub mutable: bool,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Param {
-    pub btype: BType,
+pub struct Var {
+    pub ty: Type,
     pub name: String,
     pub span: Span,
 }
@@ -171,11 +168,8 @@ fn lower_decl(decl: &syntax::Decl) -> Vec<Node> {
             .iter()
             .map(|def| Node {
                 kind: NodeKind::Decl(Decl {
-                    btype: decl.btype,
-                    name: def.name.clone(),
+                    var: lower_var(decl.btype, &def.declarator, true),
                     init: Box::new(lower_expr(&def.init)),
-                    mutable: false,
-                    span: def.span,
                 }),
                 span: def.span,
             })
@@ -185,16 +179,13 @@ fn lower_decl(decl: &syntax::Decl) -> Vec<Node> {
             .iter()
             .map(|def| Node {
                 kind: NodeKind::Decl(Decl {
-                    btype: decl.btype,
-                    name: def.name.clone(),
+                    var: lower_var(decl.btype, &def.declarator, false),
                     init: Box::new(
                         def.init
                             .as_ref()
                             .map(lower_expr)
                             .unwrap_or_else(|| Node::nop(def.span)),
                     ),
-                    mutable: true,
-                    span: def.span,
                 }),
                 span: def.span,
             })
@@ -215,14 +206,29 @@ fn lower_func_def(func: &syntax::FuncDef) -> Node {
     }
 }
 
-fn lower_param(param: &syntax::FuncParam) -> Node {
-    Node {
-        kind: NodeKind::Param(Param {
-            btype: param.btype,
-            name: param.name.clone(),
-            span: param.span,
-        }),
+fn lower_param(param: &syntax::FuncParam) -> Var {
+    Var {
+        ty: Type::from_btype(param.btype),
+        name: param.name.clone(),
         span: param.span,
+    }
+}
+
+fn lower_var(btype: BType, declarator: &syntax::Declarator, is_const: bool) -> Var {
+    Var {
+        ty: lower_type(btype, declarator, is_const),
+        name: declarator.name().to_string(),
+        span: declarator.span(),
+    }
+}
+
+fn lower_type(btype: BType, declarator: &syntax::Declarator, is_const: bool) -> Type {
+    match declarator {
+        syntax::Declarator::Identifier { .. } => Type::from_btype(btype).with_const(is_const),
+        syntax::Declarator::Array { base, length, .. } => Type::Array {
+            element: Box::new(lower_type(btype, base, is_const)),
+            length: ArrayLength::Expr(Box::new(lower_expr(length))),
+        },
     }
 }
 
@@ -354,16 +360,55 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert!(matches!(
             items[0].kind,
-            NodeKind::Decl(ref decl) if decl.name == "a" && !decl.mutable
+            NodeKind::Decl(ref decl)
+                if decl.var.name == "a"
+                    && matches!(decl.var.ty, crate::sema::Type::BType { is_const: true, .. })
         ));
         assert!(matches!(
             items[1].kind,
-            NodeKind::Decl(ref decl) if decl.name == "b" && decl.mutable
+            NodeKind::Decl(ref decl)
+                if decl.var.name == "b"
+                    && matches!(decl.var.ty, crate::sema::Type::BType { is_const: false, .. })
         ));
         assert!(matches!(
             items[2].kind,
             NodeKind::Decl(ref decl)
-                if decl.name == "c" && matches!(decl.init.kind, NodeKind::Nop)
+                if decl.var.name == "c" && matches!(decl.init.kind, NodeKind::Nop)
+        ));
+    }
+
+    #[test]
+    fn lower_array_declarators_into_nested_types() {
+        let tokens = Lexer::tokenize("const int matrix[1 + 2][4] = seed;").unwrap();
+        let unit = parse_comp_unit(tokens).unwrap();
+        let ast = lower_comp_unit(&unit);
+        let items = ast.iter().collect::<Vec<_>>();
+
+        let NodeKind::Decl(decl) = &items[0].kind else {
+            panic!("expected lowered declaration");
+        };
+        assert_eq!(decl.var.name, "matrix");
+        let crate::sema::Type::Array { length, element } = &decl.var.ty else {
+            panic!("expected outer array type");
+        };
+        assert!(matches!(
+            length,
+            crate::sema::ArrayLength::Expr(length)
+                if matches!(
+                    length.kind,
+                    NodeKind::Binary {
+                        op: BinaryOp::Add,
+                        ..
+                    }
+                )
+        ));
+        let crate::sema::Type::Array { length, .. } = element.as_ref() else {
+            panic!("expected inner array type");
+        };
+        assert!(matches!(
+            length,
+            crate::sema::ArrayLength::Expr(length)
+                if matches!(length.kind, NodeKind::IntLiteral(ref value) if value == "4")
         ));
     }
 

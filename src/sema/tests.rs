@@ -2,8 +2,9 @@ use crate::frontend::ast::BTypeKind;
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
-    AstVisitor, Checker, FunctionType, NodeKind, ScopeKind, SemanticError, SemanticErrorKind,
-    StorageClass, SymbolKind, SymbolTable, Type, analyze_comp_unit, lower_comp_unit,
+    ArrayLength, AstVisitor, Checker, FunctionType, NodeKind, ScopeKind, SemanticError,
+    SemanticErrorKind, StorageClass, SymbolKind, SymbolTable, Type, analyze_comp_unit,
+    lower_comp_unit,
 };
 
 fn analyze(source: &str) -> SymbolTable {
@@ -90,7 +91,9 @@ fn expose_lowered_semantic_ast() {
     assert_eq!(items.len(), 2);
     assert!(matches!(
         items[0].kind,
-        NodeKind::Decl(ref decl) if decl.name == "g" && !decl.mutable
+        NodeKind::Decl(ref decl)
+            if decl.var.name == "g"
+                && matches!(decl.var.ty, Type::BType { is_const: true, .. })
     ));
     assert!(matches!(items[1].kind, NodeKind::FuncDef(_)));
 
@@ -104,7 +107,9 @@ fn expose_lowered_semantic_ast() {
 
     assert!(matches!(
         body_items[0].kind,
-        NodeKind::Decl(ref decl) if decl.name == "x" && decl.mutable
+        NodeKind::Decl(ref decl)
+            if decl.var.name == "x"
+                && matches!(decl.var.ty, Type::BType { is_const: false, .. })
     ));
     assert!(matches!(body_items[1].kind, NodeKind::Return(_)));
 }
@@ -236,4 +241,53 @@ fn reject_return_type_mismatches() {
         unexpected_value.kind,
         SemanticErrorKind::UnexpectedReturnValue
     );
+}
+
+#[test]
+fn reject_non_constant_array_lengths() {
+    let error = analyze_err("int main() { int n = 2; int arr[n]; return 0; }");
+
+    assert!(matches!(
+        error.kind,
+        SemanticErrorKind::NonConstantExpression {
+            context: "array length"
+        }
+    ));
+}
+
+#[test]
+fn reject_const_symbols_in_array_lengths() {
+    let error = analyze_err("const int n = 2; int values[n];");
+
+    assert!(matches!(
+        error.kind,
+        SemanticErrorKind::NonConstantExpression {
+            context: "array length"
+        }
+    ));
+}
+
+#[test]
+fn allow_pure_constant_array_lengths() {
+    let symbols = analyze("int values[1 + 2 * 3];");
+    let values = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "values")
+        .unwrap();
+
+    assert!(matches!(
+        values.ty,
+        Type::Array {
+            length: ArrayLength::Const(7),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn reject_negative_array_lengths() {
+    let error = analyze_err("int values[-1];");
+
+    assert_eq!(error.kind, SemanticErrorKind::InvalidArrayLength);
 }

@@ -15,7 +15,6 @@ where
 {
     match &node.kind {
         NodeKind::Nop
-        | NodeKind::Param(_)
         | NodeKind::Break
         | NodeKind::Continue
         | NodeKind::Identifier(_)
@@ -27,9 +26,6 @@ where
             Ok(V::Output::default())
         }
         NodeKind::FuncDef(func) => {
-            for param in &func.params {
-                visitor.visit(param)?;
-            }
             visitor.visit(func.body.as_ref())?;
             Ok(V::Output::default())
         }

@@ -3,10 +3,11 @@ CompUnit      ::= (Decl | FuncDef) [CompUnit];
 Decl          ::= ConstDecl | VarDecl;
 ConstDecl     ::= "const" BType ConstDef {"," ConstDef} ";";
 BType         ::= "int" | "bool";
-ConstDef      ::= IDENT "=" ConstInitVal;
+ConstDef      ::= Declarator "=" ConstInitVal;
 ConstInitVal  ::= ConstExp;
 VarDecl       ::= BType VarDef {"," VarDef} ";";
-VarDef        ::= IDENT | IDENT "=" InitVal;
+VarDef        ::= Declarator ["=" InitVal];
+Declarator    ::= IDENT {"[" Exp "]"};
 InitVal       ::= Exp;
 
 FuncDef       ::= FuncType IDENT "(" [FuncFParams] ")" Block;

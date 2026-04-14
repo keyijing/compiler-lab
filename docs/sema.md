@@ -81,18 +81,23 @@ Important node kinds:
 1. `Seq`
 2. `FuncDef`
 3. `Decl`
-4. `Param`
-5. `Block`
-6. `If`
-7. `While`
-8. `Return`
-9. `Identifier`
-10. `IntLiteral`
-11. `BoolLiteral`
-12. `Unary`
-13. `Binary`
-14. `Call`
-15. `Index`
+4. `Block`
+5. `If`
+6. `While`
+7. `Return`
+8. `Identifier`
+9. `IntLiteral`
+10. `BoolLiteral`
+11. `Unary`
+12. `Binary`
+13. `Call`
+14. `Index`
+
+Lowered declaration shape:
+
+1. `Decl` stores a semantic `Var { ty, name, span }` plus the lowered initializer.
+2. Function parameters are also stored as `Vec<Var>` inside `FuncDef`.
+3. Lowering converts frontend `BType + Declarator` directly into semantic `Type`.
 
 `Node::iter()` and `seq_iter(...)` are helpers for flattening `Seq` chains when simple iteration is more convenient than visitor-based traversal.
 
@@ -108,12 +113,18 @@ Current semantic type forms:
 2. `Type::Array { element, length }`
 3. `Type::Function(FunctionType)`
 
+Current array-length states:
+
+1. `ArrayLength::Expr(Box<Node>)` during lowered semantic AST construction
+2. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
+
 Important details:
 
 1. const-ness is tracked in semantic `Type`
 2. arrays are treated as inherently non-assignable containers
 3. array element const-ness is represented by the element type
 4. implicit-conversion checks ignore const qualification where appropriate
+5. array lengths start as lowered semantic expressions and are resolved to `u64` during checking
 
 Representative helpers:
 
@@ -179,6 +190,7 @@ Responsibilities:
 7. validate call shape
 8. validate indexing
 9. validate `break`, `continue`, and `return`
+10. resolve array-length expressions into constant sizes before symbols are stored
 
 ### 7.1 NodeValue
 
@@ -188,6 +200,7 @@ Expression nodes synthesize:
 NodeValue {
     ty: Type,
     is_lvalue: bool,
+    value: Option<i64>,
 }
 ```
 
@@ -195,6 +208,8 @@ NodeValue {
 
 1. `Some(NodeValue)` for expression nodes
 2. `None` for declarations, statements, blocks, and functions
+
+`value` is only present for pure constant expressions that the checker can fold locally, such as integer and boolean literals plus unary and binary combinations of other foldable expressions.
 
 ### 7.2 Assignment Model
 
@@ -208,6 +223,16 @@ Result behavior:
 
 1. assignment expressions are lvalues
 2. comma expressions inherit the right-hand side `NodeValue`
+
+### 7.3 Array Length Resolution
+
+Array lengths are checked during declaration processing:
+
+1. lowered types may still contain `ArrayLength::Expr`
+2. the checker requires each length expression to be scalar and foldable
+3. negative results are rejected
+4. successful lengths are rewritten to `ArrayLength::Const(u64)`
+5. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
 
 ## 8. Visitor Layer
 
@@ -242,13 +267,14 @@ Current semantic error groups include:
 5. invalid unary operand
 6. invalid binary operands
 7. type mismatch
-8. not callable
-9. argument count mismatch
-10. invalid index base
-11. break outside loop
-12. continue outside loop
-13. missing return value
-14. unexpected return value
+8. invalid array length
+9. not callable
+10. argument count mismatch
+11. invalid index base
+12. break outside loop
+13. continue outside loop
+14. missing return value
+15. unexpected return value
 
 ## 10. Tests
 
@@ -269,3 +295,4 @@ They currently cover:
 9. call shape mismatches
 10. return type mismatches
 11. lvalue propagation through assignment and comma
+12. array-length constant folding and negative-length rejection

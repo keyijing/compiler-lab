@@ -2,7 +2,8 @@ use std::fmt;
 
 use crate::frontend::ast::{
     Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
-    ConstDef, Decl, Expr, ExprKind, FuncDef, FuncParam, Stmt, StmtKind, UnaryOp, VarDecl, VarDef,
+    ConstDef, Decl, Declarator, Expr, ExprKind, FuncDef, FuncParam, Stmt, StmtKind, UnaryOp,
+    VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
 
@@ -186,6 +187,14 @@ struct VarDeclParser;
 struct VarDefParser;
 
 #[derive(Debug, Clone, Copy, Default)]
+struct DeclaratorParser;
+
+#[derive(Debug, Clone)]
+struct ArrayParser {
+    base: Declarator,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 struct BTypeParser;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -244,6 +253,12 @@ struct IndexExpressionParser {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct PrimaryExpressionParser;
+
+impl ArrayParser {
+    fn new(base: Declarator) -> Self {
+        Self { base }
+    }
+}
 
 impl BinaryExpressionParser {
     fn new(min_precedence: u8) -> Self {
@@ -341,16 +356,16 @@ impl Parser for ConstDefParser {
     type Output = ConstDef;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        let ident = IdentifierParser.parse(state)?;
+        let declarator = DeclaratorParser.parse(state)?;
         TokenParser::new(|kind| matches!(kind, TokenKind::Assign), "`=`").parse(state)?;
         let init = BinaryExpressionParser::new(BinaryOp::Assign.precedence()).parse(state)?;
         let end = init.span.end;
 
         Ok(ConstDef {
-            name: ident.name,
+            declarator: declarator.clone(),
             init,
             span: Span {
-                start: ident.span.start,
+                start: declarator.span().start,
                 end,
             },
         })
@@ -388,7 +403,7 @@ impl Parser for VarDefParser {
     type Output = VarDef;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        let ident = IdentifierParser.parse(state)?;
+        let declarator = DeclaratorParser.parse(state)?;
         let init = if state.peek_matches(|kind| matches!(kind, TokenKind::Assign)) {
             state.next_token();
             Some(BinaryExpressionParser::new(BinaryOp::Assign.precedence()).parse(state)?)
@@ -399,16 +414,59 @@ impl Parser for VarDefParser {
         let end = if let Some(expr) = &init {
             expr.span.end
         } else {
-            ident.span.end
+            declarator.span().end
         };
 
         Ok(VarDef {
-            name: ident.name,
+            declarator: declarator.clone(),
             init,
             span: Span {
-                start: ident.span.start,
+                start: declarator.span().start,
                 end,
             },
+        })
+    }
+}
+
+impl Parser for DeclaratorParser {
+    type Output = Declarator;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        let ident = IdentifierParser.parse(state)?;
+        let declarator = Declarator::Identifier {
+            name: ident.name,
+            span: ident.span,
+        };
+
+        if state.peek_matches(|kind| matches!(kind, TokenKind::LBracket)) {
+            ArrayParser::new(declarator).parse(state)
+        } else {
+            Ok(declarator)
+        }
+    }
+}
+
+impl Parser for ArrayParser {
+    type Output = Declarator;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        let start = self.base.span().start;
+        TokenParser::new(|kind| matches!(kind, TokenKind::LBracket), "`[`").parse(state)?;
+        let length = ExpressionParser.parse(state)?;
+        let close =
+            TokenParser::new(|kind| matches!(kind, TokenKind::RBracket), "`]`").parse(state)?;
+        let (base, end) = if state.peek_matches(|kind| matches!(kind, TokenKind::LBracket)) {
+            let base = ArrayParser::new(self.base).parse(state)?;
+            let end = base.span().end;
+            (base, end)
+        } else {
+            (self.base, close.span.end)
+        };
+
+        Ok(Declarator::Array {
+            span: Span { start, end },
+            base: Box::new(base),
+            length,
         })
     }
 }
@@ -992,7 +1050,8 @@ mod tests {
         StmtParser,
     };
     use crate::frontend::ast::{
-        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, Expr, ExprKind, Stmt, StmtKind, UnaryOp,
+        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, Declarator, Expr, ExprKind, Stmt,
+        StmtKind, UnaryOp,
     };
     use crate::frontend::lexer::Lexer;
     use crate::frontend::token::{Token, TokenKind};
@@ -1214,6 +1273,93 @@ mod tests {
                 assert!(matches!(
                     decl.defs[1].init.as_ref().map(|expr| &expr.kind),
                     Some(ExprKind::IntLiteral(value)) if value == "2"
+                ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_array_var_definitions_with_dimensions() {
+        let tokens = Lexer::tokenize("int values[10], matrix[rows + 1][2] = seed;").unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let unit = CompUnitParser.parse(&mut state).unwrap();
+
+        match &unit.items[0] {
+            CompUnitItem::Decl(Decl::Var(decl)) => {
+                assert_eq!(decl.defs.len(), 2);
+                assert!(matches!(
+                    &decl.defs[0].declarator,
+                    Declarator::Array {
+                        base,
+                        length: Expr {
+                            kind: ExprKind::IntLiteral(value),
+                            ..
+                        },
+                        ..
+                    } if matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "values")
+                        && value == "10"
+                ));
+                assert!(matches!(
+                    &decl.defs[1].declarator,
+                    Declarator::Array {
+                        base,
+                        length: Expr {
+                            kind: ExprKind::Binary {
+                                op: BinaryOp::Add,
+                                ..
+                            },
+                            ..
+                        },
+                        ..
+                    } if matches!(
+                            base.as_ref(),
+                            Declarator::Array {
+                                base,
+                                length: Expr {
+                                    kind: ExprKind::IntLiteral(value),
+                                    ..
+                                },
+                                ..
+                            } if value == "2"
+                                && matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "matrix")
+                        )
+                ));
+                assert!(matches!(
+                    decl.defs[1].init.as_ref().map(|expr| &expr.kind),
+                    Some(ExprKind::Identifier(name)) if name == "seed"
+                ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_const_array_definition_with_initializer() {
+        let tokens = Lexer::tokenize("const int mask[8] = value;").unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let unit = CompUnitParser.parse(&mut state).unwrap();
+
+        match &unit.items[0] {
+            CompUnitItem::Decl(Decl::Const(decl)) => {
+                assert_eq!(decl.defs.len(), 1);
+                assert!(matches!(
+                    &decl.defs[0].declarator,
+                    Declarator::Array {
+                        base,
+                        length: Expr {
+                            kind: ExprKind::IntLiteral(value),
+                            ..
+                        },
+                        ..
+                    } if matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "mask")
+                        && value == "8"
+                ));
+                assert!(matches!(
+                    decl.defs[0].init.kind,
+                    ExprKind::Identifier(ref name) if name == "value"
                 ));
             }
             other => panic!("unexpected item: {other:?}"),

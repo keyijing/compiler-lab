@@ -103,8 +103,11 @@ Important frontend AST types:
 5. `Expr`
 6. `BType`
 7. `BTypeKind`
+8. `Declarator`
 
 `BType` is syntax-level type information only. It is separate from semantic `Type`.
+
+`Declarator` keeps syntax-level array dimensions as expressions so semantic lowering can decide later how to interpret and validate them.
 
 ## 5. Semantic Analysis
 
@@ -140,13 +143,14 @@ Current semantic error groups include:
 5. invalid unary operand
 6. invalid binary operands
 7. type mismatch
-8. not callable
-9. argument count mismatch
-10. invalid index base
-11. break outside loop
-12. continue outside loop
-13. missing return value
-14. unexpected return value
+8. invalid array length
+9. not callable
+10. argument count mismatch
+11. invalid index base
+12. break outside loop
+13. continue outside loop
+14. missing return value
+15. unexpected return value
 
 ## 7. Tests
 
@@ -158,7 +162,7 @@ Primary semantic tests live in:
 
 The current design leaves clear next steps:
 
-1. extend frontend `BType` syntax to arrays and richer declarators
+1. extend frontend declarators beyond the current array form
 2. extend semantic `Type` with more scalar kinds
 3. add an IR layer after semantic checking
 4. preserve additional semantic facts only when later passes need them
@@ -168,3 +172,4 @@ The important separation to keep is:
 1. frontend AST stays syntax-oriented
 2. semantic `Node` stays checker-oriented
 3. semantic `Type` stays distinct from syntax `BType`
+4. declaration sizes can stay syntax-shaped during lowering and become concrete during semantic checking

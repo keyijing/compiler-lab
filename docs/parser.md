@@ -88,13 +88,20 @@ The parser currently handles:
 1. Translation units made of top-level declarations and function definitions.
 2. `const` declarations.
 3. Variable declarations with optional initializers.
-4. Function definitions with parameter lists and block bodies.
-5. Block statements.
-6. `if` / `else`.
-7. `while`.
-8. `break`, `continue`, and `return`.
-9. Expression statements, including empty `;`.
-10. Expressions with identifiers, integer literals, boolean literals, grouping, unary operators, binary operators, function calls, and indexing.
+4. Declarators built from `IDENT` plus zero or more array dimensions.
+5. Function definitions with parameter lists and block bodies.
+6. Block statements.
+7. `if` / `else`.
+8. `while`.
+9. `break`, `continue`, and `return`.
+10. Expression statements, including empty `;`.
+11. Expressions with identifiers, integer literals, boolean literals, grouping, unary operators, binary operators, function calls, and indexing.
+
+Declarator behavior:
+
+1. `ConstDef` and `VarDef` store a `frontend::ast::Declarator`.
+2. Array dimensions stay syntax-level expressions in the frontend AST.
+3. Multi-dimensional arrays are parsed outermost-first, so `matrix[a][b]` lowers to an outer dimension `a` whose base is an inner dimension `b`.
 
 ## 5. Expression Parsing
 

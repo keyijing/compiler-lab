@@ -37,6 +37,10 @@ pub enum SemanticErrorKind {
         found: Type,
         context: &'static str,
     },
+    InvalidArrayLength,
+    NonConstantExpression {
+        context: &'static str,
+    },
     NotCallable {
         found: Type,
     },
@@ -82,6 +86,10 @@ impl fmt::Display for SemanticErrorKind {
                 found,
                 context,
             } => write!(f, "{context} expects `{expected}`, found `{found}`"),
+            Self::InvalidArrayLength => f.write_str("array length must be non-negative"),
+            Self::NonConstantExpression { context } => {
+                write!(f, "{context} must be a constant expression")
+            }
             Self::NotCallable { found } => write!(f, "value of type `{found}` is not callable"),
             Self::ArgumentCountMismatch { expected, found } => {
                 write!(f, "function expects {expected} arguments, found {found}")

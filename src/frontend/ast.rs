@@ -76,7 +76,7 @@ pub struct ConstDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstDef {
-    pub name: String,
+    pub declarator: Declarator,
     pub init: Expr,
     pub span: Span,
 }
@@ -90,9 +90,37 @@ pub struct VarDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VarDef {
-    pub name: String,
+    pub declarator: Declarator,
     pub init: Option<Expr>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Declarator {
+    Identifier {
+        name: String,
+        span: Span,
+    },
+    Array {
+        base: Box<Declarator>,
+        length: Expr,
+        span: Span,
+    },
+}
+
+impl Declarator {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Identifier { span, .. } | Self::Array { span, .. } => *span,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Identifier { name, .. } => name,
+            Self::Array { base, .. } => base.name(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -376,7 +404,8 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     }
 
     fn const_def(&mut self, def: &ConstDef, indent: usize) -> fmt::Result {
-        self.line(indent, format_args!("ConstDef name={}", def.name))?;
+        self.line(indent, "ConstDef")?;
+        self.declarator(&def.declarator, indent + 1)?;
         self.line(indent + 1, "Init")?;
         self.expr(&def.init, indent + 2)
     }
@@ -390,12 +419,28 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     }
 
     fn var_def(&mut self, def: &VarDef, indent: usize) -> fmt::Result {
-        self.line(indent, format_args!("VarDef name={}", def.name))?;
+        self.line(indent, "VarDef")?;
+        self.declarator(&def.declarator, indent + 1)?;
         if let Some(init) = &def.init {
             self.line(indent + 1, "Init")?;
             self.expr(init, indent + 2)?;
         }
         Ok(())
+    }
+
+    fn declarator(&mut self, declarator: &Declarator, indent: usize) -> fmt::Result {
+        match declarator {
+            Declarator::Identifier { name, .. } => {
+                self.line(indent, format_args!("IdentifierDecl name={name}"))
+            }
+            Declarator::Array { base, length, .. } => {
+                self.line(indent, "ArrayDecl")?;
+                self.line(indent + 1, "Base")?;
+                self.declarator(base, indent + 2)?;
+                self.line(indent + 1, "Length")?;
+                self.expr(length, indent + 2)
+            }
+        }
     }
 
     fn func_def(&mut self, func: &FuncDef, indent: usize) -> fmt::Result {

@@ -2,12 +2,13 @@ use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{Node, NodeKind, lower_comp_unit};
 use crate::sema::visitor::{AstVisitor, default_visit};
-use crate::sema::{SemanticError, SemanticErrorKind, SymbolKind, SymbolTable, Type};
+use crate::sema::{ArrayLength, SemanticError, SemanticErrorKind, SymbolKind, SymbolTable, Type};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeValue {
     pub ty: Type,
     pub is_lvalue: bool,
+    pub value: Option<i64>,
 }
 
 pub fn analyze_comp_unit(
@@ -71,6 +72,58 @@ impl Checker {
             })
         }
     }
+
+    fn eval_const_expr(
+        &mut self,
+        node: &Node,
+        context: &'static str,
+    ) -> Result<i64, SemanticError> {
+        let value = self
+            .visit(node)?
+            .expect("constant expression must have a type");
+        if !value.ty.is_scalar() {
+            return Err(SemanticError {
+                kind: SemanticErrorKind::TypeMismatch {
+                    expected: Type::int(),
+                    found: value.ty,
+                    context,
+                },
+                span: node.span,
+            });
+        }
+        if let Some(value) = value.value {
+            Ok(value)
+        } else {
+            Err(SemanticError {
+                kind: SemanticErrorKind::NonConstantExpression { context },
+                span: node.span,
+            })
+        }
+    }
+
+    fn resolve_type(&mut self, ty: Type) -> Result<Type, SemanticError> {
+        match ty {
+            Type::Array { element, length } => {
+                let length = match length {
+                    ArrayLength::Expr(length) => ArrayLength::Const(
+                        u64::try_from(self.eval_const_expr(&length, "array length")?).map_err(
+                            |_| SemanticError {
+                                kind: SemanticErrorKind::InvalidArrayLength,
+                                span: length.span,
+                            },
+                        )?,
+                    ),
+                    ArrayLength::Const(length) => ArrayLength::Const(length),
+                };
+                Ok(Type::Array {
+                    element: Box::new(self.resolve_type(*element)?),
+                    length,
+                })
+            }
+            Type::BType { kind, is_const } => Ok(Type::BType { kind, is_const }),
+            Type::Function(function) => Ok(Type::Function(function)),
+        }
+    }
 }
 
 impl Default for Checker {
@@ -89,7 +142,7 @@ impl AstVisitor for Checker {
                 self.symbols.declare_function(func)?;
                 self.symbols.enter_function_scope(func);
                 for param in &func.params {
-                    self.visit(param)?;
+                    self.symbols.declare_param(param)?;
                 }
                 let result = self.visit(func.body.as_ref());
                 self.symbols.leave_function_scope();
@@ -97,23 +150,15 @@ impl AstVisitor for Checker {
                 Ok(None)
             }
             NodeKind::Decl(decl) => {
-                self.symbols.declare_decl(decl)?;
+                let resolved_ty = self.resolve_type(decl.var.ty.clone())?;
+                self.symbols.declare_decl(decl, resolved_ty.clone())?;
                 if !self.is_nop(&decl.init) {
                     let init_ty = self
                         .visit(decl.init.as_ref())?
                         .expect("initializer must have a type")
                         .ty;
-                    self.expect_assignable(
-                        &Type::from_btype(decl.btype),
-                        &init_ty,
-                        decl.init.span,
-                        "initializer",
-                    )?;
+                    self.expect_assignable(&resolved_ty, &init_ty, decl.init.span, "initializer")?;
                 }
-                Ok(None)
-            }
-            NodeKind::Param(param) => {
-                self.symbols.declare_param(param)?;
                 Ok(None)
             }
             NodeKind::Block { item } => {
@@ -197,27 +242,30 @@ impl AstVisitor for Checker {
                 Ok(Some(NodeValue {
                     ty: resolved.symbol.ty,
                     is_lvalue: !matches!(resolved.symbol.kind, SymbolKind::Function),
+                    value: None,
                 }))
             }
-            NodeKind::IntLiteral(_) => Ok(Some(NodeValue {
+            NodeKind::IntLiteral(value) => Ok(Some(NodeValue {
                 ty: Type::int(),
                 is_lvalue: false,
+                value: value.parse().ok(),
             })),
-            NodeKind::BoolLiteral(_) => Ok(Some(NodeValue {
+            NodeKind::BoolLiteral(value) => Ok(Some(NodeValue {
                 ty: Type::bool(),
                 is_lvalue: false,
+                value: Some(i64::from(*value)),
             })),
             NodeKind::Unary { op, operand } => {
-                let operand_ty = self
+                let operand_value = self
                     .visit(operand)?
                     .expect("unary operand must have a type");
                 let ty = match op {
                     UnaryOp::Positive | UnaryOp::Negative => {
-                        if !operand_ty.ty.is_scalar() {
+                        if !operand_value.ty.is_scalar() {
                             return Err(SemanticError {
                                 kind: SemanticErrorKind::InvalidUnaryOperand {
                                     op: *op,
-                                    found: operand_ty.ty,
+                                    found: operand_value.ty,
                                 },
                                 span: operand.span,
                             });
@@ -225,13 +273,19 @@ impl AstVisitor for Checker {
                         Type::int()
                     }
                     UnaryOp::Not => {
-                        self.expect_condition_type(&operand_ty.ty, operand.span)?;
+                        self.expect_condition_type(&operand_value.ty, operand.span)?;
                         Type::bool()
                     }
+                };
+                let value = match op {
+                    UnaryOp::Positive => operand_value.value,
+                    UnaryOp::Negative => operand_value.value.and_then(|value| value.checked_neg()),
+                    UnaryOp::Not => operand_value.value.map(|value| i64::from(value == 0)),
                 };
                 Ok(Some(NodeValue {
                     ty,
                     is_lvalue: false,
+                    value,
                 }))
             }
             NodeKind::Binary { op, lhs, rhs } => match op {
@@ -268,81 +322,132 @@ impl AstVisitor for Checker {
                     Ok(Some(NodeValue {
                         ty: lhs_ty,
                         is_lvalue: true,
+                        value: None,
                     }))
                 }
                 BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Add | BinaryOp::Sub => {
-                    let lhs_ty = self.visit(lhs)?.expect("binary lhs must have a type").ty;
-                    let rhs_ty = self.visit(rhs)?.expect("binary rhs must have a type").ty;
-                    if lhs_ty.is_scalar() && rhs_ty.is_scalar() {
+                    let lhs_value = self.visit(lhs)?.expect("binary lhs must have a type");
+                    let rhs_value = self.visit(rhs)?.expect("binary rhs must have a type");
+                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
+                        let value = match op {
+                            BinaryOp::Mul => lhs_value
+                                .value
+                                .zip(rhs_value.value)
+                                .and_then(|(lhs, rhs)| lhs.checked_mul(rhs)),
+                            BinaryOp::Div => lhs_value
+                                .value
+                                .zip(rhs_value.value)
+                                .and_then(|(lhs, rhs)| lhs.checked_div(rhs)),
+                            BinaryOp::Rem => lhs_value
+                                .value
+                                .zip(rhs_value.value)
+                                .and_then(|(lhs, rhs)| lhs.checked_rem(rhs)),
+                            BinaryOp::Add => lhs_value
+                                .value
+                                .zip(rhs_value.value)
+                                .and_then(|(lhs, rhs)| lhs.checked_add(rhs)),
+                            BinaryOp::Sub => lhs_value
+                                .value
+                                .zip(rhs_value.value)
+                                .and_then(|(lhs, rhs)| lhs.checked_sub(rhs)),
+                            _ => unreachable!(),
+                        };
                         Ok(Some(NodeValue {
                             ty: Type::int(),
                             is_lvalue: false,
+                            value,
                         }))
                     } else {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: *op,
-                                lhs: lhs_ty,
-                                rhs: rhs_ty,
+                                lhs: lhs_value.ty,
+                                rhs: rhs_value.ty,
                             },
                             span: node.span,
                         })
                     }
                 }
                 BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                    let lhs_ty = self.visit(lhs)?.expect("binary lhs must have a type").ty;
-                    let rhs_ty = self.visit(rhs)?.expect("binary rhs must have a type").ty;
-                    if lhs_ty.is_scalar() && rhs_ty.is_scalar() {
+                    let lhs_value = self.visit(lhs)?.expect("binary lhs must have a type");
+                    let rhs_value = self.visit(rhs)?.expect("binary rhs must have a type");
+                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
+                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                            i64::from(match op {
+                                BinaryOp::Less => lhs < rhs,
+                                BinaryOp::LessEq => lhs <= rhs,
+                                BinaryOp::Greater => lhs > rhs,
+                                BinaryOp::GreaterEq => lhs >= rhs,
+                                _ => unreachable!(),
+                            })
+                        });
                         Ok(Some(NodeValue {
                             ty: Type::bool(),
                             is_lvalue: false,
+                            value,
                         }))
                     } else {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: *op,
-                                lhs: lhs_ty,
-                                rhs: rhs_ty,
+                                lhs: lhs_value.ty,
+                                rhs: rhs_value.ty,
                             },
                             span: node.span,
                         })
                     }
                 }
                 BinaryOp::Equal | BinaryOp::NotEqual => {
-                    let lhs_ty = self.visit(lhs)?.expect("binary lhs must have a type").ty;
-                    let rhs_ty = self.visit(rhs)?.expect("binary rhs must have a type").ty;
-                    if lhs_ty.can_implicitly_convert_to(&rhs_ty)
-                        || rhs_ty.can_implicitly_convert_to(&lhs_ty)
+                    let lhs_value = self.visit(lhs)?.expect("binary lhs must have a type");
+                    let rhs_value = self.visit(rhs)?.expect("binary rhs must have a type");
+                    if lhs_value.ty.can_implicitly_convert_to(&rhs_value.ty)
+                        || rhs_value.ty.can_implicitly_convert_to(&lhs_value.ty)
                     {
+                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                            i64::from(match op {
+                                BinaryOp::Equal => lhs == rhs,
+                                BinaryOp::NotEqual => lhs != rhs,
+                                _ => unreachable!(),
+                            })
+                        });
                         Ok(Some(NodeValue {
                             ty: Type::bool(),
                             is_lvalue: false,
+                            value,
                         }))
                     } else {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: *op,
-                                lhs: lhs_ty,
-                                rhs: rhs_ty,
+                                lhs: lhs_value.ty,
+                                rhs: rhs_value.ty,
                             },
                             span: node.span,
                         })
                     }
                 }
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
-                    let lhs_ty = self.visit(lhs)?.expect("binary lhs must have a type").ty;
-                    let rhs_ty = self.visit(rhs)?.expect("binary rhs must have a type").ty;
-                    if lhs_ty.is_scalar() && rhs_ty.is_scalar() {
+                    let lhs_value = self.visit(lhs)?.expect("binary lhs must have a type");
+                    let rhs_value = self.visit(rhs)?.expect("binary rhs must have a type");
+                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
+                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                            i64::from(match op {
+                                BinaryOp::LogicalAnd => lhs != 0 && rhs != 0,
+                                BinaryOp::LogicalOr => lhs != 0 || rhs != 0,
+                                _ => unreachable!(),
+                            })
+                        });
                         Ok(Some(NodeValue {
                             ty: Type::bool(),
                             is_lvalue: false,
+                            value,
                         }))
                     } else {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: *op,
-                                lhs: lhs_ty,
-                                rhs: rhs_ty,
+                                lhs: lhs_value.ty,
+                                rhs: rhs_value.ty,
                             },
                             span: node.span,
                         })
@@ -369,6 +474,7 @@ impl AstVisitor for Checker {
                         Ok(Some(NodeValue {
                             ty: *signature.return_type,
                             is_lvalue: false,
+                            value: None,
                         }))
                     }
                     found => Err(SemanticError {
@@ -404,6 +510,7 @@ impl AstVisitor for Checker {
                 Ok(Some(NodeValue {
                     ty,
                     is_lvalue: true,
+                    value: None,
                 }))
             }
             _ => default_visit(self, node),

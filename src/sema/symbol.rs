@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::frontend::token::Span;
-use crate::sema::ast::{Decl, FuncDef, NodeKind, Param};
+use crate::sema::ast::{Decl, FuncDef, Var};
 use crate::sema::{FunctionType, SemanticError, SemanticErrorKind, Type};
 
 pub type SymbolId = usize;
@@ -98,14 +98,7 @@ impl SymbolTable {
     pub(crate) fn declare_function(&mut self, func: &FuncDef) -> Result<SymbolId, SemanticError> {
         let signature = FunctionType {
             return_type: Box::new(Type::from_btype(func.return_type)),
-            params: func
-                .params
-                .iter()
-                .map(|param| match &param.kind {
-                    NodeKind::Param(param) => Type::from_btype(param.btype),
-                    _ => panic!("function parameter list must contain only parameter nodes"),
-                })
-                .collect(),
+            params: func.params.iter().map(|param| param.ty.clone()).collect(),
         };
 
         self.declare_symbol(
@@ -142,16 +135,20 @@ impl SymbolTable {
             .map(|function| &function.return_type)
     }
 
-    pub(crate) fn declare_decl(&mut self, decl: &Decl) -> Result<SymbolId, SemanticError> {
+    pub(crate) fn declare_decl(
+        &mut self,
+        decl: &Decl,
+        ty: Type,
+    ) -> Result<SymbolId, SemanticError> {
         self.declare_symbol(
-            decl.name.clone(),
-            if decl.mutable {
-                SymbolKind::Variable
-            } else {
+            decl.var.name.clone(),
+            if is_const_decl(&ty) {
                 SymbolKind::Constant
+            } else {
+                SymbolKind::Variable
             },
-            Type::from_btype(decl.btype).with_const(!decl.mutable),
-            decl.span,
+            ty,
+            decl.var.span,
             if self.current_function.is_none() {
                 StorageClass::Global
             } else {
@@ -160,11 +157,11 @@ impl SymbolTable {
         )
     }
 
-    pub(crate) fn declare_param(&mut self, param: &Param) -> Result<SymbolId, SemanticError> {
+    pub(crate) fn declare_param(&mut self, param: &Var) -> Result<SymbolId, SemanticError> {
         self.declare_symbol(
             param.name.clone(),
             SymbolKind::Parameter,
-            Type::from_btype(param.btype),
+            param.ty.clone(),
             param.span,
             StorageClass::Parameter,
         )
@@ -252,5 +249,13 @@ impl SymbolTable {
         }
 
         None
+    }
+}
+
+fn is_const_decl(ty: &Type) -> bool {
+    match ty {
+        Type::BType { is_const, .. } => *is_const,
+        Type::Array { element, .. } => is_const_decl(element),
+        Type::Function(_) => false,
     }
 }
