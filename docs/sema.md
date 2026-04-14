@@ -110,13 +110,15 @@ File:
 Current semantic type forms:
 
 1. `Type::BType { kind, is_const }`
-2. `Type::Array { element, length }`
-3. `Type::Function(FunctionType)`
+2. `Type::Pointer(Box<Type>)`
+3. `Type::Array { element, length }`
+4. `Type::Function(FunctionType)`
 
 Current array-length states:
 
-1. `ArrayLength::Expr(Box<Node>)` during lowered semantic AST construction
-2. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
+1. `ArrayLength::Omitted` for syntax like `[]` that has not yet been validated semantically
+2. `ArrayLength::Expr(Box<Node>)` during lowered semantic AST construction
+3. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
 
 Important details:
 
@@ -124,7 +126,10 @@ Important details:
 2. arrays are treated as inherently non-assignable containers
 3. array element const-ness is represented by the element type
 4. implicit-conversion checks ignore const qualification where appropriate
-5. array lengths start as lowered semantic expressions and are resolved to `u64` during checking
+5. lowering preserves omitted array lengths instead of deciding immediately whether they mean a pointer
+6. the checker is responsible for validating where `ArrayLength::Omitted` is legal
+7. the checker converts an outermost omitted array length in parameter position into pointer type decay
+8. all remaining array lengths are resolved to `u64` during checking
 
 Representative helpers:
 

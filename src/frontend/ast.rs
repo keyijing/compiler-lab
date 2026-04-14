@@ -32,6 +32,12 @@ impl BType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompUnit {
     pub items: Vec<CompUnitItem>,
     pub span: Span,
@@ -44,10 +50,10 @@ pub enum CompUnitItem {
 }
 
 impl CompUnitItem {
-    pub fn span(&self) -> Span {
+    pub fn span(&self) -> &Span {
         match self {
             Self::Decl(decl) => decl.span(),
-            Self::FuncDef(func) => func.span,
+            Self::FuncDef(func) => &func.span,
         }
     }
 }
@@ -59,10 +65,10 @@ pub enum Decl {
 }
 
 impl Decl {
-    pub fn span(&self) -> Span {
+    pub fn span(&self) -> &Span {
         match self {
-            Self::Const(decl) => decl.span,
-            Self::Var(decl) => decl.span,
+            Self::Const(decl) => &decl.span,
+            Self::Var(decl) => &decl.span,
         }
     }
 }
@@ -96,30 +102,32 @@ pub struct VarDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Declarator {
-    Identifier {
-        name: String,
-        span: Span,
+pub struct Declarator {
+    pub ident: Ident,
+    pub ops: Vec<DeclaratorOp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeclaratorOp {
+    Pointer {
+        start: crate::frontend::token::SourcePos,
     },
     Array {
-        base: Box<Declarator>,
-        length: Expr,
-        span: Span,
+        length: Option<Expr>,
+        end: crate::frontend::token::SourcePos,
     },
 }
 
 impl Declarator {
     pub fn span(&self) -> Span {
-        match self {
-            Self::Identifier { span, .. } | Self::Array { span, .. } => *span,
+        let mut span = self.ident.span;
+        for op in self.ops.iter() {
+            match op {
+                DeclaratorOp::Pointer { start } => span.start = *start,
+                DeclaratorOp::Array { end, .. } => span.end = *end,
+            }
         }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Identifier { name, .. } => name,
-            Self::Array { base, .. } => base.name(),
-        }
+        span
     }
 }
 
@@ -135,7 +143,7 @@ pub struct FuncDef {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncParam {
     pub btype: BType,
-    pub name: String,
+    pub declarator: Declarator,
     pub span: Span,
 }
 
@@ -429,17 +437,32 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     }
 
     fn declarator(&mut self, declarator: &Declarator, indent: usize) -> fmt::Result {
-        match declarator {
-            Declarator::Identifier { name, .. } => {
-                self.line(indent, format_args!("IdentifierDecl name={name}"))
+        self.declarator_ops(declarator, 0, indent)
+    }
+
+    fn declarator_ops(
+        &mut self,
+        declarator: &Declarator,
+        op_index: usize,
+        indent: usize,
+    ) -> fmt::Result {
+        match declarator.ops.get(op_index) {
+            Some(DeclaratorOp::Pointer { .. }) => {
+                self.line(indent, "PointerDecl")?;
+                self.line(indent + 1, "Base")?;
+                self.declarator_ops(declarator, op_index + 1, indent + 2)
             }
-            Declarator::Array { base, length, .. } => {
+            Some(DeclaratorOp::Array { length, .. }) => {
                 self.line(indent, "ArrayDecl")?;
                 self.line(indent + 1, "Base")?;
-                self.declarator(base, indent + 2)?;
-                self.line(indent + 1, "Length")?;
-                self.expr(length, indent + 2)
+                self.declarator_ops(declarator, op_index + 1, indent + 2)?;
+                if let Some(length) = length {
+                    self.line(indent + 1, "Length")?;
+                    self.expr(length, indent + 2)?;
+                }
+                Ok(())
             }
+            None => self.line(indent, format_args!("IdentifierDecl name={}", declarator.ident.name)),
         }
     }
 
@@ -457,10 +480,8 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     }
 
     fn func_param(&mut self, param: &FuncParam, indent: usize) -> fmt::Result {
-        self.line(
-            indent,
-            format_args!("FuncParam name={} type={}", param.name, param.btype),
-        )
+        self.line(indent, format_args!("FuncParam type={}", param.btype))?;
+        self.declarator(&param.declarator, indent + 1)
     }
 
     fn block(&mut self, block: &Block, indent: usize) -> fmt::Result {

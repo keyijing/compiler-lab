@@ -37,6 +37,8 @@ pub enum SemanticErrorKind {
         found: Type,
         context: &'static str,
     },
+    UnsizedArrayOutsideParam,
+    InvalidArrayLengthOmission,
     InvalidArrayLength,
     NonConstantExpression {
         context: &'static str,
@@ -86,6 +88,12 @@ impl fmt::Display for SemanticErrorKind {
                 found,
                 context,
             } => write!(f, "{context} expects `{expected}`, found `{found}`"),
+            Self::UnsizedArrayOutsideParam => {
+                f.write_str("only function parameters may omit an array length")
+            }
+            Self::InvalidArrayLengthOmission => {
+                f.write_str("only the outermost array declarator may omit its length")
+            }
             Self::InvalidArrayLength => f.write_str("array length must be non-negative"),
             Self::NonConstantExpression { context } => {
                 write!(f, "{context} must be a constant expression")

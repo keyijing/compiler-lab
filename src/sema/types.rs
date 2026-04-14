@@ -5,6 +5,7 @@ use crate::sema::ast::{Node, NodeKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayLength {
+    Omitted,
     Expr(Box<Node>),
     Const(u64),
 }
@@ -15,6 +16,7 @@ pub enum Type {
         kind: BTypeKind,
         is_const: bool,
     },
+    Pointer(Box<Type>),
     Array {
         element: Box<Type>,
         length: ArrayLength,
@@ -54,6 +56,7 @@ impl Type {
     pub fn with_const(self, is_const: bool) -> Self {
         match self {
             Self::BType { kind, .. } => Self::BType { kind, is_const },
+            Self::Pointer(pointee) => Self::Pointer(pointee),
             Self::Array { element, length } => Self::Array { element, length },
             Self::Function(function) => Self::Function(function),
         }
@@ -82,6 +85,7 @@ impl Type {
     pub fn is_const(&self) -> bool {
         match self {
             Self::BType { is_const, .. } => *is_const,
+            Self::Pointer(_) => false,
             Self::Array { .. } => true,
             Self::Function(_) => false,
         }
@@ -90,6 +94,7 @@ impl Type {
     fn matches_ignoring_const(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::BType { kind: lhs, .. }, Self::BType { kind: rhs, .. }) => lhs == rhs,
+            (Self::Pointer(lhs), Self::Pointer(rhs)) => lhs.matches_ignoring_const(rhs),
             (
                 Self::Array {
                     element: lhs_element,
@@ -108,7 +113,13 @@ impl Type {
     }
 
     pub fn can_implicitly_convert_to(&self, target: &Self) -> bool {
-        self.matches_ignoring_const(target) || (self.is_scalar() && target.is_scalar())
+        self.matches_ignoring_const(target)
+            || matches!(
+                (self, target),
+                (Self::Array { element, .. }, Self::Pointer(target))
+                    if element.matches_ignoring_const(target)
+            )
+            || (self.is_scalar() && target.is_scalar())
     }
 }
 
@@ -140,9 +151,11 @@ impl fmt::Display for Type {
                     f.write_str(kind.lexeme())
                 }
             }
+            Self::Pointer(pointee) => write!(f, "*{pointee}"),
             Self::Array { element, length } => {
                 f.write_str("[")?;
                 match length {
+                    ArrayLength::Omitted => {}
                     ArrayLength::Expr(length) => fmt_type_expr(length, f)?,
                     ArrayLength::Const(length) => write!(f, "{length}")?,
                 }

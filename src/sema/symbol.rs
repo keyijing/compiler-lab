@@ -255,6 +255,7 @@ impl SymbolTable {
 fn is_const_decl(ty: &Type) -> bool {
     match ty {
         Type::BType { is_const, .. } => *is_const,
+        Type::Pointer(_) => false,
         Type::Array { element, .. } => is_const_decl(element),
         Type::Function(_) => false,
     }

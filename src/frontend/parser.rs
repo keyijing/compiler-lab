@@ -2,7 +2,8 @@ use std::fmt;
 
 use crate::frontend::ast::{
     Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
-    ConstDef, Decl, Declarator, Expr, ExprKind, FuncDef, FuncParam, Stmt, StmtKind, UnaryOp,
+    ConstDef, Decl, Declarator, DeclaratorOp, Expr, ExprKind, FuncDef, FuncParam, Ident, Stmt,
+    StmtKind, UnaryOp,
     VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
@@ -189,10 +190,14 @@ struct VarDefParser;
 #[derive(Debug, Clone, Copy, Default)]
 struct DeclaratorParser;
 
-#[derive(Debug, Clone)]
-struct ArrayParser {
-    base: Declarator,
-}
+#[derive(Debug, Clone, Copy, Default)]
+struct PointerDeclaratorParser;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ArrayDeclaratorParser;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PrimaryDeclaratorParser;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct BTypeParser;
@@ -254,12 +259,6 @@ struct IndexExpressionParser {
 #[derive(Debug, Clone, Copy, Default)]
 struct PrimaryExpressionParser;
 
-impl ArrayParser {
-    fn new(base: Declarator) -> Self {
-        Self { base }
-    }
-}
-
 impl BinaryExpressionParser {
     fn new(min_precedence: u8) -> Self {
         Self { min_precedence }
@@ -282,11 +281,6 @@ impl Parser for CompUnitParser {
     type Output = CompUnit;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        let start = if let Some(token) = state.peek_token() {
-            token.span.start
-        } else {
-            return Err(state.error("declaration or function"));
-        };
         let mut items = Vec::new();
 
         while state.peek_token().is_some() {
@@ -300,14 +294,21 @@ impl Parser for CompUnitParser {
             items.push(item);
         }
 
-        let end = if let Some(item) = items.last() {
-            item.span().end
-        } else {
-            start
+        let err = state.error("declaration or function");
+        let Some(start) = items.first() else {
+            return Err(err);
         };
-        let span = Span { start, end };
+        let Some(end) = items.last() else {
+            return Err(err);
+        };
 
-        Ok(CompUnit { items, span })
+        Ok(CompUnit {
+            span: Span {
+                start: start.span().start,
+                end: end.span().end
+            },
+            items,
+        })
     }
 }
 
@@ -362,12 +363,12 @@ impl Parser for ConstDefParser {
         let end = init.span.end;
 
         Ok(ConstDef {
-            declarator: declarator.clone(),
             init,
             span: Span {
                 start: declarator.span().start,
                 end,
             },
+            declarator: declarator,
         })
     }
 }
@@ -418,12 +419,12 @@ impl Parser for VarDefParser {
         };
 
         Ok(VarDef {
-            declarator: declarator.clone(),
             init,
             span: Span {
                 start: declarator.span().start,
                 end,
             },
+            declarator: declarator,
         })
     }
 }
@@ -432,42 +433,76 @@ impl Parser for DeclaratorParser {
     type Output = Declarator;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        let ident = IdentifierParser.parse(state)?;
-        let declarator = Declarator::Identifier {
-            name: ident.name,
-            span: ident.span,
-        };
+        PointerDeclaratorParser.parse(state)
+    }
+}
 
-        if state.peek_matches(|kind| matches!(kind, TokenKind::LBracket)) {
-            ArrayParser::new(declarator).parse(state)
-        } else {
+impl Parser for PointerDeclaratorParser {
+    type Output = Declarator;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        if state.peek_matches(|kind| matches!(kind, TokenKind::Star)) {
+            let star =
+                TokenParser::new(|kind| matches!(kind, TokenKind::Star), "`*`").parse(state)?;
+            let mut declarator = PointerDeclaratorParser.parse(state)?;
+            declarator.ops.push(DeclaratorOp::Pointer {
+                start: star.span.start,
+            });
             Ok(declarator)
+        } else {
+            ArrayDeclaratorParser.parse(state)
         }
     }
 }
 
-impl Parser for ArrayParser {
+impl Parser for ArrayDeclaratorParser {
     type Output = Declarator;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        let start = self.base.span().start;
-        TokenParser::new(|kind| matches!(kind, TokenKind::LBracket), "`[`").parse(state)?;
-        let length = ExpressionParser.parse(state)?;
-        let close =
-            TokenParser::new(|kind| matches!(kind, TokenKind::RBracket), "`]`").parse(state)?;
-        let (base, end) = if state.peek_matches(|kind| matches!(kind, TokenKind::LBracket)) {
-            let base = ArrayParser::new(self.base).parse(state)?;
-            let end = base.span().end;
-            (base, end)
-        } else {
-            (self.base, close.span.end)
-        };
+        let mut declarator = PrimaryDeclaratorParser.parse(state)?;
 
-        Ok(Declarator::Array {
-            span: Span { start, end },
-            base: Box::new(base),
-            length,
-        })
+        while state.peek_matches(|kind| matches!(kind, TokenKind::LBracket)) {
+            state.next_token();
+            if let Some(close) = try_parse(
+                TokenParser::new(|kind| matches!(kind, TokenKind::RBracket), "`]`"),
+                state,
+            ) {
+                declarator.ops.push(DeclaratorOp::Array {
+                    length: None,
+                    end: close.span.end,
+                });
+                continue;
+            }
+            let length = ExpressionParser.parse(state)?;
+            let close =
+                TokenParser::new(|kind| matches!(kind, TokenKind::RBracket), "`]`").parse(state)?;
+            declarator.ops.push(DeclaratorOp::Array {
+                length: Some(length),
+                end: close.span.end,
+            });
+        }
+
+        Ok(declarator)
+    }
+}
+
+impl Parser for PrimaryDeclaratorParser {
+    type Output = Declarator;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        if let Some(ident) = try_parse(IdentifierParser, state) {
+            Ok(Declarator {
+                ident,
+                ops: Vec::new(),
+            })
+        } else if state.peek_matches(|kind| matches!(kind, TokenKind::LParen)) {
+            state.next_token();
+            let declarator = PointerDeclaratorParser.parse(state)?;
+            TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
+            Ok(declarator)
+        } else {
+            Err(state.error("identifier or `(`"))
+        }
     }
 }
 
@@ -590,14 +625,14 @@ impl Parser for FuncParamParser {
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         let btype = BTypeParser.parse(state)?;
         let start = btype.span.start;
-        let ident = IdentifierParser.parse(state)?;
+        let declarator = DeclaratorParser.parse(state)?;
 
         Ok(FuncParam {
             btype,
-            name: ident.name,
+            declarator: declarator.clone(),
             span: Span {
                 start,
-                end: ident.span.end,
+                end: declarator.span().end,
             },
         })
     }
@@ -1016,12 +1051,6 @@ impl Parser for PrimaryExpressionParser {
     }
 }
 
-#[derive(Debug)]
-struct Ident {
-    name: String,
-    span: Span,
-}
-
 impl fmt::Display for ParseErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1046,12 +1075,12 @@ impl std::error::Error for ParseError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        CompUnitParser, ExpressionParser, ParseError, ParseErrorKind, Parser, ParserState,
-        StmtParser,
+        CompUnitParser, ExpressionParser, FuncParamParser, ParseError, ParseErrorKind, Parser,
+        ParserState, StmtParser, VarDeclParser,
     };
     use crate::frontend::ast::{
-        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, Declarator, Expr, ExprKind, Stmt,
-        StmtKind, UnaryOp,
+        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, DeclaratorOp, Expr,
+        ExprKind, Stmt, StmtKind, UnaryOp,
     };
     use crate::frontend::lexer::Lexer;
     use crate::frontend::token::{Token, TokenKind};
@@ -1289,46 +1318,86 @@ mod tests {
         match &unit.items[0] {
             CompUnitItem::Decl(Decl::Var(decl)) => {
                 assert_eq!(decl.defs.len(), 2);
+                assert_eq!(decl.defs[0].declarator.ident.name, "values");
                 assert!(matches!(
-                    &decl.defs[0].declarator,
-                    Declarator::Array {
-                        base,
-                        length: Expr {
+                    decl.defs[0].declarator.ops.as_slice(),
+                    [DeclaratorOp::Array {
+                        length: Some(Expr {
                             kind: ExprKind::IntLiteral(value),
                             ..
-                        },
+                        }),
                         ..
-                    } if matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "values")
-                        && value == "10"
+                    }] if value == "10"
                 ));
+                assert_eq!(decl.defs[1].declarator.ident.name, "matrix");
                 assert!(matches!(
-                    &decl.defs[1].declarator,
-                    Declarator::Array {
-                        base,
-                        length: Expr {
-                            kind: ExprKind::Binary {
-                                op: BinaryOp::Add,
-                                ..
-                            },
-                            ..
-                        },
-                        ..
-                    } if matches!(
-                            base.as_ref(),
-                            Declarator::Array {
-                                base,
-                                length: Expr {
-                                    kind: ExprKind::IntLiteral(value),
+                    decl.defs[1].declarator.ops.as_slice(),
+                    [
+                        DeclaratorOp::Array {
+                            length: Some(Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinaryOp::Add,
                                     ..
                                 },
                                 ..
-                            } if value == "2"
-                                && matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "matrix")
-                        )
+                            }),
+                            ..
+                        },
+                        DeclaratorOp::Array {
+                            length: Some(Expr {
+                                kind: ExprKind::IntLiteral(value),
+                                ..
+                            }),
+                            ..
+                        }
+                    ] if value == "2"
                 ));
                 assert!(matches!(
                     decl.defs[1].init.as_ref().map(|expr| &expr.kind),
                     Some(ExprKind::Identifier(name)) if name == "seed"
+                ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_pointer_and_array_declarator_precedence() {
+        let tokens = Lexer::tokenize("int *values[10], (*matrix)[2];").unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let unit = CompUnitParser.parse(&mut state).unwrap();
+
+        match &unit.items[0] {
+            CompUnitItem::Decl(Decl::Var(decl)) => {
+                assert_eq!(decl.defs.len(), 2);
+                assert_eq!(decl.defs[0].declarator.ident.name, "values");
+                assert!(matches!(
+                    decl.defs[0].declarator.ops.as_slice(),
+                    [
+                        DeclaratorOp::Array {
+                            length: Some(Expr {
+                                kind: ExprKind::IntLiteral(value),
+                                ..
+                            }),
+                            ..
+                        },
+                        DeclaratorOp::Pointer { .. }
+                    ] if value == "10"
+                ));
+                assert_eq!(decl.defs[1].declarator.ident.name, "matrix");
+                assert!(matches!(
+                    decl.defs[1].declarator.ops.as_slice(),
+                    [
+                        DeclaratorOp::Pointer { .. },
+                        DeclaratorOp::Array {
+                            length: Some(Expr {
+                                kind: ExprKind::IntLiteral(value),
+                                ..
+                            }),
+                            ..
+                        }
+                    ] if value == "2"
                 ));
             }
             other => panic!("unexpected item: {other:?}"),
@@ -1345,17 +1414,16 @@ mod tests {
         match &unit.items[0] {
             CompUnitItem::Decl(Decl::Const(decl)) => {
                 assert_eq!(decl.defs.len(), 1);
+                assert_eq!(decl.defs[0].declarator.ident.name, "mask");
                 assert!(matches!(
-                    &decl.defs[0].declarator,
-                    Declarator::Array {
-                        base,
-                        length: Expr {
+                    decl.defs[0].declarator.ops.as_slice(),
+                    [DeclaratorOp::Array {
+                        length: Some(Expr {
                             kind: ExprKind::IntLiteral(value),
                             ..
-                        },
+                        }),
                         ..
-                    } if matches!(base.as_ref(), Declarator::Identifier { name, .. } if name == "mask")
-                        && value == "8"
+                    }] if value == "8"
                 ));
                 assert!(matches!(
                     decl.defs[0].init.kind,
@@ -1364,6 +1432,82 @@ mod tests {
             }
             other => panic!("unexpected item: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_function_params_with_unsized_outer_array_dimensions() {
+        let tokens =
+            Lexer::tokenize("int sum(int values[], int matrix[][2]) { return values[0]; }")
+                .unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let unit = CompUnitParser.parse(&mut state).unwrap();
+
+        match &unit.items[0] {
+            CompUnitItem::FuncDef(func) => {
+                assert_eq!(func.params.len(), 2);
+                assert_eq!(func.params[0].declarator.ident.name, "values");
+                assert!(matches!(
+                    func.params[0].declarator.ops.as_slice(),
+                    [DeclaratorOp::Array { length: None, .. }]
+                ));
+                assert_eq!(func.params[1].declarator.ident.name, "matrix");
+                assert!(matches!(
+                    func.params[1].declarator.ops.as_slice(),
+                    [
+                        DeclaratorOp::Array {
+                            length: None,
+                            ..
+                        },
+                        DeclaratorOp::Array {
+                            length: Some(Expr {
+                                kind: ExprKind::IntLiteral(value),
+                                ..
+                            }),
+                            ..
+                        }
+                    ] if value == "2"
+                ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_unsized_array_declarators_outside_params() {
+        let tokens = Lexer::tokenize("int values[];").unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let decl = VarDeclParser.parse(&mut state).unwrap();
+
+        assert_eq!(decl.defs[0].declarator.ident.name, "values");
+        assert!(matches!(
+            decl.defs[0].declarator.ops.as_slice(),
+            [DeclaratorOp::Array { length: None, .. }]
+        ));
+    }
+
+    #[test]
+    fn parse_unsized_non_outer_param_dimensions() {
+        let tokens = Lexer::tokenize("int matrix[2][]").unwrap();
+        let mut state = ParserState::new(tokens);
+
+        let param = FuncParamParser.parse(&mut state).unwrap();
+
+        assert_eq!(param.declarator.ident.name, "matrix");
+        assert!(matches!(
+            param.declarator.ops.as_slice(),
+            [
+                DeclaratorOp::Array {
+                    length: Some(Expr {
+                        kind: ExprKind::IntLiteral(value),
+                        ..
+                    }),
+                    ..
+                },
+                DeclaratorOp::Array { length: None, .. }
+            ] if value == "2"
+        ));
     }
 
     #[test]

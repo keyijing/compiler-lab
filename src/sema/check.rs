@@ -101,27 +101,62 @@ impl Checker {
         }
     }
 
-    fn resolve_type(&mut self, ty: Type) -> Result<Type, SemanticError> {
+    fn resolve_decl_type(&mut self, ty: &Type, span: Span) -> Result<Type, SemanticError> {
+        self.resolve_type(ty, span, false, false)
+    }
+
+    fn resolve_param_type(&mut self, ty: &Type, span: Span) -> Result<Type, SemanticError> {
+        self.resolve_type(ty, span, true, true)
+    }
+
+    fn resolve_type(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        allow_outer_unsized_array: bool,
+        in_param_context: bool,
+    ) -> Result<Type, SemanticError> {
         match ty {
+            Type::Pointer(pointee) => Ok(Type::Pointer(Box::new(
+                self.resolve_type(pointee, span, false, in_param_context)?,
+            ))),
             Type::Array { element, length } => {
-                let length = match length {
-                    ArrayLength::Expr(length) => ArrayLength::Const(
-                        u64::try_from(self.eval_const_expr(&length, "array length")?).map_err(
-                            |_| SemanticError {
-                                kind: SemanticErrorKind::InvalidArrayLength,
-                                span: length.span,
-                            },
-                        )?,
-                    ),
-                    ArrayLength::Const(length) => ArrayLength::Const(length),
-                };
-                Ok(Type::Array {
-                    element: Box::new(self.resolve_type(*element)?),
-                    length,
-                })
+                let element = Box::new(self.resolve_type(element, span, false, in_param_context)?);
+                match length {
+                    ArrayLength::Omitted => {
+                        if allow_outer_unsized_array {
+                            Ok(Type::Pointer(element))
+                        } else {
+                            Err(SemanticError {
+                                kind: if in_param_context {
+                                    SemanticErrorKind::InvalidArrayLengthOmission
+                                } else {
+                                    SemanticErrorKind::UnsizedArrayOutsideParam
+                                },
+                                span,
+                            })
+                        }
+                    }
+                    ArrayLength::Expr(length) => Ok(Type::Array {
+                        element,
+                        length: ArrayLength::Const(
+                            u64::try_from(self.eval_const_expr(&length, "array length")?)
+                                .map_err(|_| SemanticError {
+                                    kind: SemanticErrorKind::InvalidArrayLength,
+                                    span: length.span,
+                                })?,
+                        ),
+                    }),
+                    ArrayLength::Const(length) => Ok(Type::Array {
+                        element,
+                        length: ArrayLength::Const(*length),
+                    }),
+                }
             }
-            Type::BType { kind, is_const } => Ok(Type::BType { kind, is_const }),
-            Type::Function(function) => Ok(Type::Function(function)),
+            Type::BType { kind, is_const } => Ok(Type::BType {
+                kind: *kind, is_const: *is_const
+            }),
+            Type::Function(function) => Ok(Type::Function(function.clone())),
         }
     }
 }
@@ -139,9 +174,14 @@ impl AstVisitor for Checker {
     fn visit(&mut self, node: &Node) -> Result<Self::Output, Self::Error> {
         match &node.kind {
             NodeKind::FuncDef(func) => {
-                self.symbols.declare_function(func)?;
-                self.symbols.enter_function_scope(func);
-                for param in &func.params {
+                let mut resolved_func = func.clone();
+                for param in &mut resolved_func.params {
+                    param.ty = self.resolve_param_type(&param.ty, param.span)?;
+                }
+
+                self.symbols.declare_function(&resolved_func)?;
+                self.symbols.enter_function_scope(&resolved_func);
+                for param in &resolved_func.params {
                     self.symbols.declare_param(param)?;
                 }
                 let result = self.visit(func.body.as_ref());
@@ -150,7 +190,7 @@ impl AstVisitor for Checker {
                 Ok(None)
             }
             NodeKind::Decl(decl) => {
-                let resolved_ty = self.resolve_type(decl.var.ty.clone())?;
+                let resolved_ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
                 self.symbols.declare_decl(decl, resolved_ty.clone())?;
                 if !self.is_nop(&decl.init) {
                     let init_ty = self
@@ -499,7 +539,7 @@ impl AstVisitor for Checker {
                     });
                 }
                 let ty = match base_ty {
-                    Type::Array { element, .. } => *element,
+                    Type::Array { element, .. } | Type::Pointer(element) => *element,
                     found => {
                         return Err(SemanticError {
                             kind: SemanticErrorKind::InvalidIndexBase { found },

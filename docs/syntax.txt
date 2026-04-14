@@ -7,13 +7,16 @@ ConstDef      ::= Declarator "=" ConstInitVal;
 ConstInitVal  ::= ConstExp;
 VarDecl       ::= BType VarDef {"," VarDef} ";";
 VarDef        ::= Declarator ["=" InitVal];
-Declarator    ::= IDENT {"[" Exp "]"};
+Declarator    ::= PointerDeclarator;
+PointerDeclarator ::= "*" PointerDeclarator | ArrayDeclarator;
+ArrayDeclarator ::= PrimaryDeclarator {"[" [Exp] "]"};
+PrimaryDeclarator ::= IDENT | "(" Declarator ")";
 InitVal       ::= Exp;
 
 FuncDef       ::= FuncType IDENT "(" [FuncFParams] ")" Block;
 FuncType      ::= "void" | "int" | "bool";
 FuncFParams   ::= FuncFParam {"," FuncFParam};
-FuncFParam    ::= BType IDENT;
+FuncFParam    ::= BType Declarator;
 
 Block         ::= "{" {BlockItem} "}";
 BlockItem     ::= Decl | Stmt;

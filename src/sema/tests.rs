@@ -291,3 +291,109 @@ fn reject_negative_array_lengths() {
 
     assert_eq!(error.kind, SemanticErrorKind::InvalidArrayLength);
 }
+
+#[test]
+fn reject_unsized_non_outer_param_dimensions() {
+    let error = analyze_err("int sum(int matrix[2][]) { return 0; }");
+
+    assert_eq!(error.kind, SemanticErrorKind::InvalidArrayLengthOmission);
+}
+
+#[test]
+fn reject_unsized_arrays_outside_params() {
+    let error = analyze_err("int values[];");
+
+    assert_eq!(error.kind, SemanticErrorKind::UnsizedArrayOutsideParam);
+}
+
+#[test]
+fn preserve_pointer_array_declarator_shape() {
+    let symbols = analyze("int *values[3]; int (*matrix)[2];");
+    let values = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "values")
+        .unwrap();
+    let matrix = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "matrix")
+        .unwrap();
+
+    assert_eq!(
+        values.ty,
+        Type::Array {
+            element: Box::new(Type::Pointer(Box::new(Type::int()))),
+            length: ArrayLength::Const(3),
+        }
+    );
+    assert_eq!(
+        matrix.ty,
+        Type::Pointer(Box::new(Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Const(2),
+        }))
+    );
+}
+
+#[test]
+fn decay_array_params_to_pointer_types() {
+    let symbols =
+        analyze("int first(int values[]) { return values[0]; } int main() { int values[3]; return first(values); }");
+    let first = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "first")
+        .unwrap();
+
+    assert_eq!(
+        first.ty,
+        Type::Function(FunctionType {
+            return_type: Box::new(Type::int()),
+            params: vec![Type::Pointer(Box::new(Type::int()))],
+        })
+    );
+}
+
+#[test]
+fn allow_passing_multidimensional_arrays_to_unsized_outer_params() {
+    let symbols = analyze(
+        "int pick(int matrix[][2]) { return matrix[0][1]; } int main() { int matrix[3][2]; return pick(matrix); }",
+    );
+    let pick = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "pick")
+        .unwrap();
+
+    assert_eq!(
+        pick.ty,
+        Type::Function(FunctionType {
+            return_type: Box::new(Type::int()),
+            params: vec![Type::Pointer(Box::new(Type::Array {
+                element: Box::new(Type::int()),
+                length: ArrayLength::Const(2),
+            }))],
+        })
+    );
+}
+
+#[test]
+fn lower_unsized_array_params_into_omitted_array_lengths() {
+    let tokens = Lexer::tokenize("int first(int values[]) { return values[0]; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = lower_comp_unit(&unit);
+    let items = ast.iter().collect::<Vec<_>>();
+
+    let NodeKind::FuncDef(func) = &items[0].kind else {
+        panic!("expected lowered function");
+    };
+
+    assert_eq!(
+        func.params[0].ty,
+        Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Omitted,
+        }
+    );
+}

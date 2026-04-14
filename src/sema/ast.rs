@@ -208,8 +208,8 @@ fn lower_func_def(func: &syntax::FuncDef) -> Node {
 
 fn lower_param(param: &syntax::FuncParam) -> Var {
     Var {
-        ty: Type::from_btype(param.btype),
-        name: param.name.clone(),
+        ty: lower_type(param.btype, &param.declarator, false),
+        name: param.declarator.ident.name.clone(),
         span: param.span,
     }
 }
@@ -217,19 +217,27 @@ fn lower_param(param: &syntax::FuncParam) -> Var {
 fn lower_var(btype: BType, declarator: &syntax::Declarator, is_const: bool) -> Var {
     Var {
         ty: lower_type(btype, declarator, is_const),
-        name: declarator.name().to_string(),
+        name: declarator.ident.name.clone(),
         span: declarator.span(),
     }
 }
 
 fn lower_type(btype: BType, declarator: &syntax::Declarator, is_const: bool) -> Type {
-    match declarator {
-        syntax::Declarator::Identifier { .. } => Type::from_btype(btype).with_const(is_const),
-        syntax::Declarator::Array { base, length, .. } => Type::Array {
-            element: Box::new(lower_type(btype, base, is_const)),
-            length: ArrayLength::Expr(Box::new(lower_expr(length))),
-        },
-    }
+    declarator
+        .ops
+        .iter()
+        .rev()
+        .fold(Type::from_btype(btype).with_const(is_const), |ty, op| match op {
+            syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
+            syntax::DeclaratorOp::Array { length: Some(length), .. } => Type::Array {
+                element: Box::new(ty),
+                length: ArrayLength::Expr(Box::new(lower_expr(length))),
+            },
+            syntax::DeclaratorOp::Array { length: None, .. } => Type::Array {
+                element: Box::new(ty),
+                length: ArrayLength::Omitted,
+            },
+        })
 }
 
 fn lower_block(block: &syntax::Block) -> Node {

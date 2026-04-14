@@ -88,7 +88,7 @@ The parser currently handles:
 1. Translation units made of top-level declarations and function definitions.
 2. `const` declarations.
 3. Variable declarations with optional initializers.
-4. Declarators built from `IDENT` plus zero or more array dimensions.
+4. Declarators built from identifiers, pointer prefixes, grouping parentheses, and array suffixes.
 5. Function definitions with parameter lists and block bodies.
 6. Block statements.
 7. `if` / `else`.
@@ -100,8 +100,11 @@ The parser currently handles:
 Declarator behavior:
 
 1. `ConstDef` and `VarDef` store a `frontend::ast::Declarator`.
-2. Array dimensions stay syntax-level expressions in the frontend AST.
-3. Multi-dimensional arrays are parsed outermost-first, so `matrix[a][b]` lowers to an outer dimension `a` whose base is an inner dimension `b`.
+2. `Declarator` stores the parsed identifier plus a flat `ops: Vec<DeclaratorOp>` sequence.
+3. `DeclaratorOp::Pointer` records prefix `*` operators and `DeclaratorOp::Array` records suffix `[]`.
+4. Array dimensions stay syntax-level expressions in the frontend AST, and `[]` is represented as `length: None`.
+5. Multi-dimensional arrays are parsed outermost-first, so `matrix[a][b]` stores `a` before `b` in `ops`.
+6. The parser accepts omitted array lengths uniformly; later semantic checking decides whether a given `[]` is valid in context.
 
 ## 5. Expression Parsing
 
