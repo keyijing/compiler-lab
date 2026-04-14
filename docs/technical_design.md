@@ -9,8 +9,8 @@ Implemented:
 1. lexical analysis
 2. parsing
 3. frontend AST construction
-4. semantic-tree lowering
-5. symbol-table construction during checking
+4. semantic AST normalization
+5. symbol-table construction during analysis
 6. type checking and control-flow validation
 
 Not implemented yet:
@@ -33,13 +33,13 @@ Source
 -> Vec<Token>
 -> Parser
 -> frontend::ast::CompUnit
--> sema::ast::lower_comp_unit
+-> sema::ast::normalize_comp_unit
 -> sema::ast::Node
--> sema::check::Checker
+-> sema::analyze::Analyzer
 -> SymbolTable or SemanticError
 ```
 
-The checker does not mutate the frontend AST. Instead, it works on a lowered semantic tree.
+The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree.
 
 ## 3. Source Layout
 
@@ -53,7 +53,7 @@ src/
 │   └── token.rs
 ├── sema/
 │   ├── ast.rs
-│   ├── check.rs
+│   ├── analyze.rs
 │   ├── error.rs
 │   ├── mod.rs
 │   ├── symbol.rs
@@ -115,7 +115,7 @@ The semantic layer lives under `src/sema`.
 
 It is split into:
 
-1. semantic-tree lowering
+1. semantic AST normalization
 2. semantic types
 3. symbol-table construction
 4. type checking and control-flow checking
@@ -170,6 +170,6 @@ The current design leaves clear next steps:
 The important separation to keep is:
 
 1. frontend AST stays syntax-oriented
-2. semantic `Node` stays checker-oriented
+2. semantic `Node` stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
-4. declaration sizes can stay syntax-shaped during lowering and become concrete during semantic checking
+4. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis

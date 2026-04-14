@@ -2,7 +2,7 @@
 
 ## 1. Purpose
 
-`src/sema/visitor.rs` provides a minimal reusable visitor for the lowered semantic tree in `src/sema/ast.rs`.
+`src/sema/visitor.rs` provides a minimal reusable visitor for the normalized semantic tree in `src/sema/ast.rs`.
 
 It exists to support passes that need:
 
@@ -16,7 +16,7 @@ There is no frontend visitor anymore. The visitor layer is semantic-only.
 
 1. `src/sema/ast.rs`
 2. `src/sema/visitor.rs`
-3. `src/sema/check.rs`
+3. `src/sema/analyze.rs`
 
 ## 3. Core API
 
@@ -54,7 +54,7 @@ This keeps simple visitors small:
 The visitor runs on the semantic tree produced by:
 
 ```rust
-let root = lower_comp_unit(&unit);
+let root = normalize_comp_unit(&unit);
 ```
 
 Important semantic node kinds:
@@ -78,9 +78,9 @@ Important semantic node kinds:
 
 ## 5. Current Main User
 
-The main visitor-based pass is `Checker` in `src/sema/check.rs`.
+The main visitor-based pass is `Analyzer` in `src/sema/analyze.rs`.
 
-`Checker` uses:
+`Analyzer` uses:
 
 1. `type Output = Option<NodeValue>`
 2. `None` for non-expression nodes
@@ -106,7 +106,7 @@ Override `visit` when:
 2. traversal order matters
 3. the node synthesizes a result
 
-Representative `Checker` cases:
+Representative `Analyzer` cases:
 
 1. `FuncDef`: enter function scope, visit body, leave function scope
 2. `Block`: enter block scope, visit children, leave block scope
@@ -115,10 +115,10 @@ Representative `Checker` cases:
 
 ## 7. Example
 
-This visitor counts identifier nodes in the lowered semantic tree:
+This visitor counts identifier nodes in the normalized semantic tree:
 
 ```rust
-use lab::sema::ast::{lower_comp_unit, Node, NodeKind};
+use lab::sema::ast::{normalize_comp_unit, Node, NodeKind};
 use lab::sema::visitor::{default_visit, AstVisitor};
 
 #[derive(Default)]
@@ -149,7 +149,7 @@ impl AstVisitor for CountVisitor {
 
 When adding a visitor-based pass:
 
-1. start from `lower_comp_unit(...)`
+1. start from `normalize_comp_unit(...)`
 2. keep traversal state in the visitor struct
 3. use `default_visit` only when its traversal order already matches the pass
 4. do not manually recurse and then call `default_visit` on the same node

@@ -1,12 +1,12 @@
 pub mod ast;
-pub mod check;
+pub mod analyze;
 pub mod error;
 pub mod symbol;
 pub mod types;
 pub mod visitor;
 
-pub use ast::{Decl, FuncDef, Node, NodeKind, SeqIter, Var, lower_comp_unit, seq_iter};
-pub use check::{Checker, NodeValue, analyze_comp_unit};
+pub use analyze::{Analyzer, NodeValue, analyze_comp_unit};
+pub use ast::{Decl, FuncDef, Node, NodeKind, SeqIter, Var, normalize_comp_unit, seq_iter};
 pub use error::{SemanticError, SemanticErrorKind};
 pub use symbol::{
     Scope, ScopeId, ScopeKind, StorageClass, Symbol, SymbolId, SymbolKind, SymbolTable,

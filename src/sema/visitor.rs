@@ -84,7 +84,7 @@ where
 mod tests {
     use crate::frontend::lexer::Lexer;
     use crate::frontend::parser::parse_comp_unit;
-    use crate::sema::ast::{Node, NodeKind, lower_comp_unit};
+    use crate::sema::ast::{Node, NodeKind, normalize_comp_unit};
     use crate::sema::visitor::{AstVisitor, default_visit};
 
     #[derive(Default)]
@@ -117,7 +117,7 @@ mod tests {
     fn visitor_can_compute_synthesized_attributes() {
         let tokens = Lexer::tokenize("int main() { return foo + bar; }").unwrap();
         let unit = parse_comp_unit(tokens).unwrap();
-        let ast = lower_comp_unit(&unit);
+        let ast = normalize_comp_unit(&unit);
 
         let mut visitor = CountVisitor;
         let count = visitor.visit(&ast).unwrap();

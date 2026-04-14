@@ -1,6 +1,6 @@
 use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
-use crate::sema::ast::{Node, NodeKind, lower_comp_unit};
+use crate::sema::ast::{Node, NodeKind, normalize_comp_unit};
 use crate::sema::visitor::{AstVisitor, default_visit};
 use crate::sema::{ArrayLength, SemanticError, SemanticErrorKind, SymbolKind, SymbolTable, Type};
 
@@ -14,18 +14,18 @@ pub struct NodeValue {
 pub fn analyze_comp_unit(
     unit: &crate::frontend::ast::CompUnit,
 ) -> Result<SymbolTable, SemanticError> {
-    let ast = lower_comp_unit(unit);
-    let mut checker = Checker::new();
-    checker.visit(&ast)?;
-    Ok(checker.symbols)
+    let ast = normalize_comp_unit(unit);
+    let mut analyzer = Analyzer::new();
+    analyzer.visit(&ast)?;
+    Ok(analyzer.symbols)
 }
 
-pub struct Checker {
+pub struct Analyzer {
     symbols: SymbolTable,
     loop_depth: usize,
 }
 
-impl Checker {
+impl Analyzer {
     pub fn new() -> Self {
         Self {
             symbols: SymbolTable::new(),
@@ -161,13 +161,13 @@ impl Checker {
     }
 }
 
-impl Default for Checker {
+impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl AstVisitor for Checker {
+impl AstVisitor for Analyzer {
     type Error = SemanticError;
     type Output = Option<NodeValue>;
 

@@ -6,11 +6,11 @@ This document describes the current semantic-analysis implementation under `src/
 
 Covered here:
 
-1. semantic lowering
+1. AST normalization
 2. semantic node structure
 3. semantic type system
 4. symbol-table design
-5. checker behavior
+5. analyzer behavior
 6. visitor usage inside semantic analysis
 
 ## 2. Entry Flow
@@ -19,9 +19,9 @@ Current semantic-analysis flow:
 
 ```text
 frontend::ast::CompUnit
--> sema::ast::lower_comp_unit
+-> sema::ast::normalize_comp_unit
 -> sema::ast::Node
--> sema::check::Checker
+-> sema::analyze::Analyzer
 -> SymbolTable or SemanticError
 ```
 
@@ -31,14 +31,14 @@ Public convenience entry:
 let symbols = analyze_comp_unit(&unit)?;
 ```
 
-This lowers the frontend AST and runs `Checker` over the lowered semantic tree.
+This normalizes the frontend AST and runs `Analyzer` over the normalized semantic tree.
 
 ## 3. Source Layout
 
 ```text
 src/sema/
 ├── ast.rs
-├── check.rs
+├── analyze.rs
 ├── error.rs
 ├── mod.rs
 ├── symbol.rs
@@ -49,31 +49,31 @@ src/sema/
 
 Responsibilities:
 
-1. `ast.rs`: lowered semantic tree and lowering entry
+1. `ast.rs`: normalized semantic tree and normalization entry
 2. `types.rs`: semantic type system
 3. `symbol.rs`: symbol and scope management
-4. `check.rs`: main checker
+4. `analyze.rs`: main analyzer
 5. `error.rs`: semantic diagnostics
 6. `visitor.rs`: shared semantic-tree traversal helper
 
-## 4. Semantic Lowering
+## 4. AST Normalization
 
 File:
 
 `src/sema/ast.rs`
 
-Lowering converts `frontend::ast::CompUnit` into a single semantic `Node`.
+Normalization converts `frontend::ast::CompUnit` into a single semantic `Node`.
 
-Why the lowered tree exists:
+Why the normalized tree exists:
 
 1. declarations become one node per declared symbol
 2. blocks and translation units become `Seq` chains
-3. the checker sees a smaller, checker-oriented shape than the syntax AST
+3. the analyzer sees a smaller, analysis-oriented shape than the syntax AST
 
 Entry point:
 
 ```rust
-let root: Node = lower_comp_unit(&unit);
+let root: Node = normalize_comp_unit(&unit);
 ```
 
 Important node kinds:
@@ -93,11 +93,11 @@ Important node kinds:
 13. `Call`
 14. `Index`
 
-Lowered declaration shape:
+Normalized declaration shape:
 
-1. `Decl` stores a semantic `Var { ty, name, span }` plus the lowered initializer.
+1. `Decl` stores a semantic `Var { ty, name, span }` plus the normalized initializer.
 2. Function parameters are also stored as `Vec<Var>` inside `FuncDef`.
-3. Lowering converts frontend `BType + Declarator` directly into semantic `Type`.
+3. Normalization converts frontend `BType + Declarator` directly into semantic `Type`.
 
 `Node::iter()` and `seq_iter(...)` are helpers for flattening `Seq` chains when simple iteration is more convenient than visitor-based traversal.
 
@@ -117,7 +117,7 @@ Current semantic type forms:
 Current array-length states:
 
 1. `ArrayLength::Omitted` for syntax like `[]` that has not yet been validated semantically
-2. `ArrayLength::Expr(Box<Node>)` during lowered semantic AST construction
+2. `ArrayLength::Expr(Box<Node>)` during normalized semantic AST construction
 3. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
 
 Important details:
@@ -126,10 +126,10 @@ Important details:
 2. arrays are treated as inherently non-assignable containers
 3. array element const-ness is represented by the element type
 4. implicit-conversion checks ignore const qualification where appropriate
-5. lowering preserves omitted array lengths instead of deciding immediately whether they mean a pointer
-6. the checker is responsible for validating where `ArrayLength::Omitted` is legal
-7. the checker converts an outermost omitted array length in parameter position into pointer type decay
-8. all remaining array lengths are resolved to `u64` during checking
+5. normalization preserves omitted array lengths instead of deciding immediately whether they mean a pointer
+6. the analyzer is responsible for validating where `ArrayLength::Omitted` is legal
+7. the analyzer converts an outermost omitted array length in parameter position into pointer type decay
+8. all remaining array lengths are resolved to `u64` during analysis
 
 Representative helpers:
 
@@ -148,7 +148,7 @@ File:
 
 `src/sema/symbol.rs`
 
-The symbol table is built incrementally while checking.
+The symbol table is built incrementally while analysis runs.
 
 A symbol records:
 
@@ -174,15 +174,15 @@ Current scope kinds:
 
 Design choice:
 
-There is no separate collect-then-check pipeline right now. `Checker` declares symbols while walking the lowered tree.
+There is no separate collect-then-analyze pipeline right now. `Analyzer` declares symbols while walking the normalized tree.
 
-## 7. Checker
+## 7. Analyzer
 
 File:
 
-`src/sema/check.rs`
+`src/sema/analyze.rs`
 
-`Checker` is the main semantic-analysis pass.
+`Analyzer` is the main semantic-analysis pass.
 
 Responsibilities:
 
@@ -209,12 +209,12 @@ NodeValue {
 }
 ```
 
-`Checker::visit` returns `Option<NodeValue>`:
+`Analyzer::visit` returns `Option<NodeValue>`:
 
 1. `Some(NodeValue)` for expression nodes
 2. `None` for declarations, statements, blocks, and functions
 
-`value` is only present for pure constant expressions that the checker can fold locally, such as integer and boolean literals plus unary and binary combinations of other foldable expressions.
+`value` is only present for pure constant expressions that the analyzer can fold locally, such as integer and boolean literals plus unary and binary combinations of other foldable expressions.
 
 ### 7.2 Assignment Model
 
@@ -233,8 +233,8 @@ Result behavior:
 
 Array lengths are checked during declaration processing:
 
-1. lowered types may still contain `ArrayLength::Expr`
-2. the checker requires each length expression to be scalar and foldable
+1. normalized types may still contain `ArrayLength::Expr`
+2. the analyzer requires each length expression to be scalar and foldable
 3. negative results are rejected
 4. successful lengths are rewritten to `ArrayLength::Const(u64)`
 5. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
@@ -251,7 +251,7 @@ The visitor API is intentionally minimal:
 2. one `default_visit` helper
 3. caller-selected output type
 
-The main current visitor client is `Checker`.
+The main current visitor client is `Analyzer`.
 
 See also:
 
@@ -290,7 +290,7 @@ Primary semantic tests live in:
 They currently cover:
 
 1. symbol-table construction
-2. lowered semantic tree shape
+2. normalized semantic tree shape
 3. duplicate declarations
 4. shadowing
 5. undefined names

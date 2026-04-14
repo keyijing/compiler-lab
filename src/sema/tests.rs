@@ -2,9 +2,9 @@ use crate::frontend::ast::BTypeKind;
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
-    ArrayLength, AstVisitor, Checker, FunctionType, NodeKind, ScopeKind, SemanticError,
+    Analyzer, ArrayLength, AstVisitor, FunctionType, NodeKind, ScopeKind, SemanticError,
     SemanticErrorKind, StorageClass, SymbolKind, SymbolTable, Type, analyze_comp_unit,
-    lower_comp_unit,
+    normalize_comp_unit,
 };
 
 fn analyze(source: &str) -> SymbolTable {
@@ -60,18 +60,18 @@ fn build_scopes_symbols_and_visit_results() {
     assert!(function_scope.symbols.contains_key("lhs"));
     assert!(function_scope.symbols.contains_key("rhs"));
 
-    let ast = lower_comp_unit(&unit);
+    let ast = normalize_comp_unit(&unit);
     let ast_items = ast.iter().collect::<Vec<_>>();
     let NodeKind::Decl(decl) = &ast_items[1].kind else {
-        panic!("expected lowered declaration");
+        panic!("expected normalized declaration");
     };
     let NodeKind::Identifier(_) = &decl.init.kind else {
         panic!("expected identifier initializer");
     };
 
-    let mut checker = Checker::new();
-    checker.visit(&ast).unwrap();
-    let value = checker
+    let mut analyzer = Analyzer::new();
+    analyzer.visit(&ast).unwrap();
+    let value = analyzer
         .visit(decl.init.as_ref())
         .unwrap()
         .expect("identifier initializer must have a value");
@@ -81,11 +81,11 @@ fn build_scopes_symbols_and_visit_results() {
 }
 
 #[test]
-fn expose_lowered_semantic_ast() {
+fn expose_normalized_semantic_ast() {
     let tokens = Lexer::tokenize("const int g = 1; int main() { int x = g; return x; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let _symbols = analyze_comp_unit(&unit).unwrap();
-    let ast = lower_comp_unit(&unit);
+    let ast = normalize_comp_unit(&unit);
     let items = ast.iter().collect::<Vec<_>>();
 
     assert_eq!(items.len(), 2);
@@ -98,10 +98,10 @@ fn expose_lowered_semantic_ast() {
     assert!(matches!(items[1].kind, NodeKind::FuncDef(_)));
 
     let NodeKind::FuncDef(func) = &items[1].kind else {
-        panic!("expected lowered function declaration");
+        panic!("expected normalized function declaration");
     };
     let NodeKind::Block { item: body } = &func.body.kind else {
-        panic!("expected lowered block body");
+        panic!("expected normalized block body");
     };
     let body_items = crate::sema::seq_iter(body).collect::<Vec<_>>();
 
@@ -379,14 +379,14 @@ fn allow_passing_multidimensional_arrays_to_unsized_outer_params() {
 }
 
 #[test]
-fn lower_unsized_array_params_into_omitted_array_lengths() {
+fn normalize_unsized_array_params_into_omitted_array_lengths() {
     let tokens = Lexer::tokenize("int first(int values[]) { return values[0]; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = lower_comp_unit(&unit);
+    let ast = normalize_comp_unit(&unit);
     let items = ast.iter().collect::<Vec<_>>();
 
     let NodeKind::FuncDef(func) = &items[0].kind else {
-        panic!("expected lowered function");
+        panic!("expected normalized function");
     };
 
     assert_eq!(
