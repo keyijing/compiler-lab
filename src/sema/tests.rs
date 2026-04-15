@@ -4,19 +4,21 @@ use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
     Analyzer, ArrayLength, BlockItem, CompUnitItem, ExprKind, FunctionType, ScopeKind,
     SemanticError, SemanticErrorKind, StmtKind, StorageClass, SymbolKind, SymbolTable, Type,
-    analyze_comp_unit, normalize_comp_unit,
+    analyze_normalized_comp_unit, normalize_comp_unit,
 };
 
 fn analyze(source: &str) -> SymbolTable {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    analyze_comp_unit(&unit).unwrap()
+    let ast = normalize_comp_unit(&unit);
+    analyze_normalized_comp_unit(&ast).unwrap().symbols
 }
 
 fn analyze_err(source: &str) -> SemanticError {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    analyze_comp_unit(&unit).unwrap_err()
+    let ast = normalize_comp_unit(&unit);
+    analyze_normalized_comp_unit(&ast).unwrap_err()
 }
 
 #[test]
@@ -28,7 +30,8 @@ fn build_scopes_symbols_and_analyze_results() {
     "#;
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let symbols = analyze_comp_unit(&unit).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let symbols = analyze_normalized_comp_unit(&ast).unwrap().symbols;
 
     let global = &symbols.scopes[0];
     assert_eq!(global.kind, ScopeKind::Global);
@@ -60,7 +63,6 @@ fn build_scopes_symbols_and_analyze_results() {
     assert!(function_scope.symbols.contains_key("lhs"));
     assert!(function_scope.symbols.contains_key("rhs"));
 
-    let ast = normalize_comp_unit(&unit);
     let CompUnitItem::Decl(decl) = &ast.items[1] else {
         panic!("expected normalized declaration");
     };
@@ -79,8 +81,8 @@ fn build_scopes_symbols_and_analyze_results() {
 fn expose_normalized_semantic_ast() {
     let tokens = Lexer::tokenize("const int g = 1; int main() { int x = g; return x; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let _symbols = analyze_comp_unit(&unit).unwrap();
     let ast = normalize_comp_unit(&unit);
+    let _analysis = analyze_normalized_comp_unit(&ast).unwrap();
 
     assert_eq!(ast.items.len(), 2);
     assert!(matches!(
@@ -106,6 +108,34 @@ fn expose_normalized_semantic_ast() {
         BlockItem::Stmt(ref stmt)
             if matches!(stmt.kind, StmtKind::Return | StmtKind::ReturnValue(_))
     ));
+}
+
+#[test]
+fn store_constant_expression_values_in_analysis() {
+    let tokens = Lexer::tokenize("const int g = 1; int h = g + 2; int values[1 + 2 * 3];").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+
+    let CompUnitItem::Decl(global_init) = &ast.items[1] else {
+        panic!("expected global initializer declaration");
+    };
+    let init = global_init.init.as_ref().unwrap();
+    let init_attr = analysis.attributes(init).unwrap();
+    assert_eq!(init_attr.value, Some(3));
+
+    let CompUnitItem::Decl(array_decl) = &ast.items[2] else {
+        panic!("expected array declaration");
+    };
+    let Type::Array {
+        length: ArrayLength::Expr(length),
+        ..
+    } = &array_decl.var.ty
+    else {
+        panic!("expected unresolved array length expression");
+    };
+    let length_attr = analysis.attributes(length).unwrap();
+    assert_eq!(length_attr.value, Some(7));
 }
 
 #[test]
@@ -348,18 +378,6 @@ fn reject_non_constant_array_lengths() {
 }
 
 #[test]
-fn reject_const_symbols_in_array_lengths() {
-    let error = analyze_err("const int n = 2; int values[n];");
-
-    assert!(matches!(
-        error.kind,
-        SemanticErrorKind::NonConstantExpression {
-            context: "array length"
-        }
-    ));
-}
-
-#[test]
 fn allow_pure_constant_array_lengths() {
     let symbols = analyze("int values[1 + 2 * 3];");
     let values = symbols
@@ -372,6 +390,24 @@ fn allow_pure_constant_array_lengths() {
         values.ty,
         Type::Array {
             length: ArrayLength::Const(7),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn allow_const_symbols_in_array_lengths() {
+    let symbols = analyze("const int n = 2; int values[n];");
+    let values = symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "values")
+        .unwrap();
+
+    assert!(matches!(
+        values.ty,
+        Type::Array {
+            length: ArrayLength::Const(2),
             ..
         }
     ));

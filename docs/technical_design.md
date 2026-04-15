@@ -39,12 +39,12 @@ Source
 -> frontend::ast::CompUnit
 -> sema::ast::normalize_comp_unit
 -> sema::ast::CompUnit
--> sema::analyze::Analyzer
--> SymbolTable or SemanticError
+-> sema::analyze::analyze_normalized_comp_unit
+-> Analysis or SemanticError
 -> ir::generate_program / ir::generate_koopa_text
 ```
 
-The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree.
+The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree and returns an `Analysis` containing the resolved symbol table plus per-expression attributes.
 
 ## 3. Source Layout
 
@@ -127,7 +127,8 @@ It is split into:
 1. semantic AST normalization
 2. semantic types
 3. symbol-table construction
-4. type checking and control-flow checking
+4. expression attribute synthesis
+5. type checking and control-flow checking
 
 Detailed design:
 
@@ -163,7 +164,7 @@ Current semantic error groups include:
 
 IR-generation errors currently wrap:
 
-1. semantic-analysis failures from the pre-lowering validation step
+1. semantic-analysis failures from pre-lowering analysis
 2. local lowering errors such as unsupported runtime situations or unresolved types
 3. I/O failures when rendering Koopa text through the backend generator
 
@@ -192,5 +193,5 @@ The important separation to keep is:
 1. frontend AST stays syntax-oriented
 2. semantic AST stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
-4. IR lowering consumes semantic facts but does not mutate the semantic tree
+4. IR lowering consumes semantic `Analysis` facts but does not mutate the semantic tree
 5. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis

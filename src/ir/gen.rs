@@ -12,14 +12,14 @@ use crate::frontend::ast::{
 use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::sema::{
-    ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr, ExprKind,
-    FuncDef, Stmt, StmtKind, Type, analyze_comp_unit, normalize_comp_unit,
+    Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
+    ExprKind, FuncDef, Stmt, StmtKind, Type, analyze_normalized_comp_unit, normalize_comp_unit,
 };
 
 pub fn generate_program_from_comp_unit(unit: &SyntaxCompUnit) -> Result<Program, IrError> {
-    analyze_comp_unit(unit)?;
     let ast = normalize_comp_unit(unit);
-    generate_program(&ast)
+    let analysis = analyze_normalized_comp_unit(&ast)?;
+    generate_program_with_analysis(&ast, analysis)
 }
 
 pub fn generate_koopa_text_from_comp_unit(unit: &SyntaxCompUnit) -> Result<String, IrError> {
@@ -28,7 +28,15 @@ pub fn generate_koopa_text_from_comp_unit(unit: &SyntaxCompUnit) -> Result<Strin
 }
 
 pub fn generate_program(root: &SemaCompUnit) -> Result<Program, IrError> {
-    IrGenerator::new().generate(root)
+    let analysis = analyze_normalized_comp_unit(root)?;
+    generate_program_with_analysis(root, analysis)
+}
+
+pub fn generate_program_with_analysis(
+    root: &SemaCompUnit,
+    analysis: Analysis,
+) -> Result<Program, IrError> {
+    IrGenerator::new(analysis).generate(root)
 }
 
 pub fn generate_koopa_text(program: &Program) -> Result<String, IrError> {
@@ -92,9 +100,9 @@ impl ExprValue {
 }
 
 struct IrGenerator {
+    analysis: Analysis,
     program: Program,
     globals: HashMap<String, SymbolBinding>,
-    global_const_values: HashMap<String, i64>,
     scopes: Vec<HashMap<String, SymbolBinding>>,
     current_function: Option<Function>,
     current_return_type: Option<Type>,
@@ -104,11 +112,11 @@ struct IrGenerator {
 }
 
 impl IrGenerator {
-    fn new() -> Self {
+    fn new(analysis: Analysis) -> Self {
         Self {
+            analysis,
             program: Program::new(),
             globals: HashMap::new(),
-            global_const_values: HashMap::new(),
             scopes: Vec::new(),
             current_function: None,
             current_return_type: None,
@@ -174,7 +182,7 @@ impl IrGenerator {
         let ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
         let ir_ty = self.lower_type(&ty)?;
         let init = if let Some(init) = decl.init.as_ref() {
-            let value = self.eval_const_expr(init, &self.global_const_values)?;
+            let value = self.const_expr_value(init, "global initializer")?;
             self.program.new_value().integer(to_i32(value, init.span)?)
         } else {
             self.program.new_value().zero_init(ir_ty)
@@ -189,13 +197,6 @@ impl IrGenerator {
                 binding: Binding::Place { ptr: alloc },
             },
         );
-        if ty.is_scalar() && ty.is_const() {
-            if let Some(init) = decl.init.as_ref() {
-                let value = self.eval_const_expr(init, &self.global_const_values)?;
-                self.global_const_values
-                    .insert(decl.var.name.clone(), value);
-            }
-        }
         Ok(())
     }
 
@@ -734,64 +735,16 @@ impl IrGenerator {
         ))
     }
 
-    fn eval_const_expr(&self, expr: &Expr, consts: &HashMap<String, i64>) -> Result<i64, IrError> {
-        match &expr.kind {
-            ExprKind::Identifier(name) => consts.get(name).copied().ok_or_else(|| {
+    fn const_expr_value(&self, expr: &Expr, context: &'static str) -> Result<i64, IrError> {
+        self.analysis
+            .attributes(expr)
+            .and_then(|value| value.value)
+            .ok_or_else(|| {
                 IrError::lowering(
-                    format!("global initializer for `{name}` is not a constant expression"),
+                    format!("{context} is not a constant expression"),
                     Some(expr.span),
                 )
-            }),
-            ExprKind::IntLiteral(value) => value
-                .parse::<i64>()
-                .map_err(|_| IrError::lowering("invalid integer literal", Some(expr.span))),
-            ExprKind::BoolLiteral(value) => Ok(i64::from(*value)),
-            ExprKind::Unary(unary) => {
-                let value = self.eval_const_expr(&unary.operand, consts)?;
-                match unary.op {
-                    UnaryOp::Positive => Ok(value),
-                    UnaryOp::Negative => value.checked_neg().ok_or_else(|| {
-                        IrError::lowering("constant expression overflow", Some(expr.span))
-                    }),
-                    UnaryOp::Not => Ok(i64::from(value == 0)),
-                    UnaryOp::Deref => Err(IrError::lowering(
-                        "dereference is not a constant expression",
-                        Some(expr.span),
-                    )),
-                }
-            }
-            ExprKind::Binary(binary) => {
-                let lhs = self.eval_const_expr(&binary.lhs, consts)?;
-                let rhs = self.eval_const_expr(&binary.rhs, consts)?;
-                let value = match binary.op {
-                    AstBinaryOp::Comma => Some(rhs),
-                    AstBinaryOp::Mul => lhs.checked_mul(rhs),
-                    AstBinaryOp::Div => lhs.checked_div(rhs),
-                    AstBinaryOp::Rem => lhs.checked_rem(rhs),
-                    AstBinaryOp::Add => lhs.checked_add(rhs),
-                    AstBinaryOp::Sub => lhs.checked_sub(rhs),
-                    AstBinaryOp::Less => Some(i64::from(lhs < rhs)),
-                    AstBinaryOp::LessEq => Some(i64::from(lhs <= rhs)),
-                    AstBinaryOp::Greater => Some(i64::from(lhs > rhs)),
-                    AstBinaryOp::GreaterEq => Some(i64::from(lhs >= rhs)),
-                    AstBinaryOp::Equal => Some(i64::from(lhs == rhs)),
-                    AstBinaryOp::NotEqual => Some(i64::from(lhs != rhs)),
-                    AstBinaryOp::LogicalAnd => Some(i64::from(lhs != 0 && rhs != 0)),
-                    AstBinaryOp::LogicalOr => Some(i64::from(lhs != 0 || rhs != 0)),
-                    AstBinaryOp::Assign => None,
-                };
-                value.ok_or_else(|| {
-                    IrError::lowering(
-                        "global initializer is not a constant expression",
-                        Some(expr.span),
-                    )
-                })
-            }
-            _ => Err(IrError::lowering(
-                "global initializer is not a constant expression",
-                Some(expr.span),
-            )),
-        }
+            })
     }
 
     fn resolve_decl_type(&self, ty: &Type, span: Span) -> Result<Type, IrError> {
@@ -836,7 +789,7 @@ impl IrGenerator {
                         }
                     }
                     ArrayLength::Expr(expr) => {
-                        let len = self.eval_const_expr(expr, &HashMap::new())?;
+                        let len = self.const_expr_value(expr, "array length")?;
                         let len = u64::try_from(len).map_err(|_| {
                             IrError::lowering("invalid array length", Some(expr.span))
                         })?;

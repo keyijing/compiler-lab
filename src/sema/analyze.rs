@@ -1,27 +1,43 @@
-use crate::frontend::ast::{BinaryOp, CompUnit as SyntaxCompUnit, UnaryOp};
+use std::collections::HashMap;
+
+use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{
     Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDef, Stmt, StmtKind,
-    normalize_comp_unit,
 };
-use crate::sema::{ArrayLength, SemanticError, SemanticErrorKind, SymbolKind, SymbolTable, Type};
+use crate::sema::{
+    ArrayLength, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable, Type,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeValue {
+pub struct Attributes {
     pub ty: Type,
     pub is_lvalue: bool,
     pub value: Option<i64>,
 }
 
-pub fn analyze_comp_unit(unit: &SyntaxCompUnit) -> Result<SymbolTable, SemanticError> {
-    let ast = normalize_comp_unit(unit);
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    pub symbols: SymbolTable,
+    attributes: HashMap<Span, Attributes>,
+}
+
+impl Analysis {
+    pub fn attributes(&self, expr: &Expr) -> Option<&Attributes> {
+        self.attributes.get(&expr.span)
+    }
+}
+
+pub fn analyze_normalized_comp_unit(ast: &CompUnit) -> Result<Analysis, SemanticError> {
     let mut analyzer = Analyzer::new();
-    analyzer.analyze(&ast)?;
-    Ok(analyzer.symbols)
+    analyzer.analyze(ast)?;
+    Ok(analyzer.into_analysis())
 }
 
 pub struct Analyzer {
     symbols: SymbolTable,
+    attributes: HashMap<Span, Attributes>,
+    const_symbols: HashMap<SymbolId, i64>,
     loop_depth: usize,
 }
 
@@ -29,6 +45,8 @@ impl Analyzer {
     pub fn new() -> Self {
         Self {
             symbols: SymbolTable::new(),
+            attributes: HashMap::new(),
+            const_symbols: HashMap::new(),
             loop_depth: 0,
         }
     }
@@ -40,35 +58,46 @@ impl Analyzer {
         Ok(())
     }
 
-    pub fn analyze_expr(&mut self, expr: &Expr) -> Result<NodeValue, SemanticError> {
-        match &expr.kind {
+    pub fn into_analysis(self) -> Analysis {
+        Analysis {
+            symbols: self.symbols,
+            attributes: self.attributes,
+        }
+    }
+
+    pub fn analyze_expr(&mut self, expr: &Expr) -> Result<Attributes, SemanticError> {
+        let attr = match &expr.kind {
             ExprKind::Identifier(name) => {
                 let resolved = self.symbols.resolve_symbol(name, expr.span)?;
-                Ok(NodeValue {
+                Ok(Attributes {
                     ty: resolved.symbol.ty,
                     is_lvalue: !matches!(resolved.symbol.kind, SymbolKind::Function),
-                    value: None,
+                    value: if matches!(resolved.symbol.kind, SymbolKind::Constant) {
+                        self.const_symbols.get(&resolved.id).copied()
+                    } else {
+                        None
+                    },
                 })
             }
-            ExprKind::IntLiteral(value) => Ok(NodeValue {
+            ExprKind::IntLiteral(value) => Ok(Attributes {
                 ty: Type::int(),
                 is_lvalue: false,
                 value: value.parse().ok(),
             }),
-            ExprKind::BoolLiteral(value) => Ok(NodeValue {
+            ExprKind::BoolLiteral(value) => Ok(Attributes {
                 ty: Type::bool(),
                 is_lvalue: false,
                 value: Some(i64::from(*value)),
             }),
             ExprKind::Unary(unary) => {
-                let operand_value = self.analyze_expr(&unary.operand)?;
+                let operand_attr = self.analyze_expr(&unary.operand)?;
                 let (ty, is_lvalue) = match unary.op {
                     UnaryOp::Positive | UnaryOp::Negative => {
-                        if !operand_value.ty.is_scalar() {
+                        if !operand_attr.ty.is_scalar() {
                             return Err(SemanticError {
                                 kind: SemanticErrorKind::InvalidUnaryOperand {
                                     op: unary.op,
-                                    found: operand_value.ty,
+                                    found: operand_attr.ty,
                                 },
                                 span: unary.operand.span,
                             });
@@ -76,10 +105,10 @@ impl Analyzer {
                         (Type::int(), false)
                     }
                     UnaryOp::Not => {
-                        self.expect_condition_type(&operand_value.ty, unary.operand.span)?;
+                        self.expect_condition_type(&operand_attr.ty, unary.operand.span)?;
                         (Type::bool(), false)
                     }
-                    UnaryOp::Deref => match operand_value.ty {
+                    UnaryOp::Deref => match operand_attr.ty {
                         Type::Pointer(pointee) => (*pointee, true),
                         found => {
                             return Err(SemanticError {
@@ -93,12 +122,12 @@ impl Analyzer {
                     },
                 };
                 let value = match unary.op {
-                    UnaryOp::Positive => operand_value.value,
-                    UnaryOp::Negative => operand_value.value.and_then(|value| value.checked_neg()),
-                    UnaryOp::Not => operand_value.value.map(|value| i64::from(value == 0)),
+                    UnaryOp::Positive => operand_attr.value,
+                    UnaryOp::Negative => operand_attr.value.and_then(|value| value.checked_neg()),
+                    UnaryOp::Not => operand_attr.value.map(|value| i64::from(value == 0)),
                     UnaryOp::Deref => None,
                 };
-                Ok(NodeValue {
+                Ok(Attributes {
                     ty,
                     is_lvalue,
                     value,
@@ -110,14 +139,14 @@ impl Analyzer {
                     self.analyze_expr(&binary.rhs)
                 }
                 BinaryOp::Assign => {
-                    let lhs_value = self.analyze_expr(&binary.lhs)?;
-                    if !lhs_value.is_lvalue {
+                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
+                    if !lhs_attr.is_lvalue {
                         return Err(SemanticError {
                             kind: SemanticErrorKind::InvalidAssignmentTarget,
                             span: binary.lhs.span,
                         });
                     }
-                    if lhs_value.ty.is_const() {
+                    if lhs_attr.ty.is_const() {
                         return Err(SemanticError {
                             kind: SemanticErrorKind::AssignToImmutable {
                                 name: match &binary.lhs.kind {
@@ -129,41 +158,29 @@ impl Analyzer {
                         });
                     }
                     let rhs_ty = self.analyze_expr(&binary.rhs)?.ty;
-                    self.expect_assignable(&lhs_value.ty, &rhs_ty, binary.rhs.span, "assignment")?;
-                    Ok(NodeValue {
-                        ty: lhs_value.ty,
+                    self.expect_assignable(&lhs_attr.ty, &rhs_ty, binary.rhs.span, "assignment")?;
+                    Ok(Attributes {
+                        ty: lhs_attr.ty,
                         is_lvalue: true,
                         value: None,
                     })
                 }
                 BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Add | BinaryOp::Sub => {
-                    let lhs_value = self.analyze_expr(&binary.lhs)?;
-                    let rhs_value = self.analyze_expr(&binary.rhs)?;
-                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
-                        let value = match binary.op {
-                            BinaryOp::Mul => lhs_value
-                                .value
-                                .zip(rhs_value.value)
-                                .and_then(|(lhs, rhs)| lhs.checked_mul(rhs)),
-                            BinaryOp::Div => lhs_value
-                                .value
-                                .zip(rhs_value.value)
-                                .and_then(|(lhs, rhs)| lhs.checked_div(rhs)),
-                            BinaryOp::Rem => lhs_value
-                                .value
-                                .zip(rhs_value.value)
-                                .and_then(|(lhs, rhs)| lhs.checked_rem(rhs)),
-                            BinaryOp::Add => lhs_value
-                                .value
-                                .zip(rhs_value.value)
-                                .and_then(|(lhs, rhs)| lhs.checked_add(rhs)),
-                            BinaryOp::Sub => lhs_value
-                                .value
-                                .zip(rhs_value.value)
-                                .and_then(|(lhs, rhs)| lhs.checked_sub(rhs)),
-                            _ => unreachable!(),
-                        };
-                        Ok(NodeValue {
+                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
+                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
+                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                        let value =
+                            lhs_attr.value.zip(rhs_attr.value).and_then(
+                                |(lhs, rhs)| match binary.op {
+                                    BinaryOp::Mul => lhs.checked_mul(rhs),
+                                    BinaryOp::Div => lhs.checked_div(rhs),
+                                    BinaryOp::Rem => lhs.checked_rem(rhs),
+                                    BinaryOp::Add => lhs.checked_add(rhs),
+                                    BinaryOp::Sub => lhs.checked_sub(rhs),
+                                    _ => unreachable!(),
+                                },
+                            );
+                        Ok(Attributes {
                             ty: Type::int(),
                             is_lvalue: false,
                             value,
@@ -172,18 +189,18 @@ impl Analyzer {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: binary.op,
-                                lhs: lhs_value.ty,
-                                rhs: rhs_value.ty,
+                                lhs: lhs_attr.ty,
+                                rhs: rhs_attr.ty,
                             },
                             span: expr.span,
                         })
                     }
                 }
                 BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                    let lhs_value = self.analyze_expr(&binary.lhs)?;
-                    let rhs_value = self.analyze_expr(&binary.rhs)?;
-                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
-                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
+                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
+                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
                             i64::from(match binary.op {
                                 BinaryOp::Less => lhs < rhs,
                                 BinaryOp::LessEq => lhs <= rhs,
@@ -192,7 +209,7 @@ impl Analyzer {
                                 _ => unreachable!(),
                             })
                         });
-                        Ok(NodeValue {
+                        Ok(Attributes {
                             ty: Type::bool(),
                             is_lvalue: false,
                             value,
@@ -201,27 +218,27 @@ impl Analyzer {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: binary.op,
-                                lhs: lhs_value.ty,
-                                rhs: rhs_value.ty,
+                                lhs: lhs_attr.ty,
+                                rhs: rhs_attr.ty,
                             },
                             span: expr.span,
                         })
                     }
                 }
                 BinaryOp::Equal | BinaryOp::NotEqual => {
-                    let lhs_value = self.analyze_expr(&binary.lhs)?;
-                    let rhs_value = self.analyze_expr(&binary.rhs)?;
-                    if lhs_value.ty.can_implicitly_convert_to(&rhs_value.ty)
-                        || rhs_value.ty.can_implicitly_convert_to(&lhs_value.ty)
+                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
+                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
+                    if lhs_attr.ty.can_implicitly_convert_to(&rhs_attr.ty)
+                        || rhs_attr.ty.can_implicitly_convert_to(&lhs_attr.ty)
                     {
-                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
                             i64::from(match binary.op {
                                 BinaryOp::Equal => lhs == rhs,
                                 BinaryOp::NotEqual => lhs != rhs,
                                 _ => unreachable!(),
                             })
                         });
-                        Ok(NodeValue {
+                        Ok(Attributes {
                             ty: Type::bool(),
                             is_lvalue: false,
                             value,
@@ -230,25 +247,25 @@ impl Analyzer {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: binary.op,
-                                lhs: lhs_value.ty,
-                                rhs: rhs_value.ty,
+                                lhs: lhs_attr.ty,
+                                rhs: rhs_attr.ty,
                             },
                             span: expr.span,
                         })
                     }
                 }
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
-                    let lhs_value = self.analyze_expr(&binary.lhs)?;
-                    let rhs_value = self.analyze_expr(&binary.rhs)?;
-                    if lhs_value.ty.is_scalar() && rhs_value.ty.is_scalar() {
-                        let value = lhs_value.value.zip(rhs_value.value).map(|(lhs, rhs)| {
+                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
+                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
+                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
                             i64::from(match binary.op {
                                 BinaryOp::LogicalAnd => lhs != 0 && rhs != 0,
                                 BinaryOp::LogicalOr => lhs != 0 || rhs != 0,
                                 _ => unreachable!(),
                             })
                         });
-                        Ok(NodeValue {
+                        Ok(Attributes {
                             ty: Type::bool(),
                             is_lvalue: false,
                             value,
@@ -257,8 +274,8 @@ impl Analyzer {
                         Err(SemanticError {
                             kind: SemanticErrorKind::InvalidBinaryOperands {
                                 op: binary.op,
-                                lhs: lhs_value.ty,
-                                rhs: rhs_value.ty,
+                                lhs: lhs_attr.ty,
+                                rhs: rhs_attr.ty,
                             },
                             span: expr.span,
                         })
@@ -282,7 +299,7 @@ impl Analyzer {
                             let arg_ty = self.analyze_expr(arg)?.ty;
                             self.expect_assignable(expected_ty, &arg_ty, arg.span, "argument")?;
                         }
-                        Ok(NodeValue {
+                        Ok(Attributes {
                             ty: *signature.return_type,
                             is_lvalue: false,
                             value: None,
@@ -296,12 +313,12 @@ impl Analyzer {
             }
             ExprKind::Index(index) => {
                 let base_ty = self.analyze_expr(&index.base)?.ty;
-                let index_value = self.analyze_expr(&index.index)?;
-                if !index_value.ty.is_scalar() {
+                let index_attr = self.analyze_expr(&index.index)?;
+                if !index_attr.ty.is_scalar() {
                     return Err(SemanticError {
                         kind: SemanticErrorKind::TypeMismatch {
                             expected: Type::int(),
-                            found: index_value.ty,
+                            found: index_attr.ty,
                             context: "array index",
                         },
                         span: index.index.span,
@@ -316,13 +333,15 @@ impl Analyzer {
                         });
                     }
                 };
-                Ok(NodeValue {
+                Ok(Attributes {
                     ty,
                     is_lvalue: true,
                     value: None,
                 })
             }
-        }
+        }?;
+        self.attributes.insert(expr.span, attr.clone());
+        Ok(attr)
     }
 
     fn analyze_item(&mut self, item: &CompUnitItem) -> Result<(), SemanticError> {
@@ -350,10 +369,16 @@ impl Analyzer {
 
     fn analyze_decl(&mut self, decl: &Decl) -> Result<(), SemanticError> {
         let resolved_ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
-        self.symbols.declare_decl(decl, resolved_ty.clone())?;
+        let symbol_id = self.symbols.declare_decl(decl, resolved_ty.clone())?;
         if let Some(init) = decl.init.as_ref() {
-            let init_ty = self.analyze_expr(init)?.ty;
-            self.expect_assignable(&resolved_ty, &init_ty, init.span, "initializer")?;
+            let init_attr = self.analyze_expr(init)?;
+            self.expect_assignable(&resolved_ty, &init_attr.ty, init.span, "initializer")?;
+
+            if resolved_ty.is_scalar() && resolved_ty.is_const() {
+                if let Some(value) = init_attr.value {
+                    self.const_symbols.insert(symbol_id, value);
+                }
+            }
         }
         Ok(())
     }
@@ -495,18 +520,18 @@ impl Analyzer {
         expr: &Expr,
         context: &'static str,
     ) -> Result<i64, SemanticError> {
-        let value = self.analyze_expr(expr)?;
-        if !value.ty.is_scalar() {
+        let attr = self.analyze_expr(expr)?;
+        if !attr.ty.is_scalar() {
             return Err(SemanticError {
                 kind: SemanticErrorKind::TypeMismatch {
                     expected: Type::int(),
-                    found: value.ty,
+                    found: attr.ty,
                     context,
                 },
                 span: expr.span,
             });
         }
-        if let Some(value) = value.value {
+        if let Some(value) = attr.value {
             Ok(value)
         } else {
             Err(SemanticError {

@@ -18,10 +18,11 @@ Current IR-generation flow:
 
 ```text
 frontend::ast::CompUnit
--> sema::analyze::analyze_comp_unit
 -> sema::ast::normalize_comp_unit
 -> sema::ast::CompUnit
--> ir::generate_program
+-> sema::analyze::analyze_normalized_comp_unit
+-> sema::analyze::Analysis
+-> ir::generate_program_with_analysis
 -> koopa::ir::Program
 -> ir::generate_koopa_text
 -> String
@@ -43,7 +44,7 @@ let program = lab::ir::generate_program(&root)?;
 
 Important note:
 
-`generate_program_from_comp_unit(...)` runs semantic analysis first as a validation step, but the current IR generator does not consume `SymbolTable` directly. It reuses the normalized semantic tree plus a small amount of local type-resolution logic mirroring semantic analysis.
+`generate_program_from_comp_unit(...)` normalizes the frontend AST, runs semantic analysis, and passes the resulting `Analysis` into lowering. If a caller already has both a normalized semantic tree and matching analysis result, it can call `generate_program_with_analysis(...)` directly.
 
 ## 3. Source Layout
 
@@ -92,7 +93,7 @@ Important fields:
 
 1. `program`: target Koopa IR program
 2. `globals`: top-level symbol bindings for functions and global storage
-3. `global_const_values`: scalar constants usable in global initializer folding
+3. `analysis`: semantic facts synthesized by semantic analysis
 4. `scopes`: nested local bindings for block-scoped lowering
 5. `current_function`: active function handle
 6. `current_return_type`: active semantic return type
@@ -168,7 +169,7 @@ Important behavior:
 4. pointer dereference materializes the operand as a pointer value and returns the pointee as a place
 5. short-circuit operators lower through control flow, not eager arithmetic
 
-For global initializers, the lowering pass only accepts foldable constant expressions. This is stricter than general runtime expression lowering because Koopa global initialization is constant-oriented.
+For global initializers, the lowering pass only accepts expressions whose semantic `Attributes::value` is present. The value is produced during semantic analysis and reused during lowering instead of recalculating constant expressions in the IR layer.
 
 ## 8. Type Mapping
 
@@ -182,7 +183,7 @@ The lowering layer currently maps semantic types to Koopa types as follows:
 
 Current expectation:
 
-Array lengths must already be resolvable to constants before lowering can build a Koopa array type.
+Array lengths must be resolvable to constants before lowering can build a Koopa array type. When lowering still sees an `ArrayLength::Expr`, it reads the expression's cached semantic `Attributes::value`.
 
 ## 9. Error Model
 

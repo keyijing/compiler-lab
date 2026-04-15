@@ -20,17 +20,19 @@ Current semantic-analysis flow:
 frontend::ast::CompUnit
 -> sema::ast::normalize_comp_unit
 -> sema::ast::CompUnit
--> sema::analyze::Analyzer
--> SymbolTable or SemanticError
+-> sema::analyze::analyze_normalized_comp_unit
+-> Analysis or SemanticError
 ```
 
-Public convenience entry:
+Public analysis entry:
 
 ```rust
-let symbols = analyze_comp_unit(&unit)?;
+let root = normalize_comp_unit(&unit);
+let analysis = analyze_normalized_comp_unit(&root)?;
+let symbols = &analysis.symbols;
 ```
 
-This normalizes the frontend AST and runs `Analyzer` over the normalized semantic tree.
+Callers normalize the frontend AST explicitly, then run `Analyzer` over the normalized semantic tree. The result keeps the resolved symbol table plus per-expression attributes that later passes can reuse.
 
 ## 3. Source Layout
 
@@ -193,21 +195,32 @@ Responsibilities:
 10. validate `break`, `continue`, and `return`
 11. resolve array-length expressions into constant sizes before symbols are stored
 
-### 7.1 NodeValue
+### 7.1 Attributes
 
 Expression nodes synthesize:
 
 ```rust
-NodeValue {
+Attributes {
     ty: Type,
     is_lvalue: bool,
     value: Option<i64>,
 }
 ```
 
-`Analyzer::analyze_expr` returns `NodeValue` for expressions, while statement and item traversal use explicit recursive helper methods such as `analyze_stmt`, `analyze_block`, and `analyze_item`.
+`Analyzer::analyze_expr` returns `Attributes` for expressions, while statement and item traversal use explicit recursive helper methods such as `analyze_stmt`, `analyze_block`, and `analyze_item`.
 
-`value` is only present for pure constant expressions that the analyzer can fold locally, such as integer and boolean literals plus unary and binary combinations of other foldable expressions.
+`value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded.
+
+`Analysis` stores the synthesized attributes by expression span:
+
+```rust
+Analysis {
+    symbols: SymbolTable,
+    attributes: HashMap<Span, Attributes>,
+}
+```
+
+Later passes can call `analysis.attributes(expr)` to retrieve the attributes produced during semantic analysis instead of recalculating facts such as constant values.
 
 ### 7.2 Assignment Model
 
@@ -220,7 +233,7 @@ Assignment checking currently uses:
 Result behavior:
 
 1. assignment expressions are lvalues
-2. comma expressions inherit the right-hand side `NodeValue`
+2. comma expressions inherit the right-hand side `Attributes`
 
 ### 7.3 Pointer Dereference
 
@@ -237,9 +250,10 @@ Array lengths are checked during declaration processing:
 
 1. normalized types may still contain `ArrayLength::Expr`
 2. the analyzer requires each length expression to be scalar and foldable
-3. negative results are rejected
-4. successful lengths are rewritten to `ArrayLength::Const(u64)`
-5. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
+3. folded `const` symbols may be used in length expressions
+4. negative results are rejected
+5. successful lengths are rewritten to `ArrayLength::Const(u64)`
+6. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
 
 ## 8. Traversal Style
 
@@ -302,4 +316,4 @@ They currently cover:
 10. return type mismatches
 11. lvalue propagation through assignment and comma
 12. pointer dereference typing and lvalue behavior
-13. array-length constant folding and negative-length rejection
+13. array-length constant folding, const-symbol lengths, and negative-length rejection
