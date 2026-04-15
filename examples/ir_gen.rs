@@ -1,6 +1,7 @@
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
-use lab::ir::generate_koopa_text_from_comp_unit;
+use lab::ir::{generate_koopa_text, generate_program_with_analysis};
+use lab::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn main() {
     let source = r#"
@@ -42,10 +43,25 @@ int main() {
         }
     };
 
-    let ir = match generate_koopa_text_from_comp_unit(&unit) {
-        Ok(ir) => ir,
+    let ast = normalize_comp_unit(&unit);
+    let analysis = match analyze_normalized_comp_unit(&ast) {
+        Ok(analysis) => analysis,
+        Err(error) => {
+            eprintln!("semantic error: {error}");
+            std::process::exit(1);
+        }
+    };
+    let program = match generate_program_with_analysis(&ast, analysis) {
+        Ok(program) => program,
         Err(error) => {
             eprintln!("ir error: {error}");
+            std::process::exit(1);
+        }
+    };
+    let ir = match generate_koopa_text(&program) {
+        Ok(ir) => ir,
+        Err(error) => {
+            eprintln!("koopa text error: {error}");
             std::process::exit(1);
         }
     };

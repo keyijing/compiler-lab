@@ -6,31 +6,13 @@ use koopa::ir::builder_traits::{
 };
 use koopa::ir::{BasicBlock, Function, Program, Type as IrType, Value};
 
-use crate::frontend::ast::{
-    BTypeKind, BinaryOp as AstBinaryOp, CompUnit as SyntaxCompUnit, UnaryOp,
-};
+use crate::frontend::ast::{BTypeKind, BinaryOp as AstBinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
-    ExprKind, FuncDef, Stmt, StmtKind, Type, analyze_normalized_comp_unit, normalize_comp_unit,
+    ExprKind, FuncDef, Stmt, StmtKind, Type,
 };
-
-pub fn generate_program_from_comp_unit(unit: &SyntaxCompUnit) -> Result<Program, IrError> {
-    let ast = normalize_comp_unit(unit);
-    let analysis = analyze_normalized_comp_unit(&ast)?;
-    generate_program_with_analysis(&ast, analysis)
-}
-
-pub fn generate_koopa_text_from_comp_unit(unit: &SyntaxCompUnit) -> Result<String, IrError> {
-    let program = generate_program_from_comp_unit(unit)?;
-    generate_koopa_text(&program)
-}
-
-pub fn generate_program(root: &SemaCompUnit) -> Result<Program, IrError> {
-    let analysis = analyze_normalized_comp_unit(root)?;
-    generate_program_with_analysis(root, analysis)
-}
 
 pub fn generate_program_with_analysis(
     root: &SemaCompUnit,

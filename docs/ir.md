@@ -28,23 +28,24 @@ frontend::ast::CompUnit
 -> String
 ```
 
-Public convenience entries:
-
-```rust
-let program = lab::ir::generate_program_from_comp_unit(&unit)?;
-let text = lab::ir::generate_koopa_text_from_comp_unit(&unit)?;
-```
-
-If a caller already has a normalized semantic tree, it can lower directly:
+Public entries:
 
 ```rust
 let root = lab::sema::normalize_comp_unit(&unit);
-let program = lab::ir::generate_program(&root)?;
+let analysis = lab::sema::analyze_normalized_comp_unit(&root)?;
+let program = lab::ir::generate_program_with_analysis(&root, analysis)?;
+let text = lab::ir::generate_koopa_text(&program)?;
+```
+
+If a caller already has a normalized semantic tree and matching analysis result, it can lower directly:
+
+```rust
+let program = lab::ir::generate_program_with_analysis(&root, analysis)?;
 ```
 
 Important note:
 
-`generate_program_from_comp_unit(...)` normalizes the frontend AST, runs semantic analysis, and passes the resulting `Analysis` into lowering. If a caller already has both a normalized semantic tree and matching analysis result, it can call `generate_program_with_analysis(...)` directly.
+The IR layer intentionally exposes only the primitive lowering and text-rendering operations. Parsing, normalization, and semantic analysis are composed by the caller before invoking `generate_program_with_analysis(...)`.
 
 ## 3. Source Layout
 

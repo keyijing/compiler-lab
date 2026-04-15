@@ -1,11 +1,15 @@
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
-use crate::ir::{generate_koopa_text_from_comp_unit, generate_program_from_comp_unit};
+use crate::ir::{generate_koopa_text, generate_program_with_analysis};
+use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn lower(source: &str) -> String {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    generate_koopa_text_from_comp_unit(&unit).unwrap()
+    let ast = normalize_comp_unit(&unit);
+    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let program = generate_program_with_analysis(&ast, analysis).unwrap();
+    generate_koopa_text(&program).unwrap()
 }
 
 #[test]
@@ -36,8 +40,10 @@ fn lower_global_and_array_access() {
     )
     .unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let program = generate_program_from_comp_unit(&unit).unwrap();
-    let text = crate::ir::generate_koopa_text(&program).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let program = generate_program_with_analysis(&ast, analysis).unwrap();
+    let text = generate_koopa_text(&program).unwrap();
 
     assert!(text.contains("global @g = alloc i32, 1"));
     assert!(text.contains("getelemptr"));
