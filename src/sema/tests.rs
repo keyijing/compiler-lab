@@ -191,6 +191,22 @@ fn normalize_operators_into_dedicated_nodes() {
 }
 
 #[test]
+fn display_normalized_ast_pretty_prints_structure() {
+    let tokens =
+        Lexer::tokenize("const int low = 1, high = 4; int main() { return low + high; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let printed = ast.to_string();
+
+    assert!(printed.contains("CompUnit"));
+    assert!(printed.contains("Decl name=low type=const int"));
+    assert!(printed.contains("Decl name=high type=const int"));
+    assert!(printed.contains("FuncDef name=main return=int"));
+    assert!(printed.contains("Return"));
+    assert!(printed.contains("BinaryExpr op=`+`"));
+}
+
+#[test]
 fn reject_duplicate_symbols_in_same_scope() {
     let error = analyze_err("int main(int value, int value) { return value; }");
 
