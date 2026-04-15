@@ -58,3 +58,22 @@ fn lower_pointer_dereference() {
     assert!(ir.contains("store 2"));
     assert!(ir.contains("load"));
 }
+
+#[test]
+fn lower_assignment_and_comma_lvalues() {
+    let ir = lower(
+        "int main() { int lhs = 0; int rhs = 3; (lhs = rhs) = 1; (0, lhs) = 2; return lhs; }",
+    );
+
+    assert!(ir.matches("store").count() >= 5);
+    assert!(ir.contains("store 1"));
+    assert!(ir.contains("store 2"));
+}
+
+#[test]
+fn lower_discarded_function_identifier() {
+    let ir = lower("int f() { return 1; } int main() { f; return 0; }");
+
+    assert!(ir.contains("fun @f(): i32"));
+    assert!(ir.contains("fun @main(): i32"));
+}

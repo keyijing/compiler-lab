@@ -11,7 +11,7 @@ use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
-    ExprKind, FuncDef, Stmt, StmtKind, Type,
+    ExprKind, FuncDef, FunctionType, Stmt, StmtKind, Type,
 };
 
 pub fn generate_program_with_analysis(
@@ -45,40 +45,19 @@ struct LoopContext {
     break_bb: BasicBlock,
 }
 
-struct ExprValue {
+struct TypedValue {
     ty: Type,
-    value: Option<Value>,
-    place: Option<Value>,
-    function: Option<Function>,
+    value: Value,
 }
 
-impl ExprValue {
-    fn from_value(ty: Type, value: Value) -> Self {
-        Self {
-            ty,
-            value: Some(value),
-            place: None,
-            function: None,
-        }
-    }
+struct TypedPlace {
+    ty: Type,
+    ptr: Value,
+}
 
-    fn from_place(ty: Type, place: Value) -> Self {
-        Self {
-            ty,
-            value: None,
-            place: Some(place),
-            function: None,
-        }
-    }
-
-    fn from_function(ty: Type, function: Function) -> Self {
-        Self {
-            ty,
-            value: None,
-            place: None,
-            function: Some(function),
-        }
-    }
+struct FunctionCallee {
+    signature: FunctionType,
+    function: Function,
 }
 
 struct IrGenerator {
@@ -278,7 +257,7 @@ impl IrGenerator {
         }
         match &stmt.kind {
             StmtKind::Nop => Ok(()),
-            StmtKind::Expr(expr) => self.lower_expr(expr).map(|_| ()),
+            StmtKind::Expr(expr) => self.lower_discarded_expr(expr),
             StmtKind::Block(block) => self.lower_block(block),
             StmtKind::If(branch) => {
                 self.lower_if(&branch.condition, &branch.then_branch, &branch.else_branch)
@@ -319,9 +298,8 @@ impl IrGenerator {
         });
 
         if let Some(init_expr) = decl.init.as_ref() {
-            let init = self.lower_expr(init_expr)?;
-            let init = self.materialize_rvalue(init, init_expr.span)?;
-            self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(init, slot)))?;
+            let init = self.lower_value(init_expr)?;
+            self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(init.value, slot)))?;
         }
 
         self.bind_local(
@@ -403,15 +381,14 @@ impl IrGenerator {
             self.emit_terminator(|data| data.dfg_mut().new_value().ret(None))?;
             return Ok(());
         };
-        let expr = self.lower_expr(expr)?;
-        let value = self.materialize_rvalue(expr, span)?;
+        let value = self.lower_value(expr)?;
         if ret_ty.is_void() {
             return Err(IrError::lowering(
                 "void function cannot return a value",
                 Some(span),
             ));
         }
-        self.emit_terminator(|data| data.dfg_mut().new_value().ret(Some(value)))?;
+        self.emit_terminator(|data| data.dfg_mut().new_value().ret(Some(value.value)))?;
         Ok(())
     }
 
@@ -437,126 +414,211 @@ impl IrGenerator {
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             _ => {
-                let cond = self.lower_expr(expr)?;
-                let cond = self.materialize_rvalue(cond, expr.span)?;
+                let cond = self.lower_value(expr)?;
                 self.emit_terminator(|data| {
-                    data.dfg_mut().new_value().branch(cond, true_bb, false_bb)
+                    data.dfg_mut()
+                        .new_value()
+                        .branch(cond.value, true_bb, false_bb)
                 })
             }
         }
     }
 
-    fn lower_expr(&mut self, expr: &Expr) -> Result<ExprValue, IrError> {
+    fn lower_discarded_expr(&mut self, expr: &Expr) -> Result<(), IrError> {
+        if let ExprKind::Identifier(_) = &expr.kind {
+            return Ok(());
+        }
+        self.lower_value(expr)?;
+        Ok(())
+    }
+
+    fn lower_value(&mut self, expr: &Expr) -> Result<TypedValue, IrError> {
         match &expr.kind {
-            ExprKind::Identifier(name) => self.lower_identifier(name, expr.span),
-            ExprKind::IntLiteral(value) => Ok(ExprValue::from_value(
-                Type::int(),
-                self.int_const(parse_i32(value, expr.span)?)?,
-            )),
-            ExprKind::BoolLiteral(value) => Ok(ExprValue::from_value(
-                Type::bool(),
-                self.int_const(i32::from(*value))?,
-            )),
-            ExprKind::Unary(unary) => self.lower_unary(unary.op, &unary.operand, expr.span),
-            ExprKind::Binary(binary) => {
-                self.lower_binary(binary.op, &binary.lhs, &binary.rhs, expr.span)
+            ExprKind::Identifier(name) => {
+                let place = self.lower_identifier_place(name, expr.span)?;
+                self.materialize_place(place, expr.span)
             }
-            ExprKind::Call(call) => self.lower_call(&call.callee, &call.args, expr.span),
-            ExprKind::Index(index) => self.lower_index(&index.base, &index.index, expr.span),
+            ExprKind::IntLiteral(value) => Ok(TypedValue {
+                ty: Type::int(),
+                value: self.int_const(parse_i32(value, expr.span)?)?,
+            }),
+            ExprKind::BoolLiteral(value) => Ok(TypedValue {
+                ty: Type::bool(),
+                value: self.int_const(i32::from(*value))?,
+            }),
+            ExprKind::Unary(unary) => self.lower_unary_value(unary.op, &unary.operand, expr.span),
+            ExprKind::Binary(binary) => {
+                self.lower_binary_value(binary.op, &binary.lhs, &binary.rhs, expr.span)
+            }
+            ExprKind::Call(call) => self.lower_call_value(&call.callee, &call.args, expr.span),
+            ExprKind::Index(index) => {
+                let place = self.lower_index_place(&index.base, &index.index, expr.span)?;
+                self.materialize_place(place, expr.span)
+            }
         }
     }
 
-    fn lower_identifier(&self, name: &str, span: Span) -> Result<ExprValue, IrError> {
+    fn lower_place(&mut self, expr: &Expr) -> Result<TypedPlace, IrError> {
+        match &expr.kind {
+            ExprKind::Identifier(name) => self.lower_identifier_place(name, expr.span),
+            ExprKind::Unary(unary) if unary.op == UnaryOp::Deref => {
+                self.lower_deref_place(&unary.operand, expr.span)
+            }
+            ExprKind::Binary(binary) if binary.op == AstBinaryOp::Assign => {
+                self.lower_assignment_place(&binary.lhs, &binary.rhs)
+            }
+            ExprKind::Binary(binary) if binary.op == AstBinaryOp::Comma => {
+                self.lower_discarded_expr(&binary.lhs)?;
+                self.lower_place(&binary.rhs)
+            }
+            ExprKind::Index(index) => self.lower_index_place(&index.base, &index.index, expr.span),
+            _ => Err(IrError::lowering(
+                "expression is not an lvalue",
+                Some(expr.span),
+            )),
+        }
+    }
+
+    fn lower_identifier_place(&self, name: &str, span: Span) -> Result<TypedPlace, IrError> {
         let Some(symbol) = self.lookup(name) else {
             return Err(IrError::lowering(
                 format!("unknown symbol `{name}`"),
                 Some(span),
             ));
         };
-        Ok(match symbol.binding {
-            Binding::Function { func } => ExprValue::from_function(symbol.ty.clone(), func),
-            Binding::Place { ptr } => ExprValue::from_place(symbol.ty.clone(), ptr),
+        match symbol.binding {
+            Binding::Function { .. } => {
+                Err(IrError::lowering("function is not an lvalue", Some(span)))
+            }
+            Binding::Place { ptr } => Ok(TypedPlace {
+                ty: symbol.ty.clone(),
+                ptr,
+            }),
+        }
+    }
+
+    fn lower_function_callee(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+    ) -> Result<FunctionCallee, IrError> {
+        match &expr.kind {
+            ExprKind::Identifier(name) => {
+                let Some(symbol) = self.lookup(name) else {
+                    return Err(IrError::lowering(
+                        format!("unknown symbol `{name}`"),
+                        Some(expr.span),
+                    ));
+                };
+                let Binding::Function { func } = symbol.binding else {
+                    return Err(IrError::lowering(
+                        "call target is not a function",
+                        Some(span),
+                    ));
+                };
+                let Type::Function(signature) = symbol.ty.clone() else {
+                    return Err(IrError::lowering(
+                        "call target has invalid type",
+                        Some(span),
+                    ));
+                };
+                Ok(FunctionCallee {
+                    signature,
+                    function: func,
+                })
+            }
+            ExprKind::Binary(binary) if binary.op == AstBinaryOp::Comma => {
+                self.lower_discarded_expr(&binary.lhs)?;
+                self.lower_function_callee(&binary.rhs, span)
+            }
+            _ => Err(IrError::lowering(
+                "call target is not a function",
+                Some(span),
+            )),
+        }
+    }
+
+    fn lower_deref_place(&mut self, operand: &Expr, span: Span) -> Result<TypedPlace, IrError> {
+        let operand = self.lower_value(operand)?;
+        let ty = match operand.ty {
+            Type::Pointer(pointee) => *pointee,
+            ty => {
+                return Err(IrError::lowering(
+                    format!("operator `*` cannot be applied to `{ty}`"),
+                    Some(span),
+                ));
+            }
+        };
+        Ok(TypedPlace {
+            ty,
+            ptr: operand.value,
         })
     }
 
-    fn lower_unary(
+    fn lower_unary_value(
         &mut self,
         op: UnaryOp,
         operand: &Expr,
         span: Span,
-    ) -> Result<ExprValue, IrError> {
-        let operand = self.lower_expr(operand)?;
+    ) -> Result<TypedValue, IrError> {
         if op == UnaryOp::Deref {
-            let ty = match operand.ty.clone() {
-                Type::Pointer(pointee) => *pointee,
-                ty => {
-                    return Err(IrError::lowering(
-                        format!("operator `*` cannot be applied to `{ty}`"),
-                        Some(span),
-                    ));
-                }
-            };
-            let ptr = self.materialize_rvalue(operand, span)?;
-            return Ok(ExprValue::from_place(ty, ptr));
+            let place = self.lower_deref_place(operand, span)?;
+            return self.materialize_place(place, span);
         }
 
-        let value = self.materialize_rvalue(operand, span)?;
+        let operand = self.lower_value(operand)?;
         let result = match op {
-            UnaryOp::Positive => value,
+            UnaryOp::Positive => operand.value,
             UnaryOp::Negative => {
                 let zero = self.int_const(0)?;
                 self.emit_inst(|data| {
-                    Ok(data
-                        .dfg_mut()
-                        .new_value()
-                        .binary(koopa::ir::BinaryOp::Sub, zero, value))
+                    Ok(data.dfg_mut().new_value().binary(
+                        koopa::ir::BinaryOp::Sub,
+                        zero,
+                        operand.value,
+                    ))
                 })?
             }
             UnaryOp::Not => {
                 let zero = self.int_const(0)?;
                 self.emit_inst(|data| {
-                    Ok(data
-                        .dfg_mut()
-                        .new_value()
-                        .binary(koopa::ir::BinaryOp::Eq, value, zero))
+                    Ok(data.dfg_mut().new_value().binary(
+                        koopa::ir::BinaryOp::Eq,
+                        operand.value,
+                        zero,
+                    ))
                 })?
             }
             UnaryOp::Deref => unreachable!("dereference is handled before rvalue materialization"),
         };
-        Ok(ExprValue::from_value(
-            match op {
+        Ok(TypedValue {
+            ty: match op {
                 UnaryOp::Not => Type::bool(),
                 UnaryOp::Deref => unreachable!("dereference is handled before result typing"),
                 _ => Type::int(),
             },
-            result,
-        ))
+            value: result,
+        })
     }
 
-    fn lower_binary(
+    fn lower_binary_value(
         &mut self,
         op: AstBinaryOp,
         lhs: &Expr,
         rhs: &Expr,
         span: Span,
-    ) -> Result<ExprValue, IrError> {
+    ) -> Result<TypedValue, IrError> {
         match op {
             AstBinaryOp::Comma => {
-                let _ = self.lower_expr(lhs)?;
-                self.lower_expr(rhs)
+                self.lower_discarded_expr(lhs)?;
+                self.lower_value(rhs)
             }
             AstBinaryOp::Assign => {
-                let lhs = self.lower_expr(lhs)?;
-                let ptr = lhs.place.ok_or_else(|| {
-                    IrError::lowering("assignment target is not an lvalue", Some(span))
-                })?;
-                let rhs = self.lower_expr(rhs)?;
-                let rhs_value = self.materialize_rvalue(rhs, span)?;
-                self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(rhs_value, ptr)))?;
-                Ok(ExprValue::from_place(lhs.ty, ptr))
+                let place = self.lower_assignment_place(lhs, rhs)?;
+                self.materialize_place(place, span)
             }
             AstBinaryOp::LogicalAnd | AstBinaryOp::LogicalOr => {
-                self.lower_logical_expr(op, lhs, rhs)
+                self.lower_logical_value(op, lhs, rhs)
             }
             AstBinaryOp::Mul
             | AstBinaryOp::Div
@@ -569,18 +631,16 @@ impl IrGenerator {
             | AstBinaryOp::GreaterEq
             | AstBinaryOp::Equal
             | AstBinaryOp::NotEqual => {
-                let lhs = self.lower_expr(lhs)?;
-                let lhs = self.materialize_rvalue(lhs, span)?;
-                let rhs = self.lower_expr(rhs)?;
-                let rhs = self.materialize_rvalue(rhs, span)?;
+                let lhs = self.lower_value(lhs)?;
+                let rhs = self.lower_value(rhs)?;
                 let value = self.emit_inst(|data| {
                     Ok(data
                         .dfg_mut()
                         .new_value()
-                        .binary(map_binary_op(op), lhs, rhs))
+                        .binary(map_binary_op(op), lhs.value, rhs.value))
                 })?;
-                Ok(ExprValue::from_value(
-                    match op {
+                Ok(TypedValue {
+                    ty: match op {
                         AstBinaryOp::Less
                         | AstBinaryOp::LessEq
                         | AstBinaryOp::Greater
@@ -590,17 +650,26 @@ impl IrGenerator {
                         _ => Type::int(),
                     },
                     value,
-                ))
+                })
             }
         }
     }
 
-    fn lower_logical_expr(
+    fn lower_assignment_place(&mut self, lhs: &Expr, rhs: &Expr) -> Result<TypedPlace, IrError> {
+        let place = self
+            .lower_place(lhs)
+            .map_err(|_| IrError::lowering("assignment target is not an lvalue", Some(lhs.span)))?;
+        let rhs = self.lower_value(rhs)?;
+        self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(rhs.value, place.ptr)))?;
+        Ok(place)
+    }
+
+    fn lower_logical_value(
         &mut self,
         op: AstBinaryOp,
         lhs: &Expr,
         rhs: &Expr,
-    ) -> Result<ExprValue, IrError> {
+    ) -> Result<TypedValue, IrError> {
         let result_slot =
             self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(IrType::get_i32())))?;
         let rhs_bb = self.new_named_bb("logic.rhs")?;
@@ -633,58 +702,65 @@ impl IrGenerator {
 
         self.current_bb = Some(end_bb);
         let value = self.emit_inst(|data| Ok(data.dfg_mut().new_value().load(result_slot)))?;
-        Ok(ExprValue::from_value(Type::bool(), value))
+        Ok(TypedValue {
+            ty: Type::bool(),
+            value,
+        })
     }
 
-    fn lower_call(
+    fn lower_call_value(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         span: Span,
-    ) -> Result<ExprValue, IrError> {
-        let callee = self.lower_expr(callee)?;
-        let Some(function) = callee.function else {
-            return Err(IrError::lowering(
-                "call target is not a function",
-                Some(span),
-            ));
-        };
-        let Type::Function(signature) = callee.ty else {
-            return Err(IrError::lowering(
-                "call target has invalid type",
-                Some(span),
-            ));
-        };
+    ) -> Result<TypedValue, IrError> {
+        let callee = self.lower_function_callee(callee, span)?;
         let mut lowered_args = Vec::with_capacity(args.len());
         for arg in args {
-            let span = arg.span;
-            let arg = self.lower_expr(arg)?;
-            lowered_args.push(self.materialize_rvalue(arg, span)?);
+            lowered_args.push(self.lower_value(arg)?.value);
         }
-        let value =
-            self.emit_inst(|data| Ok(data.dfg_mut().new_value().call(function, lowered_args)))?;
-        Ok(ExprValue::from_value(*signature.return_type, value))
+        let value = self.emit_inst(|data| {
+            Ok(data
+                .dfg_mut()
+                .new_value()
+                .call(callee.function, lowered_args))
+        })?;
+        Ok(TypedValue {
+            ty: *callee.signature.return_type,
+            value,
+        })
     }
 
-    fn lower_index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<ExprValue, IrError> {
-        let base = self.lower_expr(base)?;
-        let index_span = index.span;
-        let index = self.lower_expr(index)?;
-        let index = self.materialize_rvalue(index, index_span)?;
-        match base.ty.clone() {
+    fn lower_index_place(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        span: Span,
+    ) -> Result<TypedPlace, IrError> {
+        let base_ty = self
+            .analysis
+            .attributes(base)
+            .map(|attributes| attributes.ty.clone())
+            .ok_or_else(|| IrError::lowering("missing expression type", Some(base.span)))?;
+        match base_ty {
             Type::Array { element, .. } => {
-                let ptr = base.place.ok_or_else(|| {
-                    IrError::lowering("array indexing requires an addressable base", Some(span))
+                let base = self.lower_place(base)?;
+                let index = self.lower_value(index)?;
+                let ptr = self.emit_inst(|data| {
+                    Ok(data
+                        .dfg_mut()
+                        .new_value()
+                        .get_elem_ptr(base.ptr, index.value))
                 })?;
-                let value =
-                    self.emit_inst(|data| Ok(data.dfg_mut().new_value().get_elem_ptr(ptr, index)))?;
-                Ok(ExprValue::from_place(*element, value))
+                Ok(TypedPlace { ty: *element, ptr })
             }
             Type::Pointer(pointee) => {
-                let base_value = self.materialize_rvalue(base, span)?;
-                let value = self
-                    .emit_inst(|data| Ok(data.dfg_mut().new_value().get_ptr(base_value, index)))?;
-                Ok(ExprValue::from_place(*pointee, value))
+                let base = self.lower_value(base)?;
+                let index = self.lower_value(index)?;
+                let ptr = self.emit_inst(|data| {
+                    Ok(data.dfg_mut().new_value().get_ptr(base.value, index.value))
+                })?;
+                Ok(TypedPlace { ty: *pointee, ptr })
             }
             ty => Err(IrError::lowering(
                 format!("cannot index value of type `{ty}`"),
@@ -693,28 +769,25 @@ impl IrGenerator {
         }
     }
 
-    fn materialize_rvalue(&mut self, expr: ExprValue, span: Span) -> Result<Value, IrError> {
-        if let Some(value) = expr.value {
-            return Ok(value);
-        }
-        if let Some(ptr) = expr.place {
-            return match &expr.ty {
-                Type::Array { .. } => {
-                    let zero = self.int_const(0)?;
-                    Ok(self
-                        .emit_inst(|data| Ok(data.dfg_mut().new_value().get_elem_ptr(ptr, zero)))?)
-                }
-                Type::Function(_) => Err(IrError::lowering(
+    fn materialize_place(&mut self, place: TypedPlace, span: Span) -> Result<TypedValue, IrError> {
+        let value = match &place.ty {
+            Type::Array { .. } => {
+                let zero = self.int_const(0)?;
+                self.emit_inst(|data| Ok(data.dfg_mut().new_value().get_elem_ptr(place.ptr, zero)))?
+            }
+            Type::Function(_) => {
+                return Err(IrError::lowering(
                     "function value cannot be materialized as rvalue",
                     Some(span),
-                )),
-                _ => Ok(self.emit_inst(|data| Ok(data.dfg_mut().new_value().load(ptr)))?),
-            };
-        }
-        Err(IrError::lowering(
-            "expression has no runtime value",
-            Some(span),
-        ))
+                ));
+            }
+            _ => self.emit_inst(|data| Ok(data.dfg_mut().new_value().load(place.ptr)))?,
+        };
+        let ty = match place.ty {
+            Type::Array { element, .. } => Type::Pointer(element),
+            ty => ty,
+        };
+        Ok(TypedValue { ty, value })
     }
 
     fn const_expr_value(&self, expr: &Expr, context: &'static str) -> Result<i64, IrError> {
@@ -835,11 +908,11 @@ impl IrGenerator {
             .current_bb
             .expect("current basic block must exist before emitting instructions");
         self.with_current_func(|data| {
-            let _ = data
-                .layout_mut()
+            data.layout_mut()
                 .bb_mut(bb)
                 .insts_mut()
-                .push_key_back(value);
+                .push_key_back(value)
+                .expect("instruction must be inserted into the current basic block");
         });
         Ok(value)
     }
@@ -848,8 +921,7 @@ impl IrGenerator {
         &mut self,
         build: impl FnOnce(&mut koopa::ir::FunctionData) -> Value,
     ) -> Result<(), IrError> {
-        let inst = self.emit_inst(|data| Ok(build(data)))?;
-        let _ = inst;
+        self.emit_inst(|data| Ok(build(data)))?;
         self.current_bb = None;
         Ok(())
     }
@@ -874,7 +946,10 @@ impl IrGenerator {
 
     fn append_bb(&mut self, bb: BasicBlock) {
         self.with_current_func(|data| {
-            let _ = data.layout_mut().bbs_mut().push_key_back(bb);
+            data.layout_mut()
+                .bbs_mut()
+                .push_key_back(bb)
+                .expect("basic block must be inserted into the current function layout");
         });
     }
 

@@ -105,20 +105,28 @@ Bindings are intentionally simple:
 
 1. function names map to Koopa `Function`
 2. variables and parameters map to storage locations
-3. expression lowering decides whether a node is currently a place or a value
+3. expression lowering has explicit value, place, and callee paths
 
-`ExprValue` captures this distinction:
+The lowering result types capture that distinction:
 
 ```rust
-struct ExprValue {
+struct TypedValue {
     ty: Type,
-    value: Option<Value>,
-    place: Option<Value>,
-    function: Option<Function>,
+    value: Value,
+}
+
+struct TypedPlace {
+    ty: Type,
+    ptr: Value,
+}
+
+struct FunctionCallee {
+    signature: FunctionType,
+    function: Function,
 }
 ```
 
-This keeps lvalue/rvalue handling local to lowering instead of introducing a separate IR-specific semantic tree.
+This keeps lvalue/rvalue/callee handling local to lowering instead of introducing a separate IR-specific semantic tree.
 
 ## 6. Statement Lowering
 
@@ -169,6 +177,7 @@ Important behavior:
 3. assignments return the left-hand place so chained assignment/lvalue behavior remains possible
 4. pointer dereference materializes the operand as a pointer value and returns the pointee as a place
 5. short-circuit operators lower through control flow, not eager arithmetic
+6. discarded expression lowering keeps side effects but skips bare identifiers because their values are unused
 
 For global initializers, the lowering pass only accepts expressions whose semantic `Attributes::value` is present. The value is produced during semantic analysis and reused during lowering instead of recalculating constant expressions in the IR layer.
 
@@ -216,7 +225,7 @@ Why:
 2. Many nodes need custom traversal order that depends on freshly created basic blocks.
 3. Short-circuit lowering for `&&` and `||` is naturally expressed as explicit control-flow construction, not a default child walk.
 4. Statements such as `if`, `while`, `break`, `continue`, and `return` need to mutate `current_bb` and sometimes stop traversal early.
-5. Expression lowering often needs two related APIs: lower-as-place and materialize-as-rvalue.
+5. Expression lowering uses related APIs for lower-as-value, lower-as-place, and callee lowering.
 
 Why the current explicit-recursion style was chosen:
 
@@ -235,5 +244,4 @@ Likely next improvements:
 
 1. share more resolved semantic facts with IR generation instead of re-resolving types locally
 2. support richer global initializers such as aggregates for arrays
-3. separate place-lowering and value-lowering APIs more explicitly
-4. add an IR validation or pretty-print test layer beyond substring checks
+3. add an IR validation or pretty-print test layer beyond substring checks
