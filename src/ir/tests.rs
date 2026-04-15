@@ -43,3 +43,12 @@ fn lower_global_and_array_access() {
     assert!(text.contains("getelemptr"));
     assert!(text.contains("load @g"));
 }
+
+#[test]
+fn lower_pointer_dereference() {
+    let ir = lower("int first(int values[]) { *values = 2; return *values; }");
+
+    assert!(ir.contains("alloc *i32"));
+    assert!(ir.contains("store 2"));
+    assert!(ir.contains("load"));
+}

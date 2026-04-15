@@ -103,7 +103,10 @@ mod ast_tests {
             UnaryOp::from_token_kind(&TokenKind::Not),
             Some(UnaryOp::Not)
         );
-        assert_eq!(UnaryOp::from_token_kind(&TokenKind::Star), None);
+        assert_eq!(
+            UnaryOp::from_token_kind(&TokenKind::Star),
+            Some(UnaryOp::Deref)
+        );
     }
 
     #[test]
@@ -396,6 +399,21 @@ mod parser_tests {
                 }
                 other => panic!("unexpected unary operand: {other:?}"),
             },
+            other => panic!("unexpected expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_pointer_dereference_as_unary_operator() {
+        let expr = test_support::parse_complete_expression("*values[0]").unwrap();
+
+        match expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                assert!(matches!(operand.kind, ExprKind::Index { .. }));
+            }
             other => panic!("unexpected expression: {other:?}"),
         }
     }

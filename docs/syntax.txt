@@ -27,3 +27,18 @@ Stmt          ::= [Exp] ";"
                 | "break" ";"
                 | "continue" ";"
                 | "return" [Exp] ";";
+
+Exp           ::= AssignmentExp {"," AssignmentExp};
+AssignmentExp ::= LogicalOrExp ["=" AssignmentExp];
+LogicalOrExp  ::= LogicalAndExp {"||" LogicalAndExp};
+LogicalAndExp ::= EqualityExp {"&&" EqualityExp};
+EqualityExp   ::= RelationalExp {("==" | "!=") RelationalExp};
+RelationalExp ::= AddExp {("<" | "<=" | ">" | ">=") AddExp};
+AddExp        ::= MulExp {("+" | "-") MulExp};
+MulExp        ::= UnaryExp {("*" | "/" | "%") UnaryExp};
+UnaryExp      ::= ("+" | "-" | "!" | "*") UnaryExp | PostfixExp;
+PostfixExp    ::= PrimaryExp {CallSuffix | IndexSuffix};
+CallSuffix    ::= "(" [AssignmentExp {"," AssignmentExp}] ")";
+IndexSuffix   ::= "[" Exp "]";
+PrimaryExp    ::= IDENT | INT_LITERAL | BOOL_LITERAL | "(" Exp ")";
+ConstExp      ::= Exp;

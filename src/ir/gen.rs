@@ -503,6 +503,20 @@ impl IrGenerator {
         span: Span,
     ) -> Result<ExprValue, IrError> {
         let operand = self.lower_expr(operand)?;
+        if op == UnaryOp::Deref {
+            let ty = match operand.ty.clone() {
+                Type::Pointer(pointee) => *pointee,
+                ty => {
+                    return Err(IrError::lowering(
+                        format!("operator `*` cannot be applied to `{ty}`"),
+                        Some(span),
+                    ));
+                }
+            };
+            let ptr = self.materialize_rvalue(operand, span)?;
+            return Ok(ExprValue::from_place(ty, ptr));
+        }
+
         let value = self.materialize_rvalue(operand, span)?;
         let result = match op {
             UnaryOp::Positive => value,
@@ -524,10 +538,12 @@ impl IrGenerator {
                         .binary(koopa::ir::BinaryOp::Eq, value, zero))
                 })?
             }
+            UnaryOp::Deref => unreachable!("dereference is handled before rvalue materialization"),
         };
         Ok(ExprValue::from_value(
             match op {
                 UnaryOp::Not => Type::bool(),
+                UnaryOp::Deref => unreachable!("dereference is handled before result typing"),
                 _ => Type::int(),
             },
             result,
@@ -738,6 +754,10 @@ impl IrGenerator {
                         IrError::lowering("constant expression overflow", Some(expr.span))
                     }),
                     UnaryOp::Not => Ok(i64::from(value == 0)),
+                    UnaryOp::Deref => Err(IrError::lowering(
+                        "dereference is not a constant expression",
+                        Some(expr.span),
+                    )),
                 }
             }
             ExprKind::Binary(binary) => {

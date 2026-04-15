@@ -189,8 +189,9 @@ Responsibilities:
 6. validate assignment legality
 7. validate call shape
 8. validate indexing
-9. validate `break`, `continue`, and `return`
-10. resolve array-length expressions into constant sizes before symbols are stored
+9. validate pointer dereference
+10. validate `break`, `continue`, and `return`
+11. resolve array-length expressions into constant sizes before symbols are stored
 
 ### 7.1 NodeValue
 
@@ -221,7 +222,16 @@ Result behavior:
 1. assignment expressions are lvalues
 2. comma expressions inherit the right-hand side `NodeValue`
 
-### 7.3 Array Length Resolution
+### 7.3 Pointer Dereference
+
+Unary `*` is checked as pointer dereference:
+
+1. the operand must have `Type::Pointer`
+2. the result type is the pointer's pointee type
+3. the result is an lvalue, so forms such as `*values = 2` are assignable when the pointee type is mutable
+4. dereference does not produce a foldable compile-time value
+
+### 7.4 Array Length Resolution
 
 Array lengths are checked during declaration processing:
 
@@ -291,4 +301,5 @@ They currently cover:
 9. call shape mismatches
 10. return type mismatches
 11. lvalue propagation through assignment and comma
-12. array-length constant folding and negative-length rejection
+12. pointer dereference typing and lvalue behavior
+13. array-length constant folding and negative-length rejection

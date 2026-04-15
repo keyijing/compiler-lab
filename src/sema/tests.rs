@@ -1,4 +1,4 @@
-use crate::frontend::ast::{BTypeKind, BinaryOp};
+use crate::frontend::ast::{BTypeKind, BinaryOp, UnaryOp};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
@@ -425,6 +425,25 @@ fn preserve_pointer_array_declarator_shape() {
             element: Box::new(Type::int()),
             length: ArrayLength::Const(2),
         }))
+    );
+}
+
+#[test]
+fn allow_dereferencing_pointer_params() {
+    analyze("int first(int values[]) { return *values; }");
+    analyze("int set(int values[]) { *values = 2; return values[0]; }");
+}
+
+#[test]
+fn reject_dereferencing_non_pointer_values() {
+    let error = analyze_err("int main() { int value; return *value; }");
+
+    assert_eq!(
+        error.kind,
+        SemanticErrorKind::InvalidUnaryOperand {
+            op: UnaryOp::Deref,
+            found: Type::int(),
+        }
     );
 }
 

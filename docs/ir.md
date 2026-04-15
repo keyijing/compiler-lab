@@ -152,7 +152,7 @@ Current expression support includes:
 
 1. identifiers
 2. integer and boolean literals
-3. unary `+`, `-`, `!`
+3. unary `+`, `-`, `!`, and pointer dereference `*`
 4. arithmetic and comparison binary operators
 5. logical `&&` and `||`
 6. assignment
@@ -165,7 +165,8 @@ Important behavior:
 1. scalar loads happen lazily when a place must become an rvalue
 2. arrays decay to pointers when materialized as rvalues
 3. assignments return the left-hand place so chained assignment/lvalue behavior remains possible
-4. short-circuit operators lower through control flow, not eager arithmetic
+4. pointer dereference materializes the operand as a pointer value and returns the pointee as a place
+5. short-circuit operators lower through control flow, not eager arithmetic
 
 For global initializers, the lowering pass only accepts foldable constant expressions. This is stricter than general runtime expression lowering because Koopa global initialization is constant-oriented.
 

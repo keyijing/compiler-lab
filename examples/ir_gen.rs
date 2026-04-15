@@ -10,6 +10,11 @@ int add_one(int value) {
     return value + 1;
 }
 
+int bump_first(int values[]) {
+    *values = add_one(*values);
+    return *values;
+}
+
 int main() {
     int values[3];
     int i = 0;
@@ -17,7 +22,7 @@ int main() {
         values[i] = add_one(i);
         i = i + 1;
     }
-    return values[1];
+    return bump_first(values);
 }
 "#;
 

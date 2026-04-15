@@ -6,6 +6,11 @@ fn main() {
     let source = r#"
 const int low = 1, high = 4;
 
+int seed(int values[]) {
+    *values = low;
+    return *values;
+}
+
 int clamp(int value) {
     if (value < low) {
         return low;

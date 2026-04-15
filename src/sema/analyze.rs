@@ -62,7 +62,7 @@ impl Analyzer {
             }),
             ExprKind::Unary(unary) => {
                 let operand_value = self.analyze_expr(&unary.operand)?;
-                let ty = match unary.op {
+                let (ty, is_lvalue) = match unary.op {
                     UnaryOp::Positive | UnaryOp::Negative => {
                         if !operand_value.ty.is_scalar() {
                             return Err(SemanticError {
@@ -73,21 +73,34 @@ impl Analyzer {
                                 span: unary.operand.span,
                             });
                         }
-                        Type::int()
+                        (Type::int(), false)
                     }
                     UnaryOp::Not => {
                         self.expect_condition_type(&operand_value.ty, unary.operand.span)?;
-                        Type::bool()
+                        (Type::bool(), false)
                     }
+                    UnaryOp::Deref => match operand_value.ty {
+                        Type::Pointer(pointee) => (*pointee, true),
+                        found => {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidUnaryOperand {
+                                    op: unary.op,
+                                    found,
+                                },
+                                span: unary.operand.span,
+                            });
+                        }
+                    },
                 };
                 let value = match unary.op {
                     UnaryOp::Positive => operand_value.value,
                     UnaryOp::Negative => operand_value.value.and_then(|value| value.checked_neg()),
                     UnaryOp::Not => operand_value.value.map(|value| i64::from(value == 0)),
+                    UnaryOp::Deref => None,
                 };
                 Ok(NodeValue {
                     ty,
-                    is_lvalue: false,
+                    is_lvalue,
                     value,
                 })
             }

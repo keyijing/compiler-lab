@@ -9,8 +9,14 @@ int add(int lhs, int rhs) {
     return lhs + rhs;
 }
 
+int first(int values[]) {
+    return *values;
+}
+
 int main() {
-    int value = add(limit, 2);
+    int values[3];
+    values[0] = limit;
+    int value = add(first(values), 2);
     if (value > 3) {
         return value;
     }

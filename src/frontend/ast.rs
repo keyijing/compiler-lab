@@ -218,6 +218,7 @@ pub enum UnaryOp {
     Positive,
     Negative,
     Not,
+    Deref,
 }
 
 impl UnaryOp {
@@ -226,6 +227,7 @@ impl UnaryOp {
             TokenKind::Plus => Some(Self::Positive),
             TokenKind::Minus => Some(Self::Negative),
             TokenKind::Not => Some(Self::Not),
+            TokenKind::Star => Some(Self::Deref),
             _ => None,
         }
     }
@@ -235,6 +237,7 @@ impl UnaryOp {
             Self::Positive => "+",
             Self::Negative => "-",
             Self::Not => "!",
+            Self::Deref => "*",
         }
     }
 }
