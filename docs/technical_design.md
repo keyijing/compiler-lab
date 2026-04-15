@@ -38,7 +38,7 @@ Source
 -> Parser
 -> frontend::ast::CompUnit
 -> sema::ast::normalize_comp_unit
--> sema::ast::Node
+-> sema::ast::CompUnit
 -> sema::analyze::Analyzer
 -> SymbolTable or SemanticError
 -> ir::generate_program / ir::generate_koopa_text
@@ -63,8 +63,7 @@ src/
 │   ├── mod.rs
 │   ├── symbol.rs
 │   ├── tests.rs
-│   ├── types.rs
-│   └── visitor.rs
+│   └── types.rs
 ├── ir/
 │   ├── error.rs
 │   ├── gen.rs
@@ -129,7 +128,6 @@ It is split into:
 2. semantic types
 3. symbol-table construction
 4. type checking and control-flow checking
-5. semantic-tree visitor support
 
 Detailed design:
 
@@ -192,7 +190,7 @@ The current design leaves clear next steps:
 The important separation to keep is:
 
 1. frontend AST stays syntax-oriented
-2. semantic `Node` stays analysis-oriented
+2. semantic AST stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
 4. IR lowering consumes semantic facts but does not mutate the semantic tree
 5. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis

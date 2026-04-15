@@ -6,25 +6,28 @@ use koopa::ir::builder_traits::{
 };
 use koopa::ir::{BasicBlock, Function, Program, Type as IrType, Value};
 
-use crate::frontend::ast::{BTypeKind, BinaryOp as AstBinaryOp, CompUnit, UnaryOp};
+use crate::frontend::ast::{
+    BTypeKind, BinaryOp as AstBinaryOp, CompUnit as SyntaxCompUnit, UnaryOp,
+};
 use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::sema::{
-    ArrayLength, Decl, FuncDef, Node, NodeKind, Type, analyze_comp_unit, normalize_comp_unit,
+    ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr, ExprKind,
+    FuncDef, Stmt, StmtKind, Type, analyze_comp_unit, normalize_comp_unit,
 };
 
-pub fn generate_program_from_comp_unit(unit: &CompUnit) -> Result<Program, IrError> {
+pub fn generate_program_from_comp_unit(unit: &SyntaxCompUnit) -> Result<Program, IrError> {
     analyze_comp_unit(unit)?;
     let ast = normalize_comp_unit(unit);
     generate_program(&ast)
 }
 
-pub fn generate_koopa_text_from_comp_unit(unit: &CompUnit) -> Result<String, IrError> {
+pub fn generate_koopa_text_from_comp_unit(unit: &SyntaxCompUnit) -> Result<String, IrError> {
     let program = generate_program_from_comp_unit(unit)?;
     generate_koopa_text(&program)
 }
 
-pub fn generate_program(root: &Node) -> Result<Program, IrError> {
+pub fn generate_program(root: &SemaCompUnit) -> Result<Program, IrError> {
     IrGenerator::new().generate(root)
 }
 
@@ -115,23 +118,21 @@ impl IrGenerator {
         }
     }
 
-    fn generate(mut self, root: &Node) -> Result<Program, IrError> {
-        let items = root.iter().collect::<Vec<_>>();
-
-        for item in &items {
-            if let NodeKind::FuncDef(func) = &item.kind {
+    fn generate(mut self, root: &SemaCompUnit) -> Result<Program, IrError> {
+        for item in &root.items {
+            if let CompUnitItem::FuncDef(func) = item {
                 self.declare_function(func)?;
             }
         }
 
-        for item in &items {
-            if let NodeKind::Decl(decl) = &item.kind {
+        for item in &root.items {
+            if let CompUnitItem::Decl(decl) = item {
                 self.lower_global_decl(decl)?;
             }
         }
 
-        for item in &items {
-            if let NodeKind::FuncDef(func) = &item.kind {
+        for item in &root.items {
+            if let CompUnitItem::FuncDef(func) = item {
                 self.lower_function(func)?;
             }
         }
@@ -172,13 +173,11 @@ impl IrGenerator {
     fn lower_global_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
         let ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
         let ir_ty = self.lower_type(&ty)?;
-        let init = if matches!(decl.init.kind, NodeKind::Nop) {
-            self.program.new_value().zero_init(ir_ty)
+        let init = if let Some(init) = decl.init.as_ref() {
+            let value = self.eval_const_expr(init, &self.global_const_values)?;
+            self.program.new_value().integer(to_i32(value, init.span)?)
         } else {
-            let value = self.eval_const_expr(decl.init.as_ref(), &self.global_const_values)?;
-            self.program
-                .new_value()
-                .integer(to_i32(value, decl.init.span)?)
+            self.program.new_value().zero_init(ir_ty)
         };
         let alloc = self.program.new_value().global_alloc(init);
         self.program
@@ -190,10 +189,12 @@ impl IrGenerator {
                 binding: Binding::Place { ptr: alloc },
             },
         );
-        if ty.is_scalar() && ty.is_const() && !matches!(decl.init.kind, NodeKind::Nop) {
-            let value = self.eval_const_expr(decl.init.as_ref(), &self.global_const_values)?;
-            self.global_const_values
-                .insert(decl.var.name.clone(), value);
+        if ty.is_scalar() && ty.is_const() {
+            if let Some(init) = decl.init.as_ref() {
+                let value = self.eval_const_expr(init, &self.global_const_values)?;
+                self.global_const_values
+                    .insert(decl.var.name.clone(), value);
+            }
         }
         Ok(())
     }
@@ -243,7 +244,7 @@ impl IrGenerator {
             );
         }
 
-        self.lower_stmt(func.body.as_ref())?;
+        self.lower_block(&func.body)?;
 
         if self.current_bb.is_some() {
             match self
@@ -269,54 +270,59 @@ impl IrGenerator {
         Ok(())
     }
 
-    fn lower_stmt(&mut self, node: &Node) -> Result<(), IrError> {
+    fn lower_block(&mut self, block: &Block) -> Result<(), IrError> {
+        self.enter_scope();
+        let result = (|| {
+            for item in &block.items {
+                self.lower_block_item(item)?;
+            }
+            Ok(())
+        })();
+        self.leave_scope();
+        result
+    }
+
+    fn lower_block_item(&mut self, item: &BlockItem) -> Result<(), IrError> {
+        match item {
+            BlockItem::Decl(decl) => self.lower_local_decl(decl),
+            BlockItem::Stmt(stmt) => self.lower_stmt(stmt),
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), IrError> {
         if self.current_bb.is_none() {
             return Ok(());
         }
-        match &node.kind {
-            NodeKind::Nop => Ok(()),
-            NodeKind::Seq { item, next } => {
-                self.lower_stmt(item)?;
-                self.lower_stmt(next)
+        match &stmt.kind {
+            StmtKind::Nop => Ok(()),
+            StmtKind::Expr(expr) => self.lower_expr(expr).map(|_| ()),
+            StmtKind::Block(block) => self.lower_block(block),
+            StmtKind::If(branch) => {
+                self.lower_if(&branch.condition, &branch.then_branch, &branch.else_branch)
             }
-            NodeKind::Decl(decl) => self.lower_local_decl(decl),
-            NodeKind::Block { item } => {
-                self.enter_scope();
-                let result = self.lower_stmt(item);
-                self.leave_scope();
-                result
-            }
-            NodeKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => self.lower_if(condition, then_branch, else_branch),
-            NodeKind::While { condition, body } => self.lower_while(condition, body),
-            NodeKind::Break => {
+            StmtKind::While(loop_stmt) => self.lower_while(&loop_stmt.condition, &loop_stmt.body),
+            StmtKind::Break => {
                 let Some(loop_ctx) = self.loop_stack.last().copied() else {
                     return Err(IrError::lowering(
                         "`break` used outside loop",
-                        Some(node.span),
+                        Some(stmt.span),
                     ));
                 };
                 self.emit_terminator(|data| data.dfg_mut().new_value().jump(loop_ctx.break_bb))?;
                 Ok(())
             }
-            NodeKind::Continue => {
+            StmtKind::Continue => {
                 let Some(loop_ctx) = self.loop_stack.last().copied() else {
                     return Err(IrError::lowering(
                         "`continue` used outside loop",
-                        Some(node.span),
+                        Some(stmt.span),
                     ));
                 };
                 self.emit_terminator(|data| data.dfg_mut().new_value().jump(loop_ctx.continue_bb))?;
                 Ok(())
             }
-            NodeKind::Return(expr) => self.lower_return(expr, node.span),
-            _ => {
-                let _ = self.lower_expr(node)?;
-                Ok(())
-            }
+            StmtKind::Return => self.lower_return(None, stmt.span),
+            StmtKind::ReturnValue(expr) => self.lower_return(Some(expr), stmt.span),
         }
     }
 
@@ -329,9 +335,9 @@ impl IrGenerator {
                 .set_value_name(slot, Some(format!("%{}", decl.var.name)));
         });
 
-        if !matches!(decl.init.kind, NodeKind::Nop) {
-            let init = self.lower_expr(decl.init.as_ref())?;
-            let init = self.materialize_rvalue(init, decl.init.span)?;
+        if let Some(init_expr) = decl.init.as_ref() {
+            let init = self.lower_expr(init_expr)?;
+            let init = self.materialize_rvalue(init, init_expr.span)?;
             self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(init, slot)))?;
         }
 
@@ -347,9 +353,9 @@ impl IrGenerator {
 
     fn lower_if(
         &mut self,
-        condition: &Node,
-        then_branch: &Node,
-        else_branch: &Node,
+        condition: &Expr,
+        then_branch: &Stmt,
+        else_branch: &Stmt,
     ) -> Result<(), IrError> {
         let then_bb = self.new_named_bb("if.then")?;
         let else_bb = self.new_named_bb("if.else")?;
@@ -376,7 +382,7 @@ impl IrGenerator {
         Ok(())
     }
 
-    fn lower_while(&mut self, condition: &Node, body: &Node) -> Result<(), IrError> {
+    fn lower_while(&mut self, condition: &Expr, body: &Stmt) -> Result<(), IrError> {
         let cond_bb = self.new_named_bb("while.cond")?;
         let body_bb = self.new_named_bb("while.body")?;
         let end_bb = self.new_named_bb("while.end")?;
@@ -404,16 +410,16 @@ impl IrGenerator {
         Ok(())
     }
 
-    fn lower_return(&mut self, expr: &Node, span: Span) -> Result<(), IrError> {
+    fn lower_return(&mut self, expr: Option<&Expr>, span: Span) -> Result<(), IrError> {
         let ret_ty = self
             .current_return_type
             .as_ref()
             .expect("return type must exist")
             .clone();
-        if matches!(expr.kind, NodeKind::Nop) {
+        let Some(expr) = expr else {
             self.emit_terminator(|data| data.dfg_mut().new_value().ret(None))?;
             return Ok(());
-        }
+        };
         let expr = self.lower_expr(expr)?;
         let value = self.materialize_rvalue(expr, span)?;
         if ret_ty.is_void() {
@@ -428,36 +434,28 @@ impl IrGenerator {
 
     fn lower_condition(
         &mut self,
-        node: &Node,
+        expr: &Expr,
         true_bb: BasicBlock,
         false_bb: BasicBlock,
     ) -> Result<(), IrError> {
-        match &node.kind {
-            NodeKind::Binary {
-                op: AstBinaryOp::LogicalAnd,
-                lhs,
-                rhs,
-            } => {
+        match &expr.kind {
+            ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalAnd => {
                 let rhs_bb = self.new_named_bb("land.rhs")?;
                 self.append_bb(rhs_bb);
-                self.lower_condition(lhs, rhs_bb, false_bb)?;
+                self.lower_condition(&binary.lhs, rhs_bb, false_bb)?;
                 self.current_bb = Some(rhs_bb);
-                self.lower_condition(rhs, true_bb, false_bb)
+                self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
-            NodeKind::Binary {
-                op: AstBinaryOp::LogicalOr,
-                lhs,
-                rhs,
-            } => {
+            ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalOr => {
                 let rhs_bb = self.new_named_bb("lor.rhs")?;
                 self.append_bb(rhs_bb);
-                self.lower_condition(lhs, true_bb, rhs_bb)?;
+                self.lower_condition(&binary.lhs, true_bb, rhs_bb)?;
                 self.current_bb = Some(rhs_bb);
-                self.lower_condition(rhs, true_bb, false_bb)
+                self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             _ => {
-                let cond = self.lower_expr(node)?;
-                let cond = self.materialize_rvalue(cond, node.span)?;
+                let cond = self.lower_expr(expr)?;
+                let cond = self.materialize_rvalue(cond, expr.span)?;
                 self.emit_terminator(|data| {
                     data.dfg_mut().new_value().branch(cond, true_bb, false_bb)
                 })
@@ -465,31 +463,23 @@ impl IrGenerator {
         }
     }
 
-    fn lower_expr(&mut self, node: &Node) -> Result<ExprValue, IrError> {
-        match &node.kind {
-            NodeKind::Identifier(name) => self.lower_identifier(name, node.span),
-            NodeKind::IntLiteral(value) => Ok(ExprValue::from_value(
+    fn lower_expr(&mut self, expr: &Expr) -> Result<ExprValue, IrError> {
+        match &expr.kind {
+            ExprKind::Identifier(name) => self.lower_identifier(name, expr.span),
+            ExprKind::IntLiteral(value) => Ok(ExprValue::from_value(
                 Type::int(),
-                self.int_const(parse_i32(value, node.span)?)?,
+                self.int_const(parse_i32(value, expr.span)?)?,
             )),
-            NodeKind::BoolLiteral(value) => Ok(ExprValue::from_value(
+            ExprKind::BoolLiteral(value) => Ok(ExprValue::from_value(
                 Type::bool(),
                 self.int_const(i32::from(*value))?,
             )),
-            NodeKind::Unary { op, operand } => self.lower_unary(*op, operand, node.span),
-            NodeKind::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, node.span),
-            NodeKind::Call { callee, args } => self.lower_call(callee, args, node.span),
-            NodeKind::Index { base, index } => self.lower_index(base, index, node.span),
-            NodeKind::Nop => Ok(ExprValue {
-                ty: Type::void(),
-                value: None,
-                place: None,
-                function: None,
-            }),
-            _ => Err(IrError::lowering(
-                "unsupported expression node",
-                Some(node.span),
-            )),
+            ExprKind::Unary(unary) => self.lower_unary(unary.op, &unary.operand, expr.span),
+            ExprKind::Binary(binary) => {
+                self.lower_binary(binary.op, &binary.lhs, &binary.rhs, expr.span)
+            }
+            ExprKind::Call(call) => self.lower_call(&call.callee, &call.args, expr.span),
+            ExprKind::Index(index) => self.lower_index(&index.base, &index.index, expr.span),
         }
     }
 
@@ -509,7 +499,7 @@ impl IrGenerator {
     fn lower_unary(
         &mut self,
         op: UnaryOp,
-        operand: &Node,
+        operand: &Expr,
         span: Span,
     ) -> Result<ExprValue, IrError> {
         let operand = self.lower_expr(operand)?;
@@ -547,8 +537,8 @@ impl IrGenerator {
     fn lower_binary(
         &mut self,
         op: AstBinaryOp,
-        lhs: &Node,
-        rhs: &Node,
+        lhs: &Expr,
+        rhs: &Expr,
         span: Span,
     ) -> Result<ExprValue, IrError> {
         match op {
@@ -609,8 +599,8 @@ impl IrGenerator {
     fn lower_logical_expr(
         &mut self,
         op: AstBinaryOp,
-        lhs: &Node,
-        rhs: &Node,
+        lhs: &Expr,
+        rhs: &Expr,
     ) -> Result<ExprValue, IrError> {
         let result_slot =
             self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(IrType::get_i32())))?;
@@ -649,8 +639,8 @@ impl IrGenerator {
 
     fn lower_call(
         &mut self,
-        callee: &Node,
-        args: &[Node],
+        callee: &Expr,
+        args: &[Expr],
         span: Span,
     ) -> Result<ExprValue, IrError> {
         let callee = self.lower_expr(callee)?;
@@ -677,7 +667,7 @@ impl IrGenerator {
         Ok(ExprValue::from_value(*signature.return_type, value))
     }
 
-    fn lower_index(&mut self, base: &Node, index: &Node, span: Span) -> Result<ExprValue, IrError> {
+    fn lower_index(&mut self, base: &Expr, index: &Expr, span: Span) -> Result<ExprValue, IrError> {
         let base = self.lower_expr(base)?;
         let index_span = index.span;
         let index = self.lower_expr(index)?;
@@ -728,32 +718,32 @@ impl IrGenerator {
         ))
     }
 
-    fn eval_const_expr(&self, node: &Node, consts: &HashMap<String, i64>) -> Result<i64, IrError> {
-        match &node.kind {
-            NodeKind::Identifier(name) => consts.get(name).copied().ok_or_else(|| {
+    fn eval_const_expr(&self, expr: &Expr, consts: &HashMap<String, i64>) -> Result<i64, IrError> {
+        match &expr.kind {
+            ExprKind::Identifier(name) => consts.get(name).copied().ok_or_else(|| {
                 IrError::lowering(
                     format!("global initializer for `{name}` is not a constant expression"),
-                    Some(node.span),
+                    Some(expr.span),
                 )
             }),
-            NodeKind::IntLiteral(value) => value
+            ExprKind::IntLiteral(value) => value
                 .parse::<i64>()
-                .map_err(|_| IrError::lowering("invalid integer literal", Some(node.span))),
-            NodeKind::BoolLiteral(value) => Ok(i64::from(*value)),
-            NodeKind::Unary { op, operand } => {
-                let value = self.eval_const_expr(operand, consts)?;
-                match op {
+                .map_err(|_| IrError::lowering("invalid integer literal", Some(expr.span))),
+            ExprKind::BoolLiteral(value) => Ok(i64::from(*value)),
+            ExprKind::Unary(unary) => {
+                let value = self.eval_const_expr(&unary.operand, consts)?;
+                match unary.op {
                     UnaryOp::Positive => Ok(value),
                     UnaryOp::Negative => value.checked_neg().ok_or_else(|| {
-                        IrError::lowering("constant expression overflow", Some(node.span))
+                        IrError::lowering("constant expression overflow", Some(expr.span))
                     }),
                     UnaryOp::Not => Ok(i64::from(value == 0)),
                 }
             }
-            NodeKind::Binary { op, lhs, rhs } => {
-                let lhs = self.eval_const_expr(lhs, consts)?;
-                let rhs = self.eval_const_expr(rhs, consts)?;
-                let value = match op {
+            ExprKind::Binary(binary) => {
+                let lhs = self.eval_const_expr(&binary.lhs, consts)?;
+                let rhs = self.eval_const_expr(&binary.rhs, consts)?;
+                let value = match binary.op {
                     AstBinaryOp::Comma => Some(rhs),
                     AstBinaryOp::Mul => lhs.checked_mul(rhs),
                     AstBinaryOp::Div => lhs.checked_div(rhs),
@@ -773,13 +763,13 @@ impl IrGenerator {
                 value.ok_or_else(|| {
                     IrError::lowering(
                         "global initializer is not a constant expression",
-                        Some(node.span),
+                        Some(expr.span),
                     )
                 })
             }
             _ => Err(IrError::lowering(
                 "global initializer is not a constant expression",
-                Some(node.span),
+                Some(expr.span),
             )),
         }
     }

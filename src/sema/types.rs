@@ -1,12 +1,12 @@
 use std::fmt;
 
 use crate::frontend::ast::{BType, BTypeKind};
-use crate::sema::ast::{Node, NodeKind};
+use crate::sema::ast::{Expr, ExprKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayLength {
     Omitted,
-    Expr(Box<Node>),
+    Expr(Box<Expr>),
     Const(u64),
 }
 
@@ -166,24 +166,24 @@ impl fmt::Display for Type {
     }
 }
 
-fn fmt_type_expr(node: &Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match &node.kind {
-        NodeKind::Identifier(name) => f.write_str(name),
-        NodeKind::IntLiteral(value) => f.write_str(value),
-        NodeKind::BoolLiteral(value) => write!(f, "{value}"),
-        NodeKind::Unary { op, operand } => {
-            write!(f, "{op}")?;
-            fmt_wrapped_expr(operand, f)
+fn fmt_type_expr(expr: &Expr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match &expr.kind {
+        ExprKind::Identifier(name) => f.write_str(name),
+        ExprKind::IntLiteral(value) => f.write_str(value),
+        ExprKind::BoolLiteral(value) => write!(f, "{value}"),
+        ExprKind::Unary(unary) => {
+            write!(f, "{}", unary.op)?;
+            fmt_wrapped_expr(&unary.operand, f)
         }
-        NodeKind::Binary { op, lhs, rhs } => {
-            fmt_wrapped_expr(lhs, f)?;
-            write!(f, " {op} ")?;
-            fmt_wrapped_expr(rhs, f)
+        ExprKind::Binary(binary) => {
+            fmt_wrapped_expr(&binary.lhs, f)?;
+            write!(f, " {} ", binary.op)?;
+            fmt_wrapped_expr(&binary.rhs, f)
         }
-        NodeKind::Call { callee, args } => {
-            fmt_type_expr(callee, f)?;
+        ExprKind::Call(call) => {
+            fmt_type_expr(&call.callee, f)?;
             f.write_str("(")?;
-            for (index, arg) in args.iter().enumerate() {
+            for (index, arg) in call.args.iter().enumerate() {
                 if index > 0 {
                     f.write_str(", ")?;
                 }
@@ -191,24 +191,23 @@ fn fmt_type_expr(node: &Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             f.write_str(")")
         }
-        NodeKind::Index { base, index } => {
-            fmt_type_expr(base, f)?;
+        ExprKind::Index(index) => {
+            fmt_type_expr(&index.base, f)?;
             f.write_str("[")?;
-            fmt_type_expr(index, f)?;
+            fmt_type_expr(&index.index, f)?;
             f.write_str("]")
         }
-        _ => f.write_str("<expr>"),
     }
 }
 
-fn fmt_wrapped_expr(node: &Node, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match node.kind {
-        NodeKind::Binary { .. } => {
+fn fmt_wrapped_expr(expr: &Expr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match expr.kind {
+        ExprKind::Binary(_) => {
             f.write_str("(")?;
-            fmt_type_expr(node, f)?;
+            fmt_type_expr(expr, f)?;
             f.write_str(")")
         }
-        _ => fmt_type_expr(node, f),
+        _ => fmt_type_expr(expr, f),
     }
 }
 

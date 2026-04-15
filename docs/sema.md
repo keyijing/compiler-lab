@@ -11,7 +11,6 @@ Covered here:
 3. semantic type system
 4. symbol-table design
 5. analyzer behavior
-6. visitor usage inside semantic analysis
 
 ## 2. Entry Flow
 
@@ -20,7 +19,7 @@ Current semantic-analysis flow:
 ```text
 frontend::ast::CompUnit
 -> sema::ast::normalize_comp_unit
--> sema::ast::Node
+-> sema::ast::CompUnit
 -> sema::analyze::Analyzer
 -> SymbolTable or SemanticError
 ```
@@ -43,8 +42,7 @@ src/sema/
 ├── mod.rs
 ├── symbol.rs
 ├── tests.rs
-├── types.rs
-└── visitor.rs
+└── types.rs
 ```
 
 Responsibilities:
@@ -54,7 +52,6 @@ Responsibilities:
 3. `symbol.rs`: symbol and scope management
 4. `analyze.rs`: main analyzer
 5. `error.rs`: semantic diagnostics
-6. `visitor.rs`: shared semantic-tree traversal helper
 
 ## 4. AST Normalization
 
@@ -62,44 +59,42 @@ File:
 
 `src/sema/ast.rs`
 
-Normalization converts `frontend::ast::CompUnit` into a single semantic `Node`.
+Normalization converts `frontend::ast::CompUnit` into a semantic `CompUnit`.
 
 Why the normalized tree exists:
 
 1. declarations become one node per declared symbol
-2. blocks and translation units become `Seq` chains
+2. blocks and translation units become plain `Vec` containers instead of declaration-group syntax nodes
 3. the analyzer sees a smaller, analysis-oriented shape than the syntax AST
 
 Entry point:
 
 ```rust
-let root: Node = normalize_comp_unit(&unit);
+let root: CompUnit = normalize_comp_unit(&unit);
 ```
 
-Important node kinds:
+Important semantic node types:
 
-1. `Seq`
-2. `FuncDef`
-3. `Decl`
-4. `Block`
-5. `If`
-6. `While`
-7. `Return`
-8. `Identifier`
-9. `IntLiteral`
-10. `BoolLiteral`
-11. `Unary`
-12. `Binary`
-13. `Call`
-14. `Index`
+1. `CompUnit` and `CompUnitItem`
+2. `Decl`
+3. `FuncDef`
+4. `Block` and `BlockItem`
+5. `Stmt` and `StmtKind`
+6. `IfStmt`
+7. `WhileStmt`
+8. `Expr` and `ExprKind`
+9. `UnaryExpr`
+10. `BinaryExpr`
+11. `CallExpr`
+12. `IndexExpr`
 
 Normalized declaration shape:
 
-1. `Decl` stores a semantic `Var { ty, name, span }` plus the normalized initializer.
+1. `Decl` stores a semantic `Var { ty, name, span }` plus an optional normalized initializer.
 2. Function parameters are also stored as `Vec<Var>` inside `FuncDef`.
 3. Normalization converts frontend `BType + Declarator` directly into semantic `Type`.
-
-`Node::iter()` and `seq_iter(...)` are helpers for flattening `Seq` chains when simple iteration is more convenient than visitor-based traversal.
+4. Empty statements normalize to `StmtKind::Nop`.
+5. Missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present.
 
 ## 5. Semantic Types
 
@@ -117,7 +112,7 @@ Current semantic type forms:
 Current array-length states:
 
 1. `ArrayLength::Omitted` for syntax like `[]` that has not yet been validated semantically
-2. `ArrayLength::Expr(Box<Node>)` during normalized semantic AST construction
+2. `ArrayLength::Expr(Box<Expr>)` during normalized semantic AST construction
 3. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
 
 Important details:
@@ -209,10 +204,7 @@ NodeValue {
 }
 ```
 
-`Analyzer::visit` returns `Option<NodeValue>`:
-
-1. `Some(NodeValue)` for expression nodes
-2. `None` for declarations, statements, blocks, and functions
+`Analyzer::analyze_expr` returns `NodeValue` for expressions, while statement and item traversal use explicit recursive helper methods such as `analyze_stmt`, `analyze_block`, and `analyze_item`.
 
 `value` is only present for pure constant expressions that the analyzer can fold locally, such as integer and boolean literals plus unary and binary combinations of other foldable expressions.
 
@@ -239,25 +231,22 @@ Array lengths are checked during declaration processing:
 4. successful lengths are rewritten to `ArrayLength::Const(u64)`
 5. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
 
-## 8. Visitor Layer
+## 8. Traversal Style
 
-File:
+The semantic layer no longer uses a shared visitor abstraction.
 
-`src/sema/visitor.rs`
+Instead:
 
-The visitor API is intentionally minimal:
+1. normalization builds a typed semantic tree with explicit `CompUnit`, `Stmt`, and `Expr` nodes
+2. `Analyzer` performs hand-written recursive traversal in `analyze.rs`
+3. the IR generator mirrors that style with its own explicit recursive lowering helpers
 
-1. one `visit(&Node)` entry
-2. one `default_visit` helper
-3. caller-selected output type
+This keeps traversal logic close to the pass-specific state changes:
 
-The main current visitor client is `Analyzer`.
-
-The new IR-generation layer does not currently use `AstVisitor`; it uses explicit recursive lowering because IR emission needs tighter control over insertion points, basic-block creation, and short-circuit control flow than `default_visit(...)` naturally provides.
-
-See also:
-
-`docs/visitor.md`
+1. scope entry and exit
+2. loop-depth tracking
+3. return-type checking
+4. short-circuit and control-flow-aware IR construction
 
 ## 9. Diagnostics
 

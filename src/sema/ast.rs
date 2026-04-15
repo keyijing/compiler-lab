@@ -4,86 +4,31 @@ use crate::frontend::token::Span;
 use crate::sema::types::{ArrayLength, Type};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Node {
-    pub kind: NodeKind,
+pub struct CompUnit {
+    pub items: Vec<CompUnitItem>,
     pub span: Span,
 }
 
-impl Node {
-    pub fn nop(span: Span) -> Self {
-        Self {
-            kind: NodeKind::Nop,
-            span,
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompUnitItem {
+    Decl(Decl),
+    FuncDef(FuncDef),
+}
 
-    pub fn iter(&self) -> SeqIter<'_> {
-        seq_iter(self)
-    }
-
-    fn seq(item: Node, next: Node) -> Self {
-        let span = if matches!(next.kind, NodeKind::Nop) {
-            item.span
-        } else {
-            Span {
-                start: item.span.start,
-                end: next.span.end,
-            }
-        };
-        Self {
-            kind: NodeKind::Seq {
-                item: Box::new(item),
-                next: Box::new(next),
-            },
-            span,
+impl CompUnitItem {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Decl(decl) => decl.span,
+            Self::FuncDef(func) => func.span,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NodeKind {
-    Nop,
-    Seq {
-        item: Box<Node>,
-        next: Box<Node>,
-    },
-    FuncDef(FuncDef),
-    Decl(Decl),
-    Block {
-        item: Box<Node>,
-    },
-    If {
-        condition: Box<Node>,
-        then_branch: Box<Node>,
-        else_branch: Box<Node>,
-    },
-    While {
-        condition: Box<Node>,
-        body: Box<Node>,
-    },
-    Break,
-    Continue,
-    Return(Box<Node>),
-    Identifier(String),
-    IntLiteral(String),
-    BoolLiteral(bool),
-    Unary {
-        op: UnaryOp,
-        operand: Box<Node>,
-    },
-    Binary {
-        op: BinaryOp,
-        lhs: Box<Node>,
-        rhs: Box<Node>,
-    },
-    Call {
-        callee: Box<Node>,
-        args: Vec<Node>,
-    },
-    Index {
-        base: Box<Node>,
-        index: Box<Node>,
-    },
+pub struct Decl {
+    pub var: Var,
+    pub init: Option<Expr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,14 +36,8 @@ pub struct FuncDef {
     pub return_type: BType,
     pub name: String,
     pub params: Vec<Var>,
-    pub body: Box<Node>,
+    pub body: Block,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Decl {
-    pub var: Var,
-    pub init: Box<Node>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,100 +47,153 @@ pub struct Var {
     pub span: Span,
 }
 
-pub fn normalize_comp_unit(unit: &syntax::CompUnit) -> Node {
-    *normalize_comp_unit_items(&unit.items, unit.span)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub items: Vec<BlockItem>,
+    pub span: Span,
 }
 
-pub fn seq_iter(root: &Node) -> SeqIter<'_> {
-    SeqIter {
-        current: Some(root),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockItem {
+    Decl(Decl),
+    Stmt(Stmt),
 }
 
-pub struct SeqIter<'a> {
-    current: Option<&'a Node>,
-}
-
-impl<'a> Iterator for SeqIter<'a> {
-    type Item = &'a Node;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let node = self.current?;
-        match &node.kind {
-            NodeKind::Nop => {
-                self.current = None;
-                None
-            }
-            NodeKind::Seq { item, next } => {
-                self.current = Some(next.as_ref());
-                Some(item.as_ref())
-            }
-            _ => {
-                self.current = None;
-                Some(node)
-            }
+impl BlockItem {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Decl(decl) => decl.span,
+            Self::Stmt(stmt) => stmt.span,
         }
     }
 }
 
-fn normalize_comp_unit_items(items: &[syntax::CompUnitItem], empty_span: Span) -> Box<Node> {
-    chain_nodes(
-        items
-            .iter()
-            .flat_map(normalize_comp_unit_item)
-            .collect::<Vec<_>>(),
-        empty_span,
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
 }
 
-fn normalize_comp_unit_item(item: &syntax::CompUnitItem) -> Vec<Node> {
-    match item {
-        syntax::CompUnitItem::Decl(decl) => normalize_decl(decl),
-        syntax::CompUnitItem::FuncDef(func) => vec![normalize_func_def(func)],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StmtKind {
+    Nop,
+    Expr(Expr),
+    Block(Block),
+    If(IfStmt),
+    While(WhileStmt),
+    Break,
+    Continue,
+    Return,
+    ReturnValue(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfStmt {
+    pub condition: Expr,
+    pub then_branch: Box<Stmt>,
+    pub else_branch: Box<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhileStmt {
+    pub condition: Expr,
+    pub body: Box<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprKind {
+    Identifier(String),
+    IntLiteral(String),
+    BoolLiteral(bool),
+    Unary(UnaryExpr),
+    Binary(BinaryExpr),
+    Call(CallExpr),
+    Index(IndexExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnaryExpr {
+    pub op: UnaryOp,
+    pub operand: Box<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryExpr {
+    pub op: BinaryOp,
+    pub lhs: Box<Expr>,
+    pub rhs: Box<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallExpr {
+    pub callee: Box<Expr>,
+    pub args: Vec<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexExpr {
+    pub base: Box<Expr>,
+    pub index: Box<Expr>,
+}
+
+pub fn normalize_comp_unit(unit: &syntax::CompUnit) -> CompUnit {
+    CompUnit {
+        items: unit
+            .items
+            .iter()
+            .flat_map(normalize_comp_unit_item)
+            .collect(),
+        span: unit.span,
     }
 }
 
-fn normalize_decl(decl: &syntax::Decl) -> Vec<Node> {
+fn normalize_comp_unit_item(item: &syntax::CompUnitItem) -> Vec<CompUnitItem> {
+    match item {
+        syntax::CompUnitItem::Decl(decl) => normalize_decl(decl)
+            .into_iter()
+            .map(CompUnitItem::Decl)
+            .collect(),
+        syntax::CompUnitItem::FuncDef(func) => {
+            vec![CompUnitItem::FuncDef(normalize_func_def(func))]
+        }
+    }
+}
+
+fn normalize_decl(decl: &syntax::Decl) -> Vec<Decl> {
     match decl {
         syntax::Decl::Const(decl) => decl
             .defs
             .iter()
-            .map(|def| Node {
-                kind: NodeKind::Decl(Decl {
-                    var: normalize_var(decl.btype, &def.declarator, true),
-                    init: Box::new(normalize_expr(&def.init)),
-                }),
+            .map(|def| Decl {
+                var: normalize_var(decl.btype, &def.declarator, true),
+                init: Some(normalize_expr(&def.init)),
                 span: def.span,
             })
             .collect(),
         syntax::Decl::Var(decl) => decl
             .defs
             .iter()
-            .map(|def| Node {
-                kind: NodeKind::Decl(Decl {
-                    var: normalize_var(decl.btype, &def.declarator, false),
-                    init: Box::new(
-                        def.init
-                            .as_ref()
-                            .map(normalize_expr)
-                            .unwrap_or_else(|| Node::nop(def.span)),
-                    ),
-                }),
+            .map(|def| Decl {
+                var: normalize_var(decl.btype, &def.declarator, false),
+                init: def.init.as_ref().map(normalize_expr),
                 span: def.span,
             })
             .collect(),
     }
 }
 
-fn normalize_func_def(func: &syntax::FuncDef) -> Node {
-    Node {
-        kind: NodeKind::FuncDef(FuncDef {
-            return_type: func.return_type,
-            name: func.name.clone(),
-            params: func.params.iter().map(normalize_param).collect(),
-            body: Box::new(normalize_block(&func.body)),
-            span: func.span,
-        }),
+fn normalize_func_def(func: &syntax::FuncDef) -> FuncDef {
+    FuncDef {
+        return_type: func.return_type,
+        name: func.name.clone(),
+        params: func.params.iter().map(normalize_param).collect(),
+        body: normalize_block(&func.body),
         span: func.span,
     }
 }
@@ -242,208 +234,88 @@ fn normalize_type(btype: BType, declarator: &syntax::Declarator, is_const: bool)
     )
 }
 
-fn normalize_block(block: &syntax::Block) -> Node {
-    Node {
-        kind: NodeKind::Block {
-            item: chain_nodes(
-                block
-                    .items
-                    .iter()
-                    .flat_map(normalize_block_item)
-                    .collect::<Vec<_>>(),
-                block.span,
-            ),
-        },
+fn normalize_block(block: &syntax::Block) -> Block {
+    Block {
+        items: block.items.iter().flat_map(normalize_block_item).collect(),
         span: block.span,
     }
 }
 
-fn normalize_block_item(item: &syntax::BlockItem) -> Vec<Node> {
+fn normalize_block_item(item: &syntax::BlockItem) -> Vec<BlockItem> {
     match item {
-        syntax::BlockItem::Decl(decl) => normalize_decl(decl),
-        syntax::BlockItem::Stmt(stmt) => vec![normalize_stmt(stmt)],
+        syntax::BlockItem::Decl(decl) => normalize_decl(decl)
+            .into_iter()
+            .map(BlockItem::Decl)
+            .collect(),
+        syntax::BlockItem::Stmt(stmt) => vec![BlockItem::Stmt(normalize_stmt(stmt))],
     }
 }
 
-fn normalize_stmt(stmt: &syntax::Stmt) -> Node {
-    match &stmt.kind {
+fn normalize_stmt(stmt: &syntax::Stmt) -> Stmt {
+    let kind = match &stmt.kind {
         syntax::StmtKind::Expr(expr) => expr
             .as_ref()
             .map(normalize_expr)
-            .unwrap_or_else(|| Node::nop(stmt.span)),
-        syntax::StmtKind::Block(block) => normalize_block(block),
+            .map(StmtKind::Expr)
+            .unwrap_or(StmtKind::Nop),
+        syntax::StmtKind::Block(block) => StmtKind::Block(normalize_block(block)),
         syntax::StmtKind::If {
             condition,
             then_branch,
             else_branch,
-        } => Node {
-            kind: NodeKind::If {
-                condition: Box::new(normalize_expr(condition)),
-                then_branch: Box::new(normalize_stmt(then_branch)),
-                else_branch: Box::new(
-                    else_branch
-                        .as_deref()
-                        .map(normalize_stmt)
-                        .unwrap_or_else(|| Node::nop(stmt.span)),
-                ),
-            },
-            span: stmt.span,
-        },
-        syntax::StmtKind::While { condition, body } => Node {
-            kind: NodeKind::While {
-                condition: Box::new(normalize_expr(condition)),
-                body: Box::new(normalize_stmt(body)),
-            },
-            span: stmt.span,
-        },
-        syntax::StmtKind::Break => Node {
-            kind: NodeKind::Break,
-            span: stmt.span,
-        },
-        syntax::StmtKind::Continue => Node {
-            kind: NodeKind::Continue,
-            span: stmt.span,
-        },
-        syntax::StmtKind::Return(expr) => Node {
-            kind: NodeKind::Return(Box::new(
-                expr.as_ref()
-                    .map(normalize_expr)
-                    .unwrap_or_else(|| Node::nop(stmt.span)),
-            )),
-            span: stmt.span,
-        },
+        } => StmtKind::If(IfStmt {
+            condition: normalize_expr(condition),
+            then_branch: Box::new(normalize_stmt(then_branch)),
+            else_branch: Box::new(else_branch.as_deref().map(normalize_stmt).unwrap_or(Stmt {
+                kind: StmtKind::Nop,
+                span: stmt.span,
+            })),
+        }),
+        syntax::StmtKind::While { condition, body } => StmtKind::While(WhileStmt {
+            condition: normalize_expr(condition),
+            body: Box::new(normalize_stmt(body)),
+        }),
+        syntax::StmtKind::Break => StmtKind::Break,
+        syntax::StmtKind::Continue => StmtKind::Continue,
+        syntax::StmtKind::Return(expr) => expr
+            .as_ref()
+            .map(normalize_expr)
+            .map(StmtKind::ReturnValue)
+            .unwrap_or(StmtKind::Return),
+    };
+
+    Stmt {
+        kind,
+        span: stmt.span,
     }
 }
 
-fn normalize_expr(expr: &syntax::Expr) -> Node {
+fn normalize_expr(expr: &syntax::Expr) -> Expr {
     let kind = match &expr.kind {
-        syntax::ExprKind::Identifier(name) => NodeKind::Identifier(name.clone()),
-        syntax::ExprKind::IntLiteral(value) => NodeKind::IntLiteral(value.clone()),
-        syntax::ExprKind::BoolLiteral(value) => NodeKind::BoolLiteral(*value),
-        syntax::ExprKind::Unary { op, operand } => NodeKind::Unary {
+        syntax::ExprKind::Identifier(name) => ExprKind::Identifier(name.clone()),
+        syntax::ExprKind::IntLiteral(value) => ExprKind::IntLiteral(value.clone()),
+        syntax::ExprKind::BoolLiteral(value) => ExprKind::BoolLiteral(*value),
+        syntax::ExprKind::Unary { op, operand } => ExprKind::Unary(UnaryExpr {
             op: *op,
             operand: Box::new(normalize_expr(operand)),
-        },
-        syntax::ExprKind::Binary { op, lhs, rhs } => NodeKind::Binary {
+        }),
+        syntax::ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary(BinaryExpr {
             op: *op,
             lhs: Box::new(normalize_expr(lhs)),
             rhs: Box::new(normalize_expr(rhs)),
-        },
-        syntax::ExprKind::Call { callee, args } => NodeKind::Call {
+        }),
+        syntax::ExprKind::Call { callee, args } => ExprKind::Call(CallExpr {
             callee: Box::new(normalize_expr(callee)),
             args: args.iter().map(normalize_expr).collect(),
-        },
-        syntax::ExprKind::Index { base, index } => NodeKind::Index {
+        }),
+        syntax::ExprKind::Index { base, index } => ExprKind::Index(IndexExpr {
             base: Box::new(normalize_expr(base)),
             index: Box::new(normalize_expr(index)),
-        },
+        }),
     };
 
-    Node {
+    Expr {
         kind,
         span: expr.span,
-    }
-}
-
-fn chain_nodes(nodes: Vec<Node>, empty_span: Span) -> Box<Node> {
-    Box::new(
-        nodes
-            .into_iter()
-            .rfold(Node::nop(empty_span), |next, item| Node::seq(item, next)),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::frontend::ast::BinaryOp;
-    use crate::frontend::lexer::Lexer;
-    use crate::frontend::parser::parse_comp_unit;
-    use crate::sema::ast::{NodeKind, normalize_comp_unit, seq_iter};
-
-    #[test]
-    fn normalize_decl_groups_into_seq_of_decl_nodes() {
-        let tokens = Lexer::tokenize("const int a = 1; int b = 2, c;").unwrap();
-        let unit = parse_comp_unit(tokens).unwrap();
-        let ast = normalize_comp_unit(&unit);
-        let items = ast.iter().collect::<Vec<_>>();
-
-        assert_eq!(items.len(), 3);
-        assert!(matches!(
-            items[0].kind,
-            NodeKind::Decl(ref decl)
-                if decl.var.name == "a"
-                    && matches!(decl.var.ty, crate::sema::Type::BType { is_const: true, .. })
-        ));
-        assert!(matches!(
-            items[1].kind,
-            NodeKind::Decl(ref decl)
-                if decl.var.name == "b"
-                    && matches!(decl.var.ty, crate::sema::Type::BType { is_const: false, .. })
-        ));
-        assert!(matches!(
-            items[2].kind,
-            NodeKind::Decl(ref decl)
-                if decl.var.name == "c" && matches!(decl.init.kind, NodeKind::Nop)
-        ));
-    }
-
-    #[test]
-    fn normalize_array_declarators_into_nested_types() {
-        let tokens = Lexer::tokenize("const int matrix[1 + 2][4] = seed;").unwrap();
-        let unit = parse_comp_unit(tokens).unwrap();
-        let ast = normalize_comp_unit(&unit);
-        let items = ast.iter().collect::<Vec<_>>();
-
-        let NodeKind::Decl(decl) = &items[0].kind else {
-            panic!("expected normalized declaration");
-        };
-        assert_eq!(decl.var.name, "matrix");
-        let crate::sema::Type::Array { length, element } = &decl.var.ty else {
-            panic!("expected outer array type");
-        };
-        assert!(matches!(
-            length,
-            crate::sema::ArrayLength::Expr(length)
-                if matches!(
-                    length.kind,
-                    NodeKind::Binary {
-                        op: BinaryOp::Add,
-                        ..
-                    }
-                )
-        ));
-        let crate::sema::Type::Array { length, .. } = element.as_ref() else {
-            panic!("expected inner array type");
-        };
-        assert!(matches!(
-            length,
-            crate::sema::ArrayLength::Expr(length)
-                if matches!(length.kind, NodeKind::IntLiteral(ref value) if value == "4")
-        ));
-    }
-
-    #[test]
-    fn normalize_operators_into_dedicated_nodes() {
-        let tokens = Lexer::tokenize("int main() { return 1 + 2; }").unwrap();
-        let unit = parse_comp_unit(tokens).unwrap();
-        let ast = normalize_comp_unit(&unit);
-        let items = ast.iter().collect::<Vec<_>>();
-        let NodeKind::FuncDef(func) = &items[0].kind else {
-            panic!("expected normalized function");
-        };
-        let NodeKind::Block { item: body } = &func.body.kind else {
-            panic!("expected normalized block");
-        };
-        let body_items = seq_iter(body).collect::<Vec<_>>();
-        let NodeKind::Return(expr) = &body_items[0].kind else {
-            panic!("expected normalized return");
-        };
-
-        let NodeKind::Binary { op, lhs, rhs } = &expr.kind else {
-            panic!("expected binary expr");
-        };
-        assert_eq!(*op, BinaryOp::Add);
-        assert!(matches!(lhs.kind, NodeKind::IntLiteral(_)));
-        assert!(matches!(rhs.kind, NodeKind::IntLiteral(_)));
     }
 }

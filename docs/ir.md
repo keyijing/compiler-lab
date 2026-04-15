@@ -11,7 +11,6 @@ Covered here:
 3. lowering pipeline
 4. lowering state and symbol binding
 5. expression and statement lowering strategy
-6. visitor tradeoffs for IR generation
 
 ## 2. Entry Flow
 
@@ -21,7 +20,7 @@ Current IR-generation flow:
 frontend::ast::CompUnit
 -> sema::analyze::analyze_comp_unit
 -> sema::ast::normalize_comp_unit
--> sema::ast::Node
+-> sema::ast::CompUnit
 -> ir::generate_program
 -> koopa::ir::Program
 -> ir::generate_koopa_text
@@ -80,9 +79,9 @@ High-level phases:
 
 This matches the current semantic tree well:
 
-1. the translation unit is already normalized into a `Seq`
+1. the translation unit is already normalized into `Vec<CompUnitItem>`
 2. declarations are already split one symbol per `Decl`
-3. block bodies are already sequence-shaped
+3. block bodies are already flattened into `Vec<BlockItem>`
 4. expression nodes already distinguish assignment, indexing, calls, and control-flow conditions
 
 ## 5. Lowering State
@@ -202,11 +201,11 @@ This lets callers keep one result type across:
 2. lowering
 3. text generation
 
-## 10. Why This Pass Does Not Use `sema::visitor`
+## 10. Why This Pass Uses Explicit Recursion
 
 Short answer:
 
-Using `sema::visitor::AstVisitor` would make some recursion boilerplate smaller, but it would not make this IR pass meaningfully simpler overall.
+The semantic visitor layer has been removed, and explicit recursion remains the right fit for this pass anyway.
 
 Why:
 
@@ -214,25 +213,18 @@ Why:
 2. Many nodes need custom traversal order that depends on freshly created basic blocks.
 3. Short-circuit lowering for `&&` and `||` is naturally expressed as explicit control-flow construction, not a default child walk.
 4. Statements such as `if`, `while`, `break`, `continue`, and `return` need to mutate `current_bb` and sometimes stop traversal early.
-5. Expression lowering often needs two related APIs: lower-as-place and materialize-as-rvalue. A single `visit(&Node) -> Output` shape is a bit tight for that.
-
-What a visitor would help with:
-
-1. mechanical recursion over simple expression forms
-2. keeping a uniform pass interface with semantic analysis
-3. avoiding a few `match` arms that only recurse
+5. Expression lowering often needs two related APIs: lower-as-place and materialize-as-rvalue.
 
 Why the current explicit-recursion style was chosen:
 
 1. it keeps basic-block construction local and readable
 2. it makes early termination and insertion-point switching obvious
-3. it avoids fighting `default_visit(...)`, whose traversal order is intentionally generic rather than lowering-specific
+3. it matches the current semantic-analysis implementation style
 
 Practical conclusion:
 
-1. for read-mostly analyses, `AstVisitor` is a good fit
-2. for IR emission with control-flow construction, explicit recursive lowering is usually clearer
-3. if the IR layer grows additional analysis-only helpers later, those helpers may still be good candidates for `AstVisitor`
+1. for IR emission with control-flow construction, explicit recursive lowering is usually clearer
+2. keeping lowering order hand-written makes control-flow-sensitive cases easier to audit
 
 ## 11. Future Refinements
 
