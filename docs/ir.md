@@ -26,6 +26,9 @@ frontend::ast::CompUnit
 -> koopa::ir::Program
 -> ir::generate_koopa_text
 -> String
+-> backend::generate_lowered_program
+-> backend::generate_riscv_program
+-> backend::generate_riscv_text
 ```
 
 Public entries:
@@ -248,3 +251,4 @@ Likely next improvements:
 1. share more semantic facts such as implicit conversions or control-flow summaries with IR generation
 2. support richer global initializers such as aggregates for arrays
 3. add an IR validation or pretty-print test layer beyond substring checks
+4. hand off the current Koopa `Program` into the backend lowered IR and assembly pipeline described in `docs/backend.md`

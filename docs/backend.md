@@ -1,0 +1,224 @@
+# Backend Design
+
+## 1. Scope
+
+This document describes the current backend lowering pipeline under `src/backend`.
+
+Covered here:
+
+1. public entry points
+2. source layout
+3. lowering pipeline
+4. lowered IR model
+5. frame layout and assembly emission
+
+## 2. Entry Flow
+
+Current backend flow:
+
+```text
+koopa::ir::Program
+-> backend::generate_lowered_program
+-> backend::LoweredProgram
+-> backend::generate_riscv_program
+-> backend::asm::AsmProgram
+-> backend::generate_riscv_text
+-> String
+```
+
+Public entries:
+
+```rust
+let koopa = lab::ir::generate_program_with_analysis(&root, analysis)?;
+let lir = lab::backend::generate_lowered_program(&koopa)?;
+let asm = lab::backend::generate_riscv_program(&koopa)?;
+let text = lab::backend::generate_riscv_text(&koopa)?;
+```
+
+Important note:
+
+The backend is intentionally split into two stages:
+
+1. Koopa IR lowers into an abstract lowered IR
+2. lowered IR emits concrete RISC-V assembly text
+
+This keeps stack layout, spill slots, and ABI details out of the first lowering step.
+
+## 3. Source Layout
+
+```text
+src/backend/
+├── asm.rs
+├── emit.rs
+├── error.rs
+├── frame.rs
+├── lir.rs
+├── lower.rs
+├── mod.rs
+└── tests.rs
+```
+
+Responsibilities:
+
+1. `lir.rs`: lowered IR data model
+2. `lower.rs`: Koopa IR to lowered IR lowering
+3. `frame.rs`: stack-frame layout for the emitter
+4. `emit.rs`: lowered IR to concrete RISC-V assembly
+5. `asm.rs`: printable assembly representation
+6. `error.rs`: backend error type
+7. `tests.rs`: integration-oriented backend checks
+
+## 4. Lowered IR Model
+
+The lowered IR is still more abstract than final assembly, but it is now shaped around explicit values, address-like sources, and stack objects.
+
+Core entities:
+
+1. `VirtualReg`: value identifier in lowered IR
+2. `Object`: stack object with `id`, `symbol`, and `size`
+3. `BlockId`: abstract basic-block identifier
+
+Representative lowered IR types:
+
+```rust
+struct LoweredFunction {
+    label: String,
+    params: Vec<VirtualReg>,
+    objects: Vec<Object>,
+    blocks: Vec<LoweredBlock>,
+}
+
+enum Operand {
+    Reg(VirtualReg),
+    Imm(i32),
+}
+
+struct Mem {
+    base: VirtualReg,
+    offset: i32,
+}
+
+enum Address {
+    Mem(Mem),
+    Object(Object),
+}
+
+enum LoadSource {
+    Address(Address),
+    Label(String),
+}
+```
+
+Current lowered instructions:
+
+1. `Load { dst, src }`
+2. `Move { dst, src }`
+3. `Store { dst, src }`
+4. `Binary { op, dst, lhs, rhs }`
+5. `Branch { cond, then_bb, else_bb }`
+6. `Jump { target }`
+7. `Call { dst, callee, args }`
+8. `Ret { value }`
+
+Important distinctions:
+
+1. `Operand` is only for ordinary value operands
+2. `Address` is only for store/load destinations or sources that refer to memory/object locations
+3. `LoadSource::Label` is how global labels are materialized into a register
+4. `Move` is explicit register-to-register value transfer at the lowered IR level
+
+## 5. Koopa To Lowered IR
+
+File:
+
+`src/backend/lower.rs`
+
+High-level strategy:
+
+1. keep global objects as named symbols
+2. assign each Koopa function argument a `VirtualReg`
+3. assign each Koopa `alloc` an `Object`
+4. assign each value-producing Koopa instruction a `VirtualReg`
+5. map Koopa CFG blocks onto numbered `BlockId` labels
+
+Representative mappings:
+
+1. `alloc` -> append an `Object` into `LoweredFunction.objects`
+2. `load` -> lowered `Load`
+3. `store` -> lowered `Store`
+4. `get_ptr` / `get_elem_ptr` -> lowered `Binary(Add)` plus optional scaled index
+5. Koopa `branch` / `jump` -> lowered `Branch` / `Jump`
+6. Koopa `call` / `ret` stay as `Call` / `Ret`
+
+Current addressing behavior:
+
+1. global values materialize through `LoadSource::Label`
+2. stack objects materialize through `Address::Object`
+3. indirect memory accesses use `Address::Mem { base, offset }`
+
+This keeps the distinction between "address-producing thing" and "plain value operand" explicit during lowering.
+
+## 6. Assembly Emission
+
+File:
+
+`src/backend/emit.rs`
+
+The emitter is responsible for the concrete target details the lowered IR intentionally omits:
+
+1. stack-frame construction
+2. virtual-register spill slots
+3. stack-object slots
+4. RISC-V calling convention
+5. final assembly instruction selection
+
+Current emission model:
+
+1. every `VirtualReg` gets a spill slot
+2. every `Object` gets a stack slot
+3. function arguments are read from `a0-a7` or caller stack slots
+4. call arguments are written to `a0-a7` or the outgoing stack-argument area
+5. return values flow through `a0`
+
+Instruction selection today is semantic rather than one-to-one:
+
+1. `LoadSource::Label` emits `la`
+2. `Address::Object` emits stack-address calculation
+3. `Address::Mem` emits address calculation plus `lw` or `sw`
+4. `Binary` maps onto the current supported arithmetic and comparison instruction sequences
+
+This is still a pre-register-allocation backend, so many lowered operations expand into multiple concrete assembly instructions.
+
+## 7. Frame Layout
+
+File:
+
+`src/backend/frame.rs`
+
+`FrameInfo` currently records:
+
+1. total frame size
+2. outgoing call-argument area
+3. optional saved `ra` slot
+4. stack slots for `Object`
+5. spill slots for `VirtualReg`
+
+Practical consequence:
+
+The current backend can already emit working assembly, while leaving room for a later pass that maps `VirtualReg` onto physical registers instead of spilling all of them.
+
+## 8. Tests
+
+Primary backend tests live in:
+
+`src/backend/tests.rs`
+
+Current tests cover:
+
+1. basic assembly emission
+2. control-flow labels and branching
+3. calls and saved return address
+4. globals and indexed access
+5. lowered IR preservation of basic-block structure
+6. lowered IR tracking of stack objects
+7. unified load behavior for address materialization and memory reads

@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This document describes the current implemented frontend, semantic-analysis, and IR-generation design in this repository.
+This document describes the current implemented frontend, semantic-analysis, IR-generation, and backend design in this repository.
 
 Implemented:
 
@@ -13,11 +13,11 @@ Implemented:
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. Koopa IR generation from the semantic tree
+8. backend lowering from Koopa IR to lowered IR and RISC-V assembly text
 
 Not implemented yet:
 
 1. optimization passes
-2. backend lowering beyond Koopa IR text/in-memory generation
 
 This document is the top-level design overview.
 
@@ -28,6 +28,10 @@ Detailed semantic-analysis design now lives in:
 Detailed IR-generation design now lives in:
 
 `docs/ir.md`
+
+Detailed backend design now lives in:
+
+`docs/backend.md`
 
 ## 2. Current Pipeline
 
@@ -42,6 +46,8 @@ Source
 -> sema::analyze::analyze_normalized_comp_unit
 -> Analysis or SemanticError
 -> ir::generate_program / ir::generate_koopa_text
+-> backend::generate_lowered_program
+-> backend::generate_riscv_program / backend::generate_riscv_text
 ```
 
 The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree and returns an `Analysis` containing the resolved symbol table plus per-expression attributes.
@@ -67,6 +73,15 @@ src/
 ├── ir/
 │   ├── error.rs
 │   ├── gen.rs
+│   ├── mod.rs
+│   └── tests.rs
+├── backend/
+│   ├── asm.rs
+│   ├── emit.rs
+│   ├── error.rs
+│   ├── frame.rs
+│   ├── lir.rs
+│   ├── lower.rs
 │   ├── mod.rs
 │   └── tests.rs
 ├── lib.rs
@@ -141,6 +156,7 @@ Files:
 1. `src/sema/error.rs`
 2. `src/frontend/token.rs`
 3. `src/ir/error.rs`
+4. `src/backend/error.rs`
 
 Diagnostics are structured enums plus span information.
 
@@ -168,6 +184,11 @@ IR-generation errors currently wrap:
 2. local lowering errors such as unsupported runtime situations or unresolved types
 3. I/O failures when rendering Koopa text through the backend generator
 
+Backend errors currently wrap:
+
+1. local backend-lowering errors
+2. formatting failures while rendering assembly text
+
 ## 7. Tests
 
 Primary semantic tests live in:
@@ -178,6 +199,10 @@ Primary IR-generation tests live in:
 
 `src/ir/tests.rs`
 
+Primary backend tests live in:
+
+`src/backend/tests.rs`
+
 ## 8. Near-Term Extension Points
 
 The current design leaves clear next steps:
@@ -185,7 +210,7 @@ The current design leaves clear next steps:
 1. extend frontend declarators beyond the current array form
 2. extend semantic `Type` with more scalar kinds
 3. add optimization passes on top of Koopa IR
-4. lower Koopa IR further to a backend target
+4. add register allocation on top of the current lowered IR
 5. preserve additional semantic facts only when later passes need them
 
 The important separation to keep is:
@@ -194,4 +219,5 @@ The important separation to keep is:
 2. semantic AST stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
 4. IR lowering consumes semantic `Analysis` facts but does not mutate the semantic tree
-5. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
+5. backend lowering consumes Koopa IR and keeps an explicit separation between values (`VirtualReg`) and stack objects (`Object`)
+6. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
