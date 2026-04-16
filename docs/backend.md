@@ -70,12 +70,12 @@ Responsibilities:
 
 ## 4. Lowered IR Model
 
-The lowered IR is still more abstract than final assembly, but it is now shaped around explicit values, address-like sources, and stack objects.
+The lowered IR is still more abstract than final assembly, but it is now shaped around explicit values, explicit address materialization, and stack objects.
 
 Core entities:
 
 1. `VirtualReg`: value identifier in lowered IR
-2. `Object`: stack object with `id`, `symbol`, and `size`
+2. `Object`: stack object with a unique per-function `name` and `size`
 3. `BasicBlock`: original Koopa basic-block handle reused as the lowered block identifier
 
 Representative lowered IR types:
@@ -104,6 +104,7 @@ enum Address {
 }
 
 enum LoadSource {
+    Imm(i32),
     Address(Address),
     Label(String),
 }
@@ -112,20 +113,22 @@ enum LoadSource {
 Current lowered instructions:
 
 1. `Load { dst, src }`
-2. `Move { dst, src }`
-3. `Store { dst, src }`
-4. `Binary { op, dst, lhs, rhs }`
-5. `Branch { cond, then_bb, else_bb }`
-6. `Jump { target }`
-7. `Call { dst, callee, args }`
-8. `Ret { value }`
+2. `AddrOf { dst, src }`
+3. `Move { dst, src }`
+4. `Store { dst, src }`
+5. `Binary { op, dst, lhs, rhs }`
+6. `Branch { cond, then_bb, else_bb }`
+7. `Jump { target }`
+8. `Call { dst, callee, args }`
+9. `Ret { value }`
 
 Important distinctions:
 
 1. `Operand` is only for ordinary value operands
-2. `Address` is only for store/load destinations or sources that refer to memory/object locations
-3. `LoadSource::Label` is how global labels are materialized into a register
-4. `Move` is explicit register-to-register value transfer at the lowered IR level
+2. `Address` is only for places that can be addressed in memory
+3. `LoadSource::Imm` and `LoadSource::Label` materialize immediates and global labels into registers through `Load`
+4. `AddrOf` materializes an `Object` address into a register without conflating that with a memory read
+5. `Move` is explicit register-to-register value transfer at the lowered IR level
 
 ## 5. Koopa To Lowered IR
 
@@ -141,6 +144,13 @@ High-level strategy:
 4. assign each value-producing Koopa instruction a `VirtualReg`
 5. keep Koopa CFG blocks as-is and carry their `BasicBlock` handles through lowering
 
+The lowering state keeps one local `Value -> ValueRepr` map instead of separate tables for parameters, temporaries, and stack objects. Each lowered value is represented as exactly one of:
+
+1. `Imm(i32)`
+2. `Reg(VirtualReg)`
+3. `Object(Object)`
+4. `Label(String)`
+
 Representative mappings:
 
 1. `alloc` -> append an `Object` into `LoweredFunction.objects`
@@ -153,8 +163,10 @@ Representative mappings:
 Current addressing behavior:
 
 1. global values materialize through `LoadSource::Label`
-2. stack objects materialize through `Address::Object`
-3. indirect memory accesses use `Address::Mem { base, offset }`
+2. immediates may be materialized through `LoadSource::Imm`
+3. stack object values are read or written through `Address::Object`
+4. stack object addresses materialize through `AddrOf`
+5. indirect memory accesses use `Address::Mem { base, offset }`
 
 This keeps the distinction between "address-producing thing" and "plain value operand" explicit during lowering.
 
@@ -182,10 +194,12 @@ Current emission model:
 
 Instruction selection today is semantic rather than one-to-one:
 
-1. `LoadSource::Label` emits `la`
-2. `Address::Object` emits stack-address calculation
-3. `Address::Mem` emits address calculation plus `lw` or `sw`
-4. `Binary` maps onto the current supported arithmetic and comparison instruction sequences
+1. `LoadSource::Imm` emits `li`
+2. `LoadSource::Label` emits `la`
+3. `AddrOf` emits stack-address calculation for an `Object`
+4. `Address::Object` inside `Load` or `Store` reads or writes the object slot directly
+5. `Address::Mem` emits address calculation plus `lw` or `sw`
+6. `Binary` maps onto the current supported arithmetic and comparison instruction sequences
 
 This is still a pre-register-allocation backend, so many lowered operations expand into multiple concrete assembly instructions.
 
@@ -221,4 +235,4 @@ Current tests cover:
 4. globals and indexed access
 5. lowered IR preservation of basic-block structure
 6. lowered IR tracking of stack objects
-7. unified load behavior for address materialization and memory reads
+7. separation between address materialization (`AddrOf`) and memory reads (`Load`)

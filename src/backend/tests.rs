@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::backend::{LoweredInst, generate_lowered_program, generate_riscv_text};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
@@ -72,19 +74,11 @@ fn lowered_ir_preserves_basic_blocks() {
         .find(|function| function.label == "main")
         .unwrap();
     assert!(function.blocks.len() >= 3);
-    assert!(
-        function
-            .blocks
-            .iter()
-            .all(|block| block.label.to_string().starts_with(".L"))
-    );
-    let mut labels = function
+    let labels = function
         .blocks
         .iter()
-        .map(|block| block.label.to_string())
-        .collect::<Vec<_>>();
-    labels.sort();
-    labels.dedup();
+        .map(|block| block.label)
+        .collect::<HashSet<_>>();
     assert_eq!(labels.len(), function.blocks.len());
 }
 
@@ -100,7 +94,7 @@ fn lowered_ir_tracks_objects_and_core_insts() {
         .unwrap();
     assert!(main.params.is_empty());
     assert_eq!(main.objects.len(), 1);
-    assert_eq!(main.objects[0].symbol, "y");
+    assert_eq!(main.objects[0].name, "y.1");
     assert!(
         main.blocks
             .iter()
@@ -123,7 +117,7 @@ fn lowered_ir_tracks_objects_and_core_insts() {
 }
 
 #[test]
-fn lowered_ir_uses_unified_load_for_addresses_and_memory() {
+fn lowered_ir_separates_address_materialization_from_memory_loads() {
     let lowered = lower_ir(
         "int first(int values[]) { return values[0]; } int main() { int values[1]; return first(values); }",
     );
@@ -137,7 +131,7 @@ fn lowered_ir_uses_unified_load_for_addresses_and_memory() {
         main.blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::Load { .. }))
+            .any(|inst| matches!(inst, LoweredInst::AddrOf { .. }))
     );
     assert!(
         main.blocks

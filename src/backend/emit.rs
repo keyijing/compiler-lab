@@ -113,6 +113,10 @@ fn emit_inst(
             load_source_value(frame, out, &src, Reg::T0)?;
             store_phys_to_vreg(frame, out, Reg::T0, dst)
         }
+        LoweredInst::AddrOf { dst, src } => {
+            load_object_addr(frame, out, &src, Reg::T0)?;
+            store_phys_to_vreg(frame, out, Reg::T0, dst)
+        }
         LoweredInst::Move { dst, src } => {
             load_vreg(frame, out, src, Reg::T0)?;
             store_phys_to_vreg(frame, out, Reg::T0, dst)
@@ -342,9 +346,31 @@ fn load_source_value(
     target: Reg,
 ) -> Result<(), BackendError> {
     match source {
+        LoadSource::Imm(value) => {
+            out.push(AsmInst::Li {
+                rd: target,
+                imm: *value,
+            });
+            Ok(())
+        }
         LoadSource::Address(address) => load_address_value(frame, out, address, target),
         LoadSource::Label(label) => load_label(out, label, target),
     }
+}
+
+fn load_object_value(
+    frame: &FrameInfo,
+    out: &mut Vec<AsmInst>,
+    object: &crate::backend::lir::Object,
+    target: Reg,
+) -> Result<(), BackendError> {
+    let slot = frame
+        .object_slots
+        .get(object)
+        .copied()
+        .ok_or_else(|| BackendError::lowering("missing stack object slot"))?;
+    emit_load_stack(out, target, slot.offset);
+    Ok(())
 }
 
 fn load_address_value(
@@ -363,7 +389,7 @@ fn load_address_value(
             });
             Ok(())
         }
-        Address::Object(object) => load_object_addr(frame, out, object, target),
+        Address::Object(object) => load_object_value(frame, out, object, target),
     }
 }
 

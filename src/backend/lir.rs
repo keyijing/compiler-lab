@@ -1,4 +1,5 @@
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use koopa::ir::BasicBlock;
 
@@ -51,10 +52,9 @@ impl VirtualReg {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct Object {
-    pub id: u32,
-    pub symbol: String,
+    pub name: String,
     pub size: usize,
 }
 
@@ -78,6 +78,7 @@ pub enum Address {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadSource {
+    Imm(i32),
     Address(Address),
     Label(String),
 }
@@ -89,6 +90,10 @@ pub enum LoweredInst {
     Load {
         dst: VirtualReg,
         src: LoadSource,
+    },
+    AddrOf {
+        dst: VirtualReg,
+        src: Object,
     },
     Move {
         dst: VirtualReg,
@@ -151,7 +156,7 @@ impl fmt::Display for VirtualReg {
 
 impl fmt::Display for Object {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}#{}", self.symbol, self.id)
+        f.write_str(&self.name)
     }
 }
 
@@ -182,8 +187,23 @@ impl fmt::Display for Address {
 impl fmt::Display for LoadSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Imm(value) => write!(f, "{value}"),
             Self::Address(address) => write!(f, "{address}"),
             Self::Label(label) => write!(f, "{label}"),
         }
+    }
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl Eq for Object {}
+
+impl Hash for Object {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
     }
 }

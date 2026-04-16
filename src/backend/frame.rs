@@ -96,6 +96,9 @@ fn collect_inst_regs(inst: &LoweredInst, regs: &mut HashSet<VirtualReg>) {
             regs.insert(*dst);
             collect_load_source_regs(src, regs);
         }
+        LoweredInst::AddrOf { dst, .. } => {
+            regs.insert(*dst);
+        }
         LoweredInst::Move { dst, src } => {
             regs.insert(*dst);
             regs.insert(*src);
@@ -131,6 +134,7 @@ fn collect_inst_regs(inst: &LoweredInst, regs: &mut HashSet<VirtualReg>) {
 
 fn collect_load_source_regs(source: &LoadSource, regs: &mut HashSet<VirtualReg>) {
     match source {
+        LoadSource::Imm(_) => {}
         LoadSource::Address(address) => collect_address_regs(address, regs),
         LoadSource::Label(_) => {}
     }

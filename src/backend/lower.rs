@@ -11,7 +11,7 @@ use crate::backend::error::BackendError;
 use crate::backend::frame::size_of_type;
 use crate::backend::lir::{
     Address, BinaryOp, LoadSource, LoweredBlock, LoweredData, LoweredFunction, LoweredGlobal,
-    LoweredInst, LoweredProgram, Mem, Object, Operand, Section, StoreDest, VirtualReg,
+    LoweredInst, LoweredProgram, Mem, Object, Operand, Section, VirtualReg,
 };
 
 pub fn generate_lowered_program(program: &Program) -> Result<LoweredProgram, BackendError> {
@@ -120,7 +120,7 @@ impl<'a> ProgramLowerer<'a> {
         FunctionLowerer::new(
             self.program,
             data,
-            sanitize_symbol(data.name()),
+            symbol_name(data.name()),
             self.global_labels.clone(),
         )?
         .lower()
@@ -130,8 +130,8 @@ impl<'a> ProgramLowerer<'a> {
         if let Some(existing) = self.global_labels.get(&value) {
             return existing.clone();
         }
-        let fallback = format!("global_{value:?}");
-        let label = sanitize_symbol(name.unwrap_or(&fallback));
+        let fallback = format!("global_{}", self.global_labels.len());
+        let label = symbol_name(name.unwrap_or(&fallback));
         self.global_labels.insert(value, label.clone());
         label
     }
@@ -146,11 +146,10 @@ struct FunctionLowerer<'a> {
     next_object: u32,
     params: Vec<VirtualReg>,
     objects: Vec<Object>,
-    param_regs: HashMap<Value, VirtualReg>,
-    value_regs: HashMap<Value, VirtualReg>,
-    objects_by_value: HashMap<Value, Object>,
+    value_reprs: HashMap<Value, ValueRepr>,
 }
 
+#[derive(Clone)]
 enum ValueRepr {
     Imm(i32),
     Reg(VirtualReg),
@@ -174,15 +173,13 @@ impl<'a> FunctionLowerer<'a> {
             next_object: 1,
             params: Vec::new(),
             objects: Vec::new(),
-            param_regs: HashMap::new(),
-            value_regs: HashMap::new(),
-            objects_by_value: HashMap::new(),
+            value_reprs: HashMap::new(),
         };
 
         for param in data.params() {
             let reg = lowerer.alloc_vreg();
             lowerer.params.push(reg);
-            lowerer.param_regs.insert(*param, reg);
+            lowerer.value_reprs.insert(*param, ValueRepr::Reg(reg));
         }
 
         Ok(lowerer)
@@ -219,18 +216,43 @@ impl<'a> FunctionLowerer<'a> {
                         )));
                     }
                 };
-                self.define_object(value, size, data.name().as_deref())?;
+                self.lookup_object(value, size, data.name().as_deref())?;
                 Ok(())
             }
             ValueKind::Load(load) => {
-                let dst = self.define_reg(value)?;
-                let src = self.value_as_load_source(load.src(), out)?;
+                let dst = self.lookup_reg(value)?;
+                let src = match self.value_repr(load.src())? {
+                    ValueRepr::Imm(value) => LoadSource::Imm(value),
+                    ValueRepr::Reg(reg) => LoadSource::Address(Address::Mem(Mem {
+                        base: reg,
+                        offset: 0,
+                    })),
+                    ValueRepr::Object(object) => LoadSource::Address(Address::Object(object)),
+                    ValueRepr::Label(label) => LoadSource::Label(label),
+                };
                 out.push(LoweredInst::Load { dst, src });
                 Ok(())
             }
             ValueKind::Store(store) => {
-                let dst = self.value_as_store_dest(store.dest(), out)?;
-                let src = self.value_as_operand(store.value(), out)?;
+                let dst = match self.value_repr(store.dest())? {
+                    ValueRepr::Object(object) => Address::Object(object),
+                    ValueRepr::Reg(base) => Address::Mem(Mem { base, offset: 0 }),
+                    ValueRepr::Label(label) => {
+                        let base = self.alloc_vreg();
+                        out.push(LoweredInst::Load {
+                            dst: base,
+                            src: LoadSource::Label(label),
+                        });
+                        Address::Mem(Mem { base, offset: 0 })
+                    }
+                    ValueRepr::Imm(_) => {
+                        return Err(BackendError::lowering(format!(
+                            "store destination `{:?}` cannot be immediate",
+                            store.dest()
+                        )));
+                    }
+                };
+                let src = self.operand_from_repr(self.value_repr(store.value())?, out)?;
                 out.push(LoweredInst::Store { dst, src });
                 Ok(())
             }
@@ -284,7 +306,7 @@ impl<'a> FunctionLowerer<'a> {
                 let dst = if data.ty().is_unit() {
                     None
                 } else {
-                    Some(self.define_reg(value)?)
+                    Some(self.lookup_reg(value)?)
                 };
                 let args = call
                     .args()
@@ -293,7 +315,7 @@ impl<'a> FunctionLowerer<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 out.push(LoweredInst::Call {
                     dst,
-                    callee: sanitize_symbol(self.program.func(call.callee()).name()),
+                    callee: symbol_name(self.program.func(call.callee()).name()),
                     args,
                 });
                 Ok(())
@@ -343,7 +365,7 @@ impl<'a> FunctionLowerer<'a> {
             });
             Operand::Reg(scaled)
         };
-        let dst = self.define_reg(result)?;
+        let dst = self.lookup_reg(result)?;
         out.push(LoweredInst::Binary {
             op: BinaryOp::Add,
             dst,
@@ -361,7 +383,7 @@ impl<'a> FunctionLowerer<'a> {
         rhs: Value,
         out: &mut Vec<LoweredInst>,
     ) -> Result<(), BackendError> {
-        let dst = self.define_reg(result)?;
+        let dst = self.lookup_reg(result)?;
         let lhs = self.value_as_operand(lhs, out)?;
         let rhs = self.value_as_operand(rhs, out)?;
         out.push(LoweredInst::Binary { op, dst, lhs, rhs });
@@ -384,22 +406,6 @@ impl<'a> FunctionLowerer<'a> {
         self.reg_from_repr(self.value_repr(value)?, out)
     }
 
-    fn value_as_load_source(
-        &mut self,
-        value: Value,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<LoadSource, BackendError> {
-        self.load_source_from_repr(self.value_repr(value)?, out)
-    }
-
-    fn value_as_store_dest(
-        &mut self,
-        value: Value,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<StoreDest, BackendError> {
-        self.store_dest_from_repr(self.value_repr(value)?, out)
-    }
-
     fn value_repr(&self, value: Value) -> Result<ValueRepr, BackendError> {
         if value.is_global() {
             let data = self.program.borrow_value(value);
@@ -417,13 +423,13 @@ impl<'a> FunctionLowerer<'a> {
         match data.kind() {
             ValueKind::Integer(integer) => Ok(ValueRepr::Imm(integer.value())),
             ValueKind::ZeroInit(_) | ValueKind::Undef(_) => Ok(ValueRepr::Imm(0)),
-            ValueKind::FuncArgRef(_) => Ok(ValueRepr::Reg(self.param_reg(value)?)),
-            ValueKind::Alloc(_) => Ok(ValueRepr::Object(self.lookup_object(value)?)),
-            ValueKind::Load(_)
+            ValueKind::FuncArgRef(_)
+            | ValueKind::Alloc(_)
+            | ValueKind::Load(_)
             | ValueKind::GetPtr(_)
             | ValueKind::GetElemPtr(_)
             | ValueKind::Binary(_)
-            | ValueKind::Call(_) => Ok(ValueRepr::Reg(self.lookup_value_reg(value)?)),
+            | ValueKind::Call(_) => self.lookup_value_repr(value),
             ValueKind::Aggregate(_) | ValueKind::BlockArgRef(_) | ValueKind::GlobalAlloc(_) => Err(
                 BackendError::lowering(format!("unsupported local value use `{value:?}`")),
             ),
@@ -454,71 +460,13 @@ impl<'a> FunctionLowerer<'a> {
     ) -> Result<VirtualReg, BackendError> {
         match repr {
             ValueRepr::Reg(reg) => Ok(reg),
-            ValueRepr::Imm(value) => self.materialize_operand(Operand::Imm(value), out),
-            ValueRepr::Object(object) => {
-                self.materialize_load_source(LoadSource::Address(Address::Object(object)), out)
-            }
-            ValueRepr::Label(label) => self.materialize_load_source(LoadSource::Label(label), out),
+            ValueRepr::Imm(value) => self.reg_from_load_source(LoadSource::Imm(value), out),
+            ValueRepr::Object(object) => self.reg_from_object_addr(object, out),
+            ValueRepr::Label(label) => self.reg_from_load_source(LoadSource::Label(label), out),
         }
     }
 
-    fn load_source_from_repr(
-        &mut self,
-        repr: ValueRepr,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<LoadSource, BackendError> {
-        Ok(LoadSource::Address(Address::Mem(
-            self.mem_from_repr(repr, out)?,
-        )))
-    }
-
-    fn store_dest_from_repr(
-        &mut self,
-        repr: ValueRepr,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<StoreDest, BackendError> {
-        match repr {
-            ValueRepr::Object(object) => Ok(Address::Object(object)),
-            other => Ok(Address::Mem(self.mem_from_repr(other, out)?)),
-        }
-    }
-
-    fn mem_from_repr(
-        &mut self,
-        repr: ValueRepr,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<Mem, BackendError> {
-        Ok(Mem {
-            base: self.reg_from_repr(repr, out)?,
-            offset: 0,
-        })
-    }
-
-    fn materialize_operand(
-        &mut self,
-        operand: Operand,
-        out: &mut Vec<LoweredInst>,
-    ) -> Result<VirtualReg, BackendError> {
-        match operand {
-            Operand::Reg(src) => {
-                let dst = self.alloc_vreg();
-                out.push(LoweredInst::Move { dst, src });
-                Ok(dst)
-            }
-            Operand::Imm(value) => {
-                let dst = self.alloc_vreg();
-                out.push(LoweredInst::Binary {
-                    op: BinaryOp::Add,
-                    dst,
-                    lhs: Operand::Imm(value),
-                    rhs: Operand::Imm(0),
-                });
-                Ok(dst)
-            }
-        }
-    }
-
-    fn materialize_load_source(
+    fn reg_from_load_source(
         &mut self,
         src: LoadSource,
         out: &mut Vec<LoweredInst>,
@@ -528,34 +476,50 @@ impl<'a> FunctionLowerer<'a> {
         Ok(dst)
     }
 
-    fn define_reg(&mut self, value: Value) -> Result<VirtualReg, BackendError> {
-        if let Some(reg) = self.value_regs.get(&value).copied() {
-            return Ok(reg);
+    fn reg_from_object_addr(
+        &mut self,
+        src: Object,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<VirtualReg, BackendError> {
+        let dst = self.alloc_vreg();
+        out.push(LoweredInst::AddrOf { dst, src });
+        Ok(dst)
+    }
+
+    fn lookup_reg(&mut self, value: Value) -> Result<VirtualReg, BackendError> {
+        if let Some(repr) = self.value_reprs.get(&value) {
+            return match repr {
+                ValueRepr::Reg(reg) => Ok(*reg),
+                _ => Err(BackendError::lowering(format!(
+                    "value `{value:?}` is already bound as non-register"
+                ))),
+            };
         }
         let reg = self.alloc_vreg();
-        self.value_regs.insert(value, reg);
+        self.value_reprs.insert(value, ValueRepr::Reg(reg));
         Ok(reg)
     }
 
-    fn define_object(
+    fn lookup_object(
         &mut self,
         value: Value,
         size: usize,
         name: Option<&str>,
     ) -> Result<Object, BackendError> {
-        if let Some(object) = self.objects_by_value.get(&value).cloned() {
-            return Ok(object);
+        if let Some(repr) = self.value_reprs.get(&value) {
+            return match repr {
+                ValueRepr::Object(object) => Ok(object.clone()),
+                _ => Err(BackendError::lowering(format!(
+                    "value `{value:?}` is already bound as non-object"
+                ))),
+            };
         }
         let object = self.alloc_object(size, name);
         self.objects.push(object.clone());
-        self.objects_by_value.insert(value, object.clone());
+        self
+            .value_reprs
+            .insert(value, ValueRepr::Object(object.clone()));
         Ok(object)
-    }
-
-    fn lookup_value_reg(&self, value: Value) -> Result<VirtualReg, BackendError> {
-        self.value_regs.get(&value).copied().ok_or_else(|| {
-            BackendError::lowering(format!("value `{value:?}` has no virtual register"))
-        })
     }
 
     fn lookup_global_label(&self, value: Value) -> Result<String, BackendError> {
@@ -565,17 +529,11 @@ impl<'a> FunctionLowerer<'a> {
             .ok_or_else(|| BackendError::lowering("missing global symbol label"))
     }
 
-    fn lookup_object(&self, value: Value) -> Result<Object, BackendError> {
-        self.objects_by_value
+    fn lookup_value_repr(&self, value: Value) -> Result<ValueRepr, BackendError> {
+        self.value_reprs
             .get(&value)
             .cloned()
-            .ok_or_else(|| BackendError::lowering(format!("value `{value:?}` has no stack object")))
-    }
-
-    fn param_reg(&self, value: Value) -> Result<VirtualReg, BackendError> {
-        self.param_regs.get(&value).copied().ok_or_else(|| {
-            BackendError::lowering(format!("param `{value:?}` has no virtual register"))
-        })
+            .ok_or_else(|| BackendError::lowering(format!("value `{value:?}` has no lowered representation")))
     }
 
     fn alloc_vreg(&mut self) -> VirtualReg {
@@ -589,8 +547,7 @@ impl<'a> FunctionLowerer<'a> {
         self.next_object += 1;
         let fallback = format!("obj_{id}");
         Object {
-            id,
-            symbol: sanitize_symbol(name.unwrap_or(&fallback)),
+            name: symbol_name(name.unwrap_or(&fallback)),
             size,
         }
     }
@@ -667,15 +624,6 @@ fn map_binary_op(op: KoopaBinaryOp) -> Result<BinaryOp, BackendError> {
     })
 }
 
-fn sanitize_symbol(raw: &str) -> String {
-    let trimmed = raw.trim_start_matches(['@', '%']);
-    let mut out = String::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() { "_".into() } else { out }
+fn symbol_name(raw: &str) -> String {
+    raw.trim_start_matches(['@', '%']).to_string()
 }
