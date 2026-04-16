@@ -7,8 +7,8 @@ use crate::sema::ast::{
     StmtKind, Var,
 };
 use crate::sema::{
-    ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind,
-    SymbolTable, Type,
+    ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable,
+    Type,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,11 +30,15 @@ impl Analysis {
     }
 
     pub fn resolved_decl_type(&self, decl: &Decl) -> Option<&Type> {
-        self.attributes.get(&decl.id).map(|attributes| &attributes.ty)
+        self.attributes
+            .get(&decl.id)
+            .map(|attributes| &attributes.ty)
     }
 
     pub fn resolved_var_type(&self, var: &Var) -> Option<&Type> {
-        self.attributes.get(&var.id).map(|attributes| &attributes.ty)
+        self.attributes
+            .get(&var.id)
+            .map(|attributes| &attributes.ty)
     }
 
     pub fn resolved_function_type(&self, func: &FuncDef) -> Option<&FunctionType> {

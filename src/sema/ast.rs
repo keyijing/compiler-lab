@@ -274,23 +274,27 @@ impl Normalizer {
         declarator: &syntax::Declarator,
         is_const: bool,
     ) -> Type {
-        declarator.ops.iter().rev().fold(
-            Type::from_btype(btype).with_const(is_const),
-            |ty, op| match op {
-                syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
-                syntax::DeclaratorOp::Array {
-                    length: Some(length),
-                    ..
-                } => Type::Array {
-                    element: Box::new(ty),
-                    length: ArrayLength::Expr(Box::new(self.normalize_expr(length))),
+        declarator
+            .ops
+            .iter()
+            .rev()
+            .fold(
+                Type::from_btype(btype).with_const(is_const),
+                |ty, op| match op {
+                    syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
+                    syntax::DeclaratorOp::Array {
+                        length: Some(length),
+                        ..
+                    } => Type::Array {
+                        element: Box::new(ty),
+                        length: ArrayLength::Expr(Box::new(self.normalize_expr(length))),
+                    },
+                    syntax::DeclaratorOp::Array { length: None, .. } => Type::Array {
+                        element: Box::new(ty),
+                        length: ArrayLength::Omitted,
+                    },
                 },
-                syntax::DeclaratorOp::Array { length: None, .. } => Type::Array {
-                    element: Box::new(ty),
-                    length: ArrayLength::Omitted,
-                },
-            },
-        )
+            )
     }
 
     fn normalize_block(&mut self, block: &syntax::Block) -> Block {

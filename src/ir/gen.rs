@@ -113,7 +113,10 @@ impl IrGenerator {
         let signature = self.resolved_function_type(func)?;
         if signature.params.len() != func.params.len() {
             return Err(IrError::lowering(
-                format!("function `{}` signature does not match parameters", func.name),
+                format!(
+                    "function `{}` signature does not match parameters",
+                    func.name
+                ),
                 Some(func.span),
             ));
         }

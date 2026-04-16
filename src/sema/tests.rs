@@ -112,7 +112,8 @@ fn expose_normalized_semantic_ast() {
 
 #[test]
 fn assign_stable_distinct_node_ids_during_normalization() {
-    let tokens = Lexer::tokenize("int sum(int values[]) { int local = values[0]; return local; }").unwrap();
+    let tokens =
+        Lexer::tokenize("int sum(int values[]) { int local = values[0]; return local; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let ast = normalize_comp_unit(&unit);
 
@@ -165,7 +166,9 @@ fn store_constant_expression_values_in_analysis() {
 
 #[test]
 fn expose_resolved_decl_param_and_function_types_in_analysis() {
-    let tokens = Lexer::tokenize("int sum(int values[], int n) { int local[1 + 2]; return values[n]; }").unwrap();
+    let tokens =
+        Lexer::tokenize("int sum(int values[], int n) { int local[1 + 2]; return values[n]; }")
+            .unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let ast = normalize_comp_unit(&unit);
     let analysis = analyze_normalized_comp_unit(&ast).unwrap();
@@ -184,7 +187,10 @@ fn expose_resolved_decl_param_and_function_types_in_analysis() {
         analysis.resolved_var_type(&func.params[0]),
         Some(&Type::Pointer(Box::new(Type::int())))
     );
-    assert_eq!(analysis.resolved_var_type(&func.params[1]), Some(&Type::int()));
+    assert_eq!(
+        analysis.resolved_var_type(&func.params[1]),
+        Some(&Type::int())
+    );
 
     let BlockItem::Decl(local_decl) = &func.body.items[0] else {
         panic!("expected local declaration");
