@@ -76,7 +76,7 @@ Core entities:
 
 1. `VirtualReg`: value identifier in lowered IR
 2. `Object`: stack object with `id`, `symbol`, and `size`
-3. `BlockId`: abstract basic-block identifier
+3. `BasicBlock`: original Koopa basic-block handle reused as the lowered block identifier
 
 Representative lowered IR types:
 
@@ -139,7 +139,7 @@ High-level strategy:
 2. assign each Koopa function argument a `VirtualReg`
 3. assign each Koopa `alloc` an `Object`
 4. assign each value-producing Koopa instruction a `VirtualReg`
-5. map Koopa CFG blocks onto numbered `BlockId` labels
+5. keep Koopa CFG blocks as-is and carry their `BasicBlock` handles through lowering
 
 Representative mappings:
 

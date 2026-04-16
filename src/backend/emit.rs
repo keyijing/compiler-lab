@@ -1,9 +1,11 @@
+use koopa::ir::BasicBlock;
+
 use crate::backend::asm::{AsmBlock, AsmData, AsmFunction, AsmGlobal, AsmInst, AsmProgram, Reg};
 use crate::backend::error::BackendError;
 use crate::backend::frame::{FrameInfo, layout_frame};
 use crate::backend::lir::{
-    Address, BinaryOp, BlockId, LoadSource, LoweredBlock, LoweredData, LoweredFunction,
-    LoweredGlobal, LoweredInst, LoweredProgram, Mem, Operand, Section, StoreDest, VirtualReg,
+    Address, BinaryOp, LoadSource, LoweredBlock, LoweredData, LoweredFunction, LoweredGlobal,
+    LoweredInst, LoweredProgram, Mem, Operand, Section, StoreDest, VirtualReg,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -519,6 +521,15 @@ fn emit_section(section: Section) -> crate::backend::asm::Section {
     }
 }
 
-fn emit_block_id(block_id: BlockId) -> String {
-    block_id.to_string()
+fn emit_block_id(block_id: BasicBlock) -> String {
+    let raw = format!("{block_id:?}");
+    let mut label = String::from(".Lbb_");
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
+            label.push(ch);
+        } else {
+            label.push('_');
+        }
+    }
+    label
 }

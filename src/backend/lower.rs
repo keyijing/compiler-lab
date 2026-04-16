@@ -4,15 +4,14 @@ use std::ops::Deref;
 
 use koopa::ir::entities::ValueData;
 use koopa::ir::values::BinaryOp as KoopaBinaryOp;
-use koopa::ir::{BasicBlock, Function, FunctionData, Program, TypeKind, Value, ValueKind};
+use koopa::ir::{Function, FunctionData, Program, TypeKind, Value, ValueKind};
 
 use crate::backend::emit::emit_asm_program;
 use crate::backend::error::BackendError;
 use crate::backend::frame::size_of_type;
 use crate::backend::lir::{
-    Address, BinaryOp, BlockId, LoadSource, LoweredBlock, LoweredData, LoweredFunction,
-    LoweredGlobal, LoweredInst, LoweredProgram, Mem, Object, Operand, Section, StoreDest,
-    VirtualReg,
+    Address, BinaryOp, LoadSource, LoweredBlock, LoweredData, LoweredFunction, LoweredGlobal,
+    LoweredInst, LoweredProgram, Mem, Object, Operand, Section, StoreDest, VirtualReg,
 };
 
 pub fn generate_lowered_program(program: &Program) -> Result<LoweredProgram, BackendError> {
@@ -35,7 +34,6 @@ pub fn generate_riscv_text(program: &Program) -> Result<String, BackendError> {
 struct ProgramLowerer<'a> {
     program: &'a Program,
     global_labels: HashMap<Value, String>,
-    next_bb: u32,
 }
 
 impl<'a> ProgramLowerer<'a> {
@@ -43,7 +41,6 @@ impl<'a> ProgramLowerer<'a> {
         Self {
             program,
             global_labels: HashMap::new(),
-            next_bb: 1,
         }
     }
 
@@ -120,25 +117,13 @@ impl<'a> ProgramLowerer<'a> {
 
     fn lower_function(&mut self, function: Function) -> Result<LoweredFunction, BackendError> {
         let data = self.program.func(function);
-        let mut bb_map = HashMap::new();
-        for (bb, _) in data.layout().bbs().iter() {
-            bb_map.insert(*bb, self.alloc_bb());
-        }
-
         FunctionLowerer::new(
             self.program,
             data,
             sanitize_symbol(data.name()),
-            bb_map,
             self.global_labels.clone(),
         )?
         .lower()
-    }
-
-    fn alloc_bb(&mut self) -> BlockId {
-        let bb = BlockId::new(self.next_bb);
-        self.next_bb += 1;
-        bb
     }
 
     fn global_label(&mut self, value: Value, name: Option<&str>) -> String {
@@ -156,7 +141,6 @@ struct FunctionLowerer<'a> {
     program: &'a Program,
     data: &'a FunctionData,
     function_label: String,
-    bb_map: HashMap<BasicBlock, BlockId>,
     global_labels: HashMap<Value, String>,
     next_vreg: u32,
     next_object: u32,
@@ -167,19 +151,24 @@ struct FunctionLowerer<'a> {
     objects_by_value: HashMap<Value, Object>,
 }
 
+enum ValueRepr {
+    Imm(i32),
+    Reg(VirtualReg),
+    Object(Object),
+    Label(String),
+}
+
 impl<'a> FunctionLowerer<'a> {
     fn new(
         program: &'a Program,
         data: &'a FunctionData,
         function_label: String,
-        bb_map: HashMap<BasicBlock, BlockId>,
         global_labels: HashMap<Value, String>,
     ) -> Result<Self, BackendError> {
         let mut lowerer = Self {
             program,
             data,
             function_label,
-            bb_map,
             global_labels,
             next_vreg: 1,
             next_object: 1,
@@ -206,11 +195,7 @@ impl<'a> FunctionLowerer<'a> {
             for value in node.insts().keys() {
                 self.lower_inst(*value, &mut insts)?;
             }
-            let label = self
-                .bb_map
-                .get(block)
-                .copied()
-                .ok_or_else(|| BackendError::lowering("missing basic-block id"))?;
+            let label = *block;
             blocks.push(LoweredBlock { label, insts });
         }
 
@@ -279,8 +264,8 @@ impl<'a> FunctionLowerer<'a> {
                 let cond = self.value_as_operand(branch.cond(), out)?;
                 out.push(LoweredInst::Branch {
                     cond,
-                    then_bb: self.bb_of(branch.true_bb())?,
-                    else_bb: self.bb_of(branch.false_bb())?,
+                    then_bb: branch.true_bb(),
+                    else_bb: branch.false_bb(),
                 });
                 Ok(())
             }
@@ -291,7 +276,7 @@ impl<'a> FunctionLowerer<'a> {
                     ));
                 }
                 out.push(LoweredInst::Jump {
-                    target: self.bb_of(jump.target())?,
+                    target: jump.target(),
                 });
                 Ok(())
             }
@@ -388,19 +373,40 @@ impl<'a> FunctionLowerer<'a> {
         value: Value,
         out: &mut Vec<LoweredInst>,
     ) -> Result<Operand, BackendError> {
+        self.operand_from_repr(self.value_repr(value)?, out)
+    }
+
+    fn value_as_reg(
+        &mut self,
+        value: Value,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<VirtualReg, BackendError> {
+        self.reg_from_repr(self.value_repr(value)?, out)
+    }
+
+    fn value_as_load_source(
+        &mut self,
+        value: Value,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<LoadSource, BackendError> {
+        self.load_source_from_repr(self.value_repr(value)?, out)
+    }
+
+    fn value_as_store_dest(
+        &mut self,
+        value: Value,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<StoreDest, BackendError> {
+        self.store_dest_from_repr(self.value_repr(value)?, out)
+    }
+
+    fn value_repr(&self, value: Value) -> Result<ValueRepr, BackendError> {
         if value.is_global() {
             let data = self.program.borrow_value(value);
             return match data.kind() {
-                ValueKind::Integer(integer) => Ok(Operand::Imm(integer.value())),
-                ValueKind::ZeroInit(_) | ValueKind::Undef(_) => Ok(Operand::Imm(0)),
-                ValueKind::GlobalAlloc(_) => {
-                    Ok(Operand::Reg(self.materialize_load_source(
-                        LoadSource::Label(self.global_labels.get(&value).cloned().ok_or_else(
-                            || BackendError::lowering("missing global symbol label"),
-                        )?),
-                        out,
-                    )?))
-                }
+                ValueKind::Integer(integer) => Ok(ValueRepr::Imm(integer.value())),
+                ValueKind::ZeroInit(_) | ValueKind::Undef(_) => Ok(ValueRepr::Imm(0)),
+                ValueKind::GlobalAlloc(_) => Ok(ValueRepr::Label(self.lookup_global_label(value)?)),
                 _ => Err(BackendError::lowering(format!(
                     "unsupported global value use `{value:?}`"
                 ))),
@@ -409,18 +415,15 @@ impl<'a> FunctionLowerer<'a> {
 
         let data = self.data.dfg().value(value);
         match data.kind() {
-            ValueKind::Integer(integer) => Ok(Operand::Imm(integer.value())),
-            ValueKind::ZeroInit(_) | ValueKind::Undef(_) => Ok(Operand::Imm(0)),
-            ValueKind::FuncArgRef(_) => Ok(Operand::Reg(self.param_reg(value)?)),
-            ValueKind::Alloc(_) => Ok(Operand::Reg(self.materialize_load_source(
-                LoadSource::Address(Address::Object(self.lookup_object(value)?)),
-                out,
-            )?)),
+            ValueKind::Integer(integer) => Ok(ValueRepr::Imm(integer.value())),
+            ValueKind::ZeroInit(_) | ValueKind::Undef(_) => Ok(ValueRepr::Imm(0)),
+            ValueKind::FuncArgRef(_) => Ok(ValueRepr::Reg(self.param_reg(value)?)),
+            ValueKind::Alloc(_) => Ok(ValueRepr::Object(self.lookup_object(value)?)),
             ValueKind::Load(_)
             | ValueKind::GetPtr(_)
             | ValueKind::GetElemPtr(_)
             | ValueKind::Binary(_)
-            | ValueKind::Call(_) => Ok(Operand::Reg(self.lookup_value_reg(value)?)),
+            | ValueKind::Call(_) => Ok(ValueRepr::Reg(self.lookup_value_reg(value)?)),
             ValueKind::Aggregate(_) | ValueKind::BlockArgRef(_) | ValueKind::GlobalAlloc(_) => Err(
                 BackendError::lowering(format!("unsupported local value use `{value:?}`")),
             ),
@@ -433,75 +436,62 @@ impl<'a> FunctionLowerer<'a> {
         }
     }
 
-    fn value_as_reg(
+    fn operand_from_repr(
         &mut self,
-        value: Value,
+        repr: ValueRepr,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<Operand, BackendError> {
+        match repr {
+            ValueRepr::Imm(value) => Ok(Operand::Imm(value)),
+            other => Ok(Operand::Reg(self.reg_from_repr(other, out)?)),
+        }
+    }
+
+    fn reg_from_repr(
+        &mut self,
+        repr: ValueRepr,
         out: &mut Vec<LoweredInst>,
     ) -> Result<VirtualReg, BackendError> {
-        match self.value_as_operand(value, out)? {
-            Operand::Reg(reg) => Ok(reg),
-            operand => self.materialize_operand(operand, out),
+        match repr {
+            ValueRepr::Reg(reg) => Ok(reg),
+            ValueRepr::Imm(value) => self.materialize_operand(Operand::Imm(value), out),
+            ValueRepr::Object(object) => {
+                self.materialize_load_source(LoadSource::Address(Address::Object(object)), out)
+            }
+            ValueRepr::Label(label) => self.materialize_load_source(LoadSource::Label(label), out),
         }
     }
 
-    fn value_as_load_source(
+    fn load_source_from_repr(
         &mut self,
-        value: Value,
+        repr: ValueRepr,
         out: &mut Vec<LoweredInst>,
     ) -> Result<LoadSource, BackendError> {
-        if value.is_global() {
-            let base = self.materialize_load_source(
-                LoadSource::Label(
-                    self.global_labels
-                        .get(&value)
-                        .cloned()
-                        .ok_or_else(|| BackendError::lowering("missing global symbol label"))?,
-                ),
-                out,
-            )?;
-            return Ok(LoadSource::Address(Address::Mem(Mem { base, offset: 0 })));
-        }
+        Ok(LoadSource::Address(Address::Mem(
+            self.mem_from_repr(repr, out)?,
+        )))
+    }
 
-        match self.data.dfg().value(value).kind() {
-            ValueKind::Alloc(_) => {
-                let base = self.materialize_load_source(
-                    LoadSource::Address(Address::Object(self.lookup_object(value)?)),
-                    out,
-                )?;
-                Ok(LoadSource::Address(Address::Mem(Mem { base, offset: 0 })))
-            }
-            _ => Ok(LoadSource::Address(Address::Mem(Mem {
-                base: self.value_as_reg(value, out)?,
-                offset: 0,
-            }))),
+    fn store_dest_from_repr(
+        &mut self,
+        repr: ValueRepr,
+        out: &mut Vec<LoweredInst>,
+    ) -> Result<StoreDest, BackendError> {
+        match repr {
+            ValueRepr::Object(object) => Ok(Address::Object(object)),
+            other => Ok(Address::Mem(self.mem_from_repr(other, out)?)),
         }
     }
 
-    fn value_as_store_dest(
+    fn mem_from_repr(
         &mut self,
-        value: Value,
+        repr: ValueRepr,
         out: &mut Vec<LoweredInst>,
-    ) -> Result<StoreDest, BackendError> {
-        if value.is_global() {
-            let base = self.materialize_load_source(
-                LoadSource::Label(
-                    self.global_labels
-                        .get(&value)
-                        .cloned()
-                        .ok_or_else(|| BackendError::lowering("missing global symbol label"))?,
-                ),
-                out,
-            )?;
-            return Ok(Address::Mem(Mem { base, offset: 0 }));
-        }
-
-        match self.data.dfg().value(value).kind() {
-            ValueKind::Alloc(_) => Ok(Address::Object(self.lookup_object(value)?)),
-            _ => Ok(Address::Mem(Mem {
-                base: self.value_as_reg(value, out)?,
-                offset: 0,
-            })),
-        }
+    ) -> Result<Mem, BackendError> {
+        Ok(Mem {
+            base: self.reg_from_repr(repr, out)?,
+            offset: 0,
+        })
     }
 
     fn materialize_operand(
@@ -568,6 +558,13 @@ impl<'a> FunctionLowerer<'a> {
         })
     }
 
+    fn lookup_global_label(&self, value: Value) -> Result<String, BackendError> {
+        self.global_labels
+            .get(&value)
+            .cloned()
+            .ok_or_else(|| BackendError::lowering("missing global symbol label"))
+    }
+
     fn lookup_object(&self, value: Value) -> Result<Object, BackendError> {
         self.objects_by_value
             .get(&value)
@@ -582,7 +579,7 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn alloc_vreg(&mut self) -> VirtualReg {
-        let reg = VirtualReg::new(self.next_vreg);
+        let reg = VirtualReg(self.next_vreg);
         self.next_vreg += 1;
         reg
     }
@@ -591,14 +588,11 @@ impl<'a> FunctionLowerer<'a> {
         let id = self.next_object;
         self.next_object += 1;
         let fallback = format!("obj_{id}");
-        Object::new(id, sanitize_symbol(name.unwrap_or(&fallback)), size)
-    }
-
-    fn bb_of(&self, bb: BasicBlock) -> Result<BlockId, BackendError> {
-        self.bb_map
-            .get(&bb)
-            .copied()
-            .ok_or_else(|| BackendError::lowering("missing basic-block id"))
+        Object {
+            id,
+            symbol: sanitize_symbol(name.unwrap_or(&fallback)),
+            size,
+        }
     }
 
     fn value_type(&self, value: Value) -> Result<koopa::ir::Type, BackendError> {
