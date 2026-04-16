@@ -192,7 +192,7 @@ impl<'a> FunctionLowerer<'a> {
             for value in node.insts().keys() {
                 self.lower_inst(*value, &mut insts)?;
             }
-            let label = *block;
+            let label = self.lower_block_label(*block)?;
             blocks.push(LoweredBlock { label, insts });
         }
 
@@ -286,8 +286,8 @@ impl<'a> FunctionLowerer<'a> {
                 let cond = self.value_as_operand(branch.cond(), out)?;
                 out.push(LoweredInst::Branch {
                     cond,
-                    then_bb: branch.true_bb(),
-                    else_bb: branch.false_bb(),
+                    then_bb: self.lower_block_label(branch.true_bb())?,
+                    else_bb: self.lower_block_label(branch.false_bb())?,
                 });
                 Ok(())
             }
@@ -298,7 +298,7 @@ impl<'a> FunctionLowerer<'a> {
                     ));
                 }
                 out.push(LoweredInst::Jump {
-                    target: jump.target(),
+                    target: self.lower_block_label(jump.target())?,
                 });
                 Ok(())
             }
@@ -500,6 +500,13 @@ impl<'a> FunctionLowerer<'a> {
         Ok(reg)
     }
 
+    fn lower_block_label(&self, block: koopa::ir::BasicBlock) -> Result<String, BackendError> {
+        let raw = self.data.dfg().bb(block).name().as_deref().ok_or_else(|| {
+            BackendError::lowering(format!("basic block `{block:?}` has no name"))
+        })?;
+        Ok(format!(".L{}_{}", self.function_label, symbol_name(raw)))
+    }
+
     fn lookup_object(
         &mut self,
         value: Value,
@@ -516,8 +523,7 @@ impl<'a> FunctionLowerer<'a> {
         }
         let object = self.alloc_object(size, name);
         self.objects.push(object.clone());
-        self
-            .value_reprs
+        self.value_reprs
             .insert(value, ValueRepr::Object(object.clone()));
         Ok(object)
     }
@@ -530,10 +536,9 @@ impl<'a> FunctionLowerer<'a> {
     }
 
     fn lookup_value_repr(&self, value: Value) -> Result<ValueRepr, BackendError> {
-        self.value_reprs
-            .get(&value)
-            .cloned()
-            .ok_or_else(|| BackendError::lowering(format!("value `{value:?}` has no lowered representation")))
+        self.value_reprs.get(&value).cloned().ok_or_else(|| {
+            BackendError::lowering(format!("value `{value:?}` has no lowered representation"))
+        })
     }
 
     fn alloc_vreg(&mut self) -> VirtualReg {

@@ -1,5 +1,3 @@
-use koopa::ir::BasicBlock;
-
 use crate::backend::asm::{AsmBlock, AsmData, AsmFunction, AsmGlobal, AsmInst, AsmProgram, Reg};
 use crate::backend::error::BackendError;
 use crate::backend::frame::{FrameInfo, layout_frame};
@@ -97,7 +95,7 @@ fn emit_block(
         emit_inst(inst, frame, exit_label, &mut insts)?;
     }
     Ok(AsmBlock {
-        label: emit_block_id(block.label),
+        label: block.label,
         insts,
     })
 }
@@ -115,10 +113,6 @@ fn emit_inst(
         }
         LoweredInst::AddrOf { dst, src } => {
             load_object_addr(frame, out, &src, Reg::T0)?;
-            store_phys_to_vreg(frame, out, Reg::T0, dst)
-        }
-        LoweredInst::Move { dst, src } => {
-            load_vreg(frame, out, src, Reg::T0)?;
             store_phys_to_vreg(frame, out, Reg::T0, dst)
         }
         LoweredInst::Store { dst, src } => {
@@ -139,17 +133,13 @@ fn emit_inst(
             load_operand(frame, out, &cond, Reg::T0)?;
             out.push(AsmInst::Bnez {
                 rs: Reg::T0,
-                label: emit_block_id(then_bb),
+                label: then_bb,
             });
-            out.push(AsmInst::J {
-                label: emit_block_id(else_bb),
-            });
+            out.push(AsmInst::J { label: else_bb });
             Ok(())
         }
         LoweredInst::Jump { target } => {
-            out.push(AsmInst::J {
-                label: emit_block_id(target),
-            });
+            out.push(AsmInst::J { label: target });
             Ok(())
         }
         LoweredInst::Call { dst, callee, args } => {
@@ -545,17 +535,4 @@ fn emit_section(section: Section) -> crate::backend::asm::Section {
         Section::Data => crate::backend::asm::Section::Data,
         Section::Bss => crate::backend::asm::Section::Bss,
     }
-}
-
-fn emit_block_id(block_id: BasicBlock) -> String {
-    let raw = format!("{block_id:?}");
-    let mut label = String::from(".Lbb_");
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            label.push(ch);
-        } else {
-            label.push('_');
-        }
-    }
-    label
 }

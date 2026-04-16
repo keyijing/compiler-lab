@@ -77,7 +77,7 @@ fn lowered_ir_preserves_basic_blocks() {
     let labels = function
         .blocks
         .iter()
-        .map(|block| block.label)
+        .map(|block| block.label.clone())
         .collect::<HashSet<_>>();
     assert_eq!(labels.len(), function.blocks.len());
 }

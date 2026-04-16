@@ -11,6 +11,7 @@ Covered here:
 3. lowering pipeline
 4. lowered IR model
 5. frame layout and assembly emission
+6. example usage
 
 ## 2. Entry Flow
 
@@ -44,6 +45,16 @@ The backend is intentionally split into two stages:
 
 This keeps stack layout, spill slots, and ABI details out of the first lowering step.
 
+An end-to-end demo that prints generated RISC-V assembly lives in:
+
+`examples/codegen.rs`
+
+You can run it with:
+
+```bash
+cargo run --example codegen
+```
+
 ## 3. Source Layout
 
 ```text
@@ -76,7 +87,7 @@ Core entities:
 
 1. `VirtualReg`: value identifier in lowered IR
 2. `Object`: stack object with a unique per-function `name` and `size`
-3. `BasicBlock`: original Koopa basic-block handle reused as the lowered block identifier
+3. `LoweredBlock.label: String`: lowered assembly label for a CFG block
 
 Representative lowered IR types:
 
@@ -114,13 +125,12 @@ Current lowered instructions:
 
 1. `Load { dst, src }`
 2. `AddrOf { dst, src }`
-3. `Move { dst, src }`
-4. `Store { dst, src }`
-5. `Binary { op, dst, lhs, rhs }`
-6. `Branch { cond, then_bb, else_bb }`
-7. `Jump { target }`
-8. `Call { dst, callee, args }`
-9. `Ret { value }`
+3. `Store { dst, src }`
+4. `Binary { op, dst, lhs, rhs }`
+5. `Branch { cond, then_bb, else_bb }`
+6. `Jump { target }`
+7. `Call { dst, callee, args }`
+8. `Ret { value }`
 
 Important distinctions:
 
@@ -128,7 +138,7 @@ Important distinctions:
 2. `Address` is only for places that can be addressed in memory
 3. `LoadSource::Imm` and `LoadSource::Label` materialize immediates and global labels into registers through `Load`
 4. `AddrOf` materializes an `Object` address into a register without conflating that with a memory read
-5. `Move` is explicit register-to-register value transfer at the lowered IR level
+5. control-flow targets are already lowered into textual labels, so the emitter no longer depends on Koopa basic-block handles
 
 ## 5. Koopa To Lowered IR
 
@@ -142,7 +152,7 @@ High-level strategy:
 2. assign each Koopa function argument a `VirtualReg`
 3. assign each Koopa `alloc` an `Object`
 4. assign each value-producing Koopa instruction a `VirtualReg`
-5. keep Koopa CFG blocks as-is and carry their `BasicBlock` handles through lowering
+5. lower each Koopa CFG block name into a concrete assembly label string
 
 The lowering state keeps one local `Value -> ValueRepr` map instead of separate tables for parameters, temporaries, and stack objects. Each lowered value is represented as exactly one of:
 
@@ -159,6 +169,12 @@ Representative mappings:
 4. `get_ptr` / `get_elem_ptr` -> lowered `Binary(Add)` plus optional scaled index
 5. Koopa `branch` / `jump` -> lowered `Branch` / `Jump`
 6. Koopa `call` / `ret` stay as `Call` / `Ret`
+
+Current block-label behavior:
+
+1. the function symbol keeps the Koopa function name without the leading `@`
+2. each basic block label lowers to `.L<function>_<block>`
+3. the block part uses the Koopa basic-block name without the leading `%` or `@`
 
 Current addressing behavior:
 

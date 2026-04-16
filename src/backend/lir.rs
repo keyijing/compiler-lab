@@ -1,8 +1,6 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
-use koopa::ir::BasicBlock;
-
 #[derive(Clone, Debug, Default)]
 pub struct LoweredProgram {
     pub globals: Vec<LoweredGlobal>,
@@ -39,7 +37,7 @@ pub struct LoweredFunction {
 
 #[derive(Clone, Debug)]
 pub struct LoweredBlock {
-    pub label: BasicBlock,
+    pub label: String,
     pub insts: Vec<LoweredInst>,
 }
 
@@ -95,10 +93,6 @@ pub enum LoweredInst {
         dst: VirtualReg,
         src: Object,
     },
-    Move {
-        dst: VirtualReg,
-        src: VirtualReg,
-    },
     Store {
         dst: StoreDest,
         src: Operand,
@@ -111,11 +105,11 @@ pub enum LoweredInst {
     },
     Branch {
         cond: Operand,
-        then_bb: BasicBlock,
-        else_bb: BasicBlock,
+        then_bb: String,
+        else_bb: String,
     },
     Jump {
-        target: BasicBlock,
+        target: String,
     },
     Call {
         dst: Option<VirtualReg>,

@@ -33,6 +33,10 @@ Detailed backend design now lives in:
 
 `docs/backend.md`
 
+Runnable pipeline demos live in:
+
+`examples/`
+
 ## 2. Current Pipeline
 
 ```text
@@ -55,6 +59,13 @@ The analyzer does not mutate the frontend AST. Instead, it works on a normalized
 ## 3. Source Layout
 
 ```text
+examples/
+├── codegen.rs
+├── ir_gen.rs
+├── lexer_tokens.rs
+├── normalize_ast.rs
+└── parse_ast.rs
+
 src/
 ├── frontend/
 │   ├── ast.rs
@@ -87,6 +98,8 @@ src/
 ├── lib.rs
 └── main.rs
 ```
+
+`examples/codegen.rs` is the shortest end-to-end example for turning source text into RISC-V assembly.
 
 ## 4. Frontend
 

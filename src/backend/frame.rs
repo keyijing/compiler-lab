@@ -99,10 +99,6 @@ fn collect_inst_regs(inst: &LoweredInst, regs: &mut HashSet<VirtualReg>) {
         LoweredInst::AddrOf { dst, .. } => {
             regs.insert(*dst);
         }
-        LoweredInst::Move { dst, src } => {
-            regs.insert(*dst);
-            regs.insert(*src);
-        }
         LoweredInst::Store { dst, src } => {
             collect_store_dest_regs(dst, regs);
             collect_operand_regs(src, regs);
