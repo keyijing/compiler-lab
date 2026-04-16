@@ -70,6 +70,7 @@ struct IrGenerator {
     current_bb: Option<BasicBlock>,
     loop_stack: Vec<LoopContext>,
     next_bb_id: usize,
+    next_alloc_id: usize,
 }
 
 impl IrGenerator {
@@ -84,6 +85,7 @@ impl IrGenerator {
             current_bb: None,
             loop_stack: Vec::new(),
             next_bb_id: 0,
+            next_alloc_id: 0,
         }
     }
 
@@ -195,11 +197,7 @@ impl IrGenerator {
         for (param_value, param) in params.iter().copied().zip(func.params.iter()) {
             let ty = self.resolved_var_type(param)?;
             let ir_ty = self.lower_type(&ty)?;
-            let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ir_ty)))?;
-            self.with_current_func(|data| {
-                data.dfg_mut()
-                    .set_value_name(slot, Some(format!("%{}", param.name)));
-            });
+            let slot = self.new_named_alloc(&param.name, ir_ty)?;
             self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(param_value, slot)))?;
             self.bind_local(
                 param.name.clone(),
@@ -295,11 +293,7 @@ impl IrGenerator {
     fn lower_local_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
         let ty = self.resolved_decl_type(decl)?;
         let ir_ty = self.lower_type(&ty)?;
-        let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ir_ty)))?;
-        self.with_current_func(|data| {
-            data.dfg_mut()
-                .set_value_name(slot, Some(format!("%{}", decl.var.name)));
-        });
+        let slot = self.new_named_alloc(&decl.var.name, ir_ty)?;
 
         if let Some(init_expr) = decl.init.as_ref() {
             let init = self.lower_value(init_expr)?;
@@ -877,6 +871,17 @@ impl IrGenerator {
         let id = self.next_bb_id;
         self.next_bb_id += 1;
         self.new_bb_with_name(format!("%{base}.{id}"))
+    }
+
+    fn new_named_alloc(&mut self, base: &str, ty: IrType) -> Result<Value, IrError> {
+        let id = self.next_alloc_id;
+        self.next_alloc_id += 1;
+        let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ty)))?;
+        self.with_current_func(|data| {
+            data.dfg_mut()
+                .set_value_name(slot, Some(format!("%{base}.{id}")));
+        });
+        Ok(slot)
     }
 
     fn new_bb_with_name(&mut self, name: String) -> Result<BasicBlock, IrError> {

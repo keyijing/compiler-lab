@@ -85,3 +85,12 @@ fn lower_discarded_function_identifier() {
     assert!(ir.contains("fun @f(): i32"));
     assert!(ir.contains("fun @main(): i32"));
 }
+
+#[test]
+fn lower_alloc_names_with_unique_suffixes() {
+    let ir = lower("int main(int x) { int x = 1; { int x = 2; return x; } }");
+
+    assert!(ir.contains("%x.0 = alloc i32"));
+    assert!(ir.contains("%x.1 = alloc i32"));
+    assert!(ir.contains("%x.2 = alloc i32"));
+}
