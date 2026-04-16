@@ -3,10 +3,12 @@ use std::collections::HashMap;
 use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{
-    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDef, Stmt, StmtKind,
+    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDef, NodeId, Stmt,
+    StmtKind, Var,
 };
 use crate::sema::{
-    ArrayLength, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable, Type,
+    ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind,
+    SymbolTable, Type,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,12 +21,27 @@ pub struct Attributes {
 #[derive(Debug, Clone)]
 pub struct Analysis {
     pub symbols: SymbolTable,
-    attributes: HashMap<Span, Attributes>,
+    attributes: HashMap<NodeId, Attributes>,
 }
 
 impl Analysis {
-    pub fn attributes(&self, expr: &Expr) -> Option<&Attributes> {
-        self.attributes.get(&expr.span)
+    pub fn expr_attributes(&self, expr: &Expr) -> Option<&Attributes> {
+        self.attributes.get(&expr.id)
+    }
+
+    pub fn resolved_decl_type(&self, decl: &Decl) -> Option<&Type> {
+        self.attributes.get(&decl.id).map(|attributes| &attributes.ty)
+    }
+
+    pub fn resolved_var_type(&self, var: &Var) -> Option<&Type> {
+        self.attributes.get(&var.id).map(|attributes| &attributes.ty)
+    }
+
+    pub fn resolved_function_type(&self, func: &FuncDef) -> Option<&FunctionType> {
+        match &self.attributes.get(&func.id)?.ty {
+            Type::Function(signature) => Some(signature),
+            _ => None,
+        }
     }
 }
 
@@ -36,7 +53,7 @@ pub fn analyze_normalized_comp_unit(ast: &CompUnit) -> Result<Analysis, Semantic
 
 pub struct Analyzer {
     symbols: SymbolTable,
-    attributes: HashMap<Span, Attributes>,
+    attributes: HashMap<NodeId, Attributes>,
     const_symbols: HashMap<SymbolId, i64>,
     loop_depth: usize,
 }
@@ -340,7 +357,7 @@ impl Analyzer {
                 })
             }
         }?;
-        self.attributes.insert(expr.span, attr.clone());
+        self.attributes.insert(expr.id, attr.clone());
         Ok(attr)
     }
 
@@ -355,7 +372,30 @@ impl Analyzer {
         let mut resolved_func = func.clone();
         for param in &mut resolved_func.params {
             param.ty = self.resolve_param_type(&param.ty, param.span)?;
+            self.attributes.insert(
+                param.id,
+                Attributes {
+                    ty: param.ty.clone(),
+                    is_lvalue: false,
+                    value: None,
+                },
+            );
         }
+        self.attributes.insert(
+            func.id,
+            Attributes {
+                ty: Type::Function(FunctionType {
+                    return_type: Box::new(Type::from_btype(func.return_type)),
+                    params: resolved_func
+                        .params
+                        .iter()
+                        .map(|param| param.ty.clone())
+                        .collect(),
+                }),
+                is_lvalue: false,
+                value: None,
+            },
+        );
 
         self.symbols.declare_function(&resolved_func)?;
         self.symbols.enter_function_scope(&resolved_func);
@@ -369,6 +409,22 @@ impl Analyzer {
 
     fn analyze_decl(&mut self, decl: &Decl) -> Result<(), SemanticError> {
         let resolved_ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
+        self.attributes.insert(
+            decl.id,
+            Attributes {
+                ty: resolved_ty.clone(),
+                is_lvalue: false,
+                value: None,
+            },
+        );
+        self.attributes.insert(
+            decl.var.id,
+            Attributes {
+                ty: resolved_ty.clone(),
+                is_lvalue: false,
+                value: None,
+            },
+        );
         let symbol_id = self.symbols.declare_decl(decl, resolved_ty.clone())?;
         if let Some(init) = decl.init.as_ref() {
             let init_attr = self.analyze_expr(init)?;

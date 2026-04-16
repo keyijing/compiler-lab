@@ -11,7 +11,7 @@ use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
-    ExprKind, FuncDef, FunctionType, Stmt, StmtKind, Type,
+    ExprKind, FuncDef, FunctionType, Stmt, StmtKind, Type, Var,
 };
 
 pub fn generate_program_with_analysis(
@@ -110,29 +110,30 @@ impl IrGenerator {
     }
 
     fn declare_function(&mut self, func: &FuncDef) -> Result<(), IrError> {
+        let signature = self.resolved_function_type(func)?;
+        if signature.params.len() != func.params.len() {
+            return Err(IrError::lowering(
+                format!("function `{}` signature does not match parameters", func.name),
+                Some(func.span),
+            ));
+        }
         let params = func
             .params
             .iter()
+            .zip(signature.params.iter())
             .map(|param| {
-                let ty = self.resolve_param_type(&param.ty, param.span)?;
-                Ok((Some(format!("@{}", param.name)), self.lower_type(&ty)?))
+                let (param, ty) = param;
+                Ok((Some(format!("@{}", param.name)), self.lower_type(ty)?))
             })
             .collect::<Result<Vec<_>, IrError>>()?;
-        let ret_ty = self.lower_type(&Type::from_btype(func.return_type))?;
+        let ret_ty = self.lower_type(&signature.return_type)?;
         let handle =
             self.program
                 .new_func_def_with_param_names(format!("@{}", func.name), params, ret_ty);
         self.globals.insert(
             func.name.clone(),
             SymbolBinding {
-                ty: Type::Function(crate::sema::FunctionType {
-                    return_type: Box::new(Type::from_btype(func.return_type)),
-                    params: func
-                        .params
-                        .iter()
-                        .map(|param| self.resolve_param_type(&param.ty, param.span))
-                        .collect::<Result<Vec<_>, IrError>>()?,
-                }),
+                ty: Type::Function(signature),
                 binding: Binding::Function { func: handle },
             },
         );
@@ -140,7 +141,7 @@ impl IrGenerator {
     }
 
     fn lower_global_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
-        let ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
+        let ty = self.resolved_decl_type(decl)?;
         let ir_ty = self.lower_type(&ty)?;
         let init = if let Some(init) = decl.init.as_ref() {
             let value = self.const_expr_value(init, "global initializer")?;
@@ -176,7 +177,7 @@ impl IrGenerator {
         };
 
         self.current_function = Some(handle);
-        self.current_return_type = Some(Type::from_btype(func.return_type));
+        self.current_return_type = Some(*self.resolved_function_type(func)?.return_type);
         self.current_bb = None;
         self.loop_stack.clear();
         self.scopes.clear();
@@ -189,7 +190,7 @@ impl IrGenerator {
 
         let params = self.with_current_func(|data| data.params().to_vec());
         for (param_value, param) in params.iter().copied().zip(func.params.iter()) {
-            let ty = self.resolve_param_type(&param.ty, param.span)?;
+            let ty = self.resolved_var_type(param)?;
             let ir_ty = self.lower_type(&ty)?;
             let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ir_ty)))?;
             self.with_current_func(|data| {
@@ -289,7 +290,7 @@ impl IrGenerator {
     }
 
     fn lower_local_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
-        let ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
+        let ty = self.resolved_decl_type(decl)?;
         let ir_ty = self.lower_type(&ty)?;
         let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ir_ty)))?;
         self.with_current_func(|data| {
@@ -739,7 +740,7 @@ impl IrGenerator {
     ) -> Result<TypedPlace, IrError> {
         let base_ty = self
             .analysis
-            .attributes(base)
+            .expr_attributes(base)
             .map(|attributes| attributes.ty.clone())
             .ok_or_else(|| IrError::lowering("missing expression type", Some(base.span)))?;
         match base_ty {
@@ -792,7 +793,7 @@ impl IrGenerator {
 
     fn const_expr_value(&self, expr: &Expr, context: &'static str) -> Result<i64, IrError> {
         self.analysis
-            .attributes(expr)
+            .expr_attributes(expr)
             .and_then(|value| value.value)
             .ok_or_else(|| {
                 IrError::lowering(
@@ -800,71 +801,6 @@ impl IrGenerator {
                     Some(expr.span),
                 )
             })
-    }
-
-    fn resolve_decl_type(&self, ty: &Type, span: Span) -> Result<Type, IrError> {
-        self.resolve_type(ty, span, false, false)
-    }
-
-    fn resolve_param_type(&self, ty: &Type, span: Span) -> Result<Type, IrError> {
-        self.resolve_type(ty, span, true, true)
-    }
-
-    fn resolve_type(
-        &self,
-        ty: &Type,
-        span: Span,
-        allow_outer_unsized_array: bool,
-        in_param_context: bool,
-    ) -> Result<Type, IrError> {
-        match ty {
-            Type::Pointer(pointee) => Ok(Type::Pointer(Box::new(self.resolve_type(
-                pointee,
-                span,
-                false,
-                in_param_context,
-            )?))),
-            Type::Array { element, length } => {
-                let element =
-                    Box::new(self.resolve_type(element, span, false, in_param_context)?);
-                match length {
-                    ArrayLength::Omitted => {
-                        if allow_outer_unsized_array {
-                            Ok(Type::Pointer(element))
-                        } else if in_param_context {
-                            Err(IrError::lowering(
-                                "invalid omitted array length",
-                                Some(span),
-                            ))
-                        } else {
-                            Err(IrError::lowering(
-                                "unsized array outside parameter",
-                                Some(span),
-                            ))
-                        }
-                    }
-                    ArrayLength::Expr(expr) => {
-                        let len = self.const_expr_value(expr, "array length")?;
-                        let len = u64::try_from(len).map_err(|_| {
-                            IrError::lowering("invalid array length", Some(expr.span))
-                        })?;
-                        Ok(Type::Array {
-                            element,
-                            length: ArrayLength::Const(len),
-                        })
-                    }
-                    ArrayLength::Const(length) => Ok(Type::Array {
-                        element,
-                        length: ArrayLength::Const(*length),
-                    }),
-                }
-            }
-            Type::BType { kind, is_const } => Ok(Type::BType {
-                kind: *kind,
-                is_const: *is_const,
-            }),
-            Type::Function(function) => Ok(Type::Function(function.clone())),
-        }
     }
 
     fn lower_type(&self, ty: &Type) -> Result<IrType, IrError> {
@@ -974,6 +910,42 @@ impl IrGenerator {
             .rev()
             .find_map(|scope| scope.get(name))
             .or_else(|| self.globals.get(name))
+    }
+
+    fn resolved_decl_type(&self, decl: &Decl) -> Result<Type, IrError> {
+        self.analysis
+            .resolved_decl_type(decl)
+            .cloned()
+            .ok_or_else(|| {
+                IrError::lowering(
+                    format!("missing resolved declaration type for `{}`", decl.var.name),
+                    Some(decl.var.span),
+                )
+            })
+    }
+
+    fn resolved_var_type(&self, var: &Var) -> Result<Type, IrError> {
+        self.analysis
+            .resolved_var_type(var)
+            .cloned()
+            .ok_or_else(|| {
+                IrError::lowering(
+                    format!("missing resolved variable type for `{}`", var.name),
+                    Some(var.span),
+                )
+            })
+    }
+
+    fn resolved_function_type(&self, func: &FuncDef) -> Result<FunctionType, IrError> {
+        self.analysis
+            .resolved_function_type(func)
+            .cloned()
+            .ok_or_else(|| {
+                IrError::lowering(
+                    format!("missing resolved function type for `{}`", func.name),
+                    Some(func.span),
+                )
+            })
     }
 }
 

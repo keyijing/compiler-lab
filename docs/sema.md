@@ -92,11 +92,12 @@ Important semantic node types:
 
 Normalized declaration shape:
 
-1. `Decl` stores a semantic `Var { ty, name, span }` plus an optional normalized initializer.
-2. Function parameters are also stored as `Vec<Var>` inside `FuncDef`.
-3. Normalization converts frontend `BType + Declarator` directly into semantic `Type`.
-4. Empty statements normalize to `StmtKind::Nop`.
-5. Missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present.
+1. normalized semantic nodes carry a stable `NodeId` plus source `span`
+2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional normalized initializer
+3. function parameters are also stored as `Vec<Var>` inside `FuncDef`
+4. normalization converts frontend `BType + Declarator` directly into semantic `Type`
+5. empty statements normalize to `StmtKind::Nop`
+6. missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present
 
 ## 5. Semantic Types
 
@@ -211,16 +212,26 @@ Attributes {
 
 `value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded.
 
-`Analysis` stores the synthesized attributes by expression span:
+Each normalized semantic node now carries a stable `NodeId` assigned during normalization. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
+
+`Analysis` stores synthesized semantic results in one map keyed by `NodeId`:
 
 ```rust
 Analysis {
     symbols: SymbolTable,
-    attributes: HashMap<Span, Attributes>,
+    attributes: HashMap<NodeId, Attributes>,
 }
 ```
 
-Later passes can call `analysis.attributes(expr)` to retrieve the attributes produced during semantic analysis instead of recalculating facts such as constant values.
+Later passes can call `analysis.expr_attributes(expr)` to retrieve the attributes produced during semantic analysis instead of recalculating facts such as constant values.
+
+For declaration and function type reuse, `Analysis` also exposes:
+
+1. `analysis.resolved_decl_type(decl)`
+2. `analysis.resolved_var_type(var)`
+3. `analysis.resolved_function_type(func)`
+
+These read directly from the same `NodeId`-keyed attribute table instead of maintaining separate side caches or wrapper accessors for each node category.
 
 ### 7.2 Assignment Model
 

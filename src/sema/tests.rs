@@ -111,6 +111,31 @@ fn expose_normalized_semantic_ast() {
 }
 
 #[test]
+fn assign_stable_distinct_node_ids_during_normalization() {
+    let tokens = Lexer::tokenize("int sum(int values[]) { int local = values[0]; return local; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = normalize_comp_unit(&unit);
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    let BlockItem::Decl(local_decl) = &func.body.items[0] else {
+        panic!("expected local declaration");
+    };
+    let init = local_decl.init.as_ref().expect("expected initializer");
+    let BlockItem::Stmt(ret_stmt) = &func.body.items[1] else {
+        panic!("expected return statement");
+    };
+
+    assert_ne!(ast.id, func.id);
+    assert_ne!(func.id, func.params[0].id);
+    assert_ne!(func.id, func.body.id);
+    assert_ne!(local_decl.id, local_decl.var.id);
+    assert_ne!(local_decl.id, init.id);
+    assert_ne!(ret_stmt.id, init.id);
+}
+
+#[test]
 fn store_constant_expression_values_in_analysis() {
     let tokens = Lexer::tokenize("const int g = 1; int h = g + 2; int values[1 + 2 * 3];").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
@@ -121,7 +146,7 @@ fn store_constant_expression_values_in_analysis() {
         panic!("expected global initializer declaration");
     };
     let init = global_init.init.as_ref().unwrap();
-    let init_attr = analysis.attributes(init).unwrap();
+    let init_attr = analysis.expr_attributes(init).unwrap();
     assert_eq!(init_attr.value, Some(3));
 
     let CompUnitItem::Decl(array_decl) = &ast.items[2] else {
@@ -134,8 +159,50 @@ fn store_constant_expression_values_in_analysis() {
     else {
         panic!("expected unresolved array length expression");
     };
-    let length_attr = analysis.attributes(length).unwrap();
+    let length_attr = analysis.expr_attributes(length).unwrap();
     assert_eq!(length_attr.value, Some(7));
+}
+
+#[test]
+fn expose_resolved_decl_param_and_function_types_in_analysis() {
+    let tokens = Lexer::tokenize("int sum(int values[], int n) { int local[1 + 2]; return values[n]; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    assert_eq!(
+        analysis.resolved_function_type(func),
+        Some(&FunctionType {
+            return_type: Box::new(Type::int()),
+            params: vec![Type::Pointer(Box::new(Type::int())), Type::int()],
+        })
+    );
+    assert_eq!(
+        analysis.resolved_var_type(&func.params[0]),
+        Some(&Type::Pointer(Box::new(Type::int())))
+    );
+    assert_eq!(analysis.resolved_var_type(&func.params[1]), Some(&Type::int()));
+
+    let BlockItem::Decl(local_decl) = &func.body.items[0] else {
+        panic!("expected local declaration");
+    };
+    assert_eq!(
+        analysis.resolved_decl_type(local_decl),
+        Some(&Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Const(3),
+        })
+    );
+    assert_eq!(
+        analysis.resolved_var_type(&local_decl.var),
+        Some(&Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Const(3),
+        })
+    );
 }
 
 #[test]

@@ -181,6 +181,8 @@ Important behavior:
 
 For global initializers, the lowering pass only accepts expressions whose semantic `Attributes::value` is present. The value is produced during semantic analysis and reused during lowering instead of recalculating constant expressions in the IR layer.
 
+For declarations, parameters, and function signatures, the lowering pass now reads resolved semantic types from `Analysis` instead of running a second local type-resolution pass in `src/ir/gen.rs`.
+
 ## 8. Type Mapping
 
 The lowering layer currently maps semantic types to Koopa types as follows:
@@ -193,7 +195,7 @@ The lowering layer currently maps semantic types to Koopa types as follows:
 
 Current expectation:
 
-Array lengths must be resolvable to constants before lowering can build a Koopa array type. When lowering still sees an `ArrayLength::Expr`, it reads the expression's cached semantic `Attributes::value`.
+Array lengths must be resolved before lowering reaches type mapping. IR still validates that array types are fully concrete, but semantic analysis is responsible for rewriting declaration and parameter types into their lowered semantic form first.
 
 ## 9. Error Model
 
@@ -242,6 +244,6 @@ Practical conclusion:
 
 Likely next improvements:
 
-1. share more resolved semantic facts with IR generation instead of re-resolving types locally
+1. share more semantic facts such as implicit conversions or control-flow summaries with IR generation
 2. support richer global initializers such as aggregates for arrays
 3. add an IR validation or pretty-print test layer beyond substring checks
