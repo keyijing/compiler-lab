@@ -177,7 +177,8 @@ Important behavior:
 3. assignments return the left-hand place so chained assignment/lvalue behavior remains possible
 4. pointer dereference materializes the operand as a pointer value and returns the pointee as a place
 5. short-circuit operators lower through control flow, not eager arithmetic
-6. discarded expression lowering keeps side effects but skips bare identifiers because their values are unused
+6. indexing lowers through Koopa `get_ptr` / `get_elem_ptr`, so offset scaling follows the pointee or array-element type instead of an explicit `sizeof(T)` multiply in `src/ir/gen.rs`
+7. discarded expression lowering keeps side effects but skips bare identifiers because their values are unused
 
 For global initializers, the lowering pass only accepts expressions whose semantic `Attributes::value` is present. The value is produced during semantic analysis and reused during lowering instead of recalculating constant expressions in the IR layer.
 

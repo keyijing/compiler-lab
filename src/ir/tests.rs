@@ -60,6 +60,14 @@ fn lower_pointer_dereference() {
 }
 
 #[test]
+fn lower_indexing_with_typed_pointer_ops() {
+    let ir = lower("int pick(int values[], int matrix[][2]) { return values[1] + matrix[1][1]; }");
+
+    assert!(ir.contains("getptr"));
+    assert!(ir.contains("getelemptr"));
+}
+
+#[test]
 fn lower_assignment_and_comma_lvalues() {
     let ir = lower(
         "int main() { int lhs = 0; int rhs = 3; (lhs = rhs) = 1; (0, lhs) = 2; return lhs; }",
