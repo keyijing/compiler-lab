@@ -55,8 +55,8 @@ Current allocation strategy:
 1. IR data-flow analysis computes liveness for the function.
 2. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
 3. Virtual registers are sorted by descending interference degree, with the virtual-register id as a stable tie-breaker.
-4. The allocator greedily assigns each virtual register to the first available callee-saved register in `s0` through `s11`.
-5. A physical register is available only if no already-colored interference neighbor uses it.
+4. The allocator greedily assigns each virtual register to the first available physical register in priority order: `a0` through `a7`, then `t0` through `t6`, then `s0` through `s11`.
+5. A physical register is available only if no already-colored interference neighbor uses it, and no fixed physical-register node blocks that register.
 6. If no physical register is available, the virtual register is marked as spilled.
 
 The allocator records each virtual register as:
@@ -66,13 +66,15 @@ The allocator records each virtual register as:
 
 The interference graph is conservative:
 
-1. every virtual register appears as a graph node, even if it has no edges
+1. every virtual register and allocatable physical register appears as a graph node, even if it has no edges
 2. all registers live at the same instruction boundary interfere with each other
 3. every instruction definition interferes with every distinct virtual register live after that instruction
+4. values live across a call interfere with caller-saved `a` and `t` physical-register nodes
+5. values that would be overwritten by fixed argument, return, or scratch-register emission interfere with those physical-register nodes
 
 The liveness result comes from `ir::analyze_liveness`. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
 
-Using callee-saved `s` registers keeps call handling simple: values assigned to physical registers remain valid across calls, and the frame pass saves/restores only the `s` registers actually used by a function.
+The `a` and `t` registers are caller-saved. The allocator may use them for ordinary values, but it blocks them for virtual registers live across calls. The emitter currently uses `t0` through `t2` as internal scratch registers, so register allocation also blocks those physical nodes at instruction sites where scratch emission can overwrite a still-needed value. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
 
 Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot through scratch registers when emitting concrete instructions.
 

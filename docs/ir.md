@@ -94,7 +94,7 @@ The core IR exposes:
 
 These helpers are enough to build liveness, reaching definitions, available expressions, and interference graphs without reinterpreting instruction payloads in every pass.
 
-`Phi` is edge-sensitive: each incoming value is conceptually used on the edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
+`Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
 `ir::analyze_liveness` implements the current liveness pass:
 
@@ -104,6 +104,8 @@ These helpers are enough to build liveness, reaching definitions, available expr
 4. derive instruction-level `live_before` and `live_after` sets
 
 Instruction-level liveness is keyed by `InstPosition { block, inst }`, where `block` is the index in `Function::blocks` and `inst` is the index in that block's instruction list.
+
+For register allocation, `Phi` needs special treatment because it is lowered as edge copies rather than emitted as a normal instruction. The allocator still treats the `Phi` destination as an SSA definition, but it must preserve the incoming operands on their predecessor edges and avoid assigning those values to scratch registers that the copy sequence may overwrite. The backend currently inserts those copies on predecessor `Jump` edges; conditional edges with required phi copies need edge splitting before emission.
 
 ## 6. Lowering Strategy
 

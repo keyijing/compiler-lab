@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 
-use crate::backend::{RegLocation, generate_allocated_program, generate_riscv_text};
+use crate::backend::{Reg, RegLocation, generate_allocated_program, generate_riscv_text};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
-use crate::ir::{Inst, generate_program_with_analysis};
+use crate::ir::{
+    BinaryOp, Block, Function, Inst, LoadSource, Operand, Program, VirtualReg,
+    generate_program_with_analysis,
+};
 use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn lower(source: &str) -> String {
@@ -173,6 +176,137 @@ fn backend_allocates_physical_registers_before_emit() {
             .values()
             .any(|location| matches!(location, RegLocation::Phys(_)))
     );
+}
+
+#[test]
+fn backend_prefers_caller_saved_registers_first() {
+    let value = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts: vec![
+                    Inst::Load {
+                        dst: value,
+                        src: LoadSource::Imm(1),
+                    },
+                    Inst::Ret {
+                        value: Some(Operand::Reg(value)),
+                    },
+                ],
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(main.location(value).unwrap(), RegLocation::Phys(Reg::A0));
+    assert!(main.used_callee_saved.is_empty());
+}
+
+#[test]
+fn backend_can_allocate_all_temporary_registers() {
+    let values = (0..16).map(VirtualReg).collect::<Vec<_>>();
+    let mut next = values.len() as u32;
+    let mut insts = values
+        .iter()
+        .copied()
+        .map(|dst| Inst::Load {
+            dst,
+            src: LoadSource::Imm(dst.index() as i32),
+        })
+        .collect::<Vec<_>>();
+    let mut acc = values[0];
+    for rhs in values.iter().copied().skip(1) {
+        let dst = VirtualReg(next);
+        next += 1;
+        insts.push(Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            lhs: Operand::Reg(acc),
+            rhs: Operand::Reg(rhs),
+        });
+        acc = dst;
+    }
+    insts.push(Inst::Ret {
+        value: Some(Operand::Reg(acc)),
+    });
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts,
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+    let allocated_t_regs = main
+        .locations
+        .values()
+        .filter_map(|location| match location {
+            RegLocation::Phys(reg)
+                if matches!(
+                    reg,
+                    Reg::T0 | Reg::T1 | Reg::T2 | Reg::T3 | Reg::T4 | Reg::T5 | Reg::T6
+                ) =>
+            {
+                Some(*reg)
+            }
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+
+    assert!(allocated_t_regs.contains(&Reg::T3));
+    assert!(allocated_t_regs.contains(&Reg::T4));
+    assert!(allocated_t_regs.contains(&Reg::T5));
+    assert!(allocated_t_regs.contains(&Reg::T6));
+}
+
+#[test]
+fn backend_uses_callee_saved_registers_for_values_live_across_calls() {
+    let value = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts: vec![
+                    Inst::Load {
+                        dst: value,
+                        src: LoadSource::Imm(1),
+                    },
+                    Inst::Call {
+                        dst: None,
+                        callee: "touch".to_string(),
+                        args: Vec::new(),
+                    },
+                    Inst::Ret {
+                        value: Some(Operand::Reg(value)),
+                    },
+                ],
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(main.location(value).unwrap(), RegLocation::Phys(Reg::S0));
+    assert_eq!(main.used_callee_saved, vec![Reg::S0]);
 }
 
 #[test]
