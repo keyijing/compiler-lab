@@ -117,7 +117,7 @@ pub struct AsmBlock {
     pub insts: Vec<AsmInst>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Reg {
     Zero,
     Ra,
@@ -133,6 +133,18 @@ pub enum Reg {
     A5,
     A6,
     A7,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    S6,
+    S7,
+    S8,
+    S9,
+    S10,
+    S11,
 }
 
 impl fmt::Display for Reg {
@@ -152,6 +164,18 @@ impl fmt::Display for Reg {
             Self::A5 => "a5",
             Self::A6 => "a6",
             Self::A7 => "a7",
+            Self::S0 => "s0",
+            Self::S1 => "s1",
+            Self::S2 => "s2",
+            Self::S3 => "s3",
+            Self::S4 => "s4",
+            Self::S5 => "s5",
+            Self::S6 => "s6",
+            Self::S7 => "s7",
+            Self::S8 => "s8",
+            Self::S9 => "s9",
+            Self::S10 => "s10",
+            Self::S11 => "s11",
         })
     }
 }

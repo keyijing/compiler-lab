@@ -1,6 +1,6 @@
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
-use lab::ir::{generate_koopa_text, generate_program_with_analysis};
+use lab::ir::{generate_ir_text, generate_program_with_analysis};
 use lab::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn main() {
@@ -58,14 +58,14 @@ int main() {
             std::process::exit(1);
         }
     };
-    let ir = match generate_koopa_text(&program) {
+    let ir = match generate_ir_text(&program) {
         Ok(ir) => ir,
         Err(error) => {
-            eprintln!("koopa text error: {error}");
+            eprintln!("ir text error: {error}");
             std::process::exit(1);
         }
     };
 
     println!("Source:\n{source}");
-    println!("Koopa IR:\n{ir}");
+    println!("IR:\n{ir}");
 }

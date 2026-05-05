@@ -1,14 +1,12 @@
 use std::collections::HashMap;
 
-use koopa::back::KoopaGenerator;
-use koopa::ir::builder_traits::{
-    BasicBlockBuilder, GlobalInstBuilder, LocalInstBuilder, ValueBuilder,
-};
-use koopa::ir::{BasicBlock, Function, Program, Type as IrType, Value};
-
 use crate::frontend::ast::{BTypeKind, BinaryOp as AstBinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::ir::error::IrError;
+use crate::ir::{
+    Address, BinaryOp, Block as IrBlock, Data, Function, Global, Inst, LoadSource, Mem, Object,
+    Operand, PhiIncoming, Program, Section, VirtualReg,
+};
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
     ExprKind, FuncDef, FunctionType, Stmt, StmtKind, Type, Var,
@@ -21,16 +19,15 @@ pub fn generate_program_with_analysis(
     IrGenerator::new(analysis).generate(root)
 }
 
-pub fn generate_koopa_text(program: &Program) -> Result<String, IrError> {
-    let mut generator = KoopaGenerator::new(Vec::new());
-    generator.generate_on(program)?;
-    Ok(String::from_utf8_lossy(&generator.writer()).into_owned())
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Binding {
-    Function { func: Function },
-    Place { ptr: Value },
+    Function {
+        label: String,
+        signature: FunctionType,
+    },
+    Place {
+        place: Place,
+    },
 }
 
 #[derive(Clone)]
@@ -39,25 +36,39 @@ struct SymbolBinding {
     binding: Binding,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+enum Place {
+    Object(Object),
+    Global(String),
+    Indirect(VirtualReg),
+}
+
+#[derive(Clone)]
 struct LoopContext {
-    continue_bb: BasicBlock,
-    break_bb: BasicBlock,
+    continue_bb: String,
+    break_bb: String,
 }
 
 struct TypedValue {
     ty: Type,
-    value: Value,
+    operand: Operand,
 }
 
 struct TypedPlace {
     ty: Type,
-    ptr: Value,
+    place: Place,
 }
 
 struct FunctionCallee {
     signature: FunctionType,
-    function: Function,
+    label: String,
+}
+
+struct FunctionBuilder {
+    label: String,
+    params: Vec<VirtualReg>,
+    objects: Vec<Object>,
+    blocks: Vec<IrBlock>,
 }
 
 struct IrGenerator {
@@ -65,19 +76,20 @@ struct IrGenerator {
     program: Program,
     globals: HashMap<String, SymbolBinding>,
     scopes: Vec<HashMap<String, SymbolBinding>>,
-    current_function: Option<Function>,
+    current_function: Option<FunctionBuilder>,
     current_return_type: Option<Type>,
-    current_bb: Option<BasicBlock>,
+    current_bb: Option<String>,
     loop_stack: Vec<LoopContext>,
     next_bb_id: usize,
-    next_alloc_id: usize,
+    next_object_id: u32,
+    next_vreg: u32,
 }
 
 impl IrGenerator {
     fn new(analysis: Analysis) -> Self {
         Self {
             analysis,
-            program: Program::new(),
+            program: Program::default(),
             globals: HashMap::new(),
             scopes: Vec::new(),
             current_function: None,
@@ -85,7 +97,8 @@ impl IrGenerator {
             current_bb: None,
             loop_stack: Vec::new(),
             next_bb_id: 0,
-            next_alloc_id: 0,
+            next_object_id: 0,
+            next_vreg: 1,
         }
     }
 
@@ -122,24 +135,14 @@ impl IrGenerator {
                 Some(func.span),
             ));
         }
-        let params = func
-            .params
-            .iter()
-            .zip(signature.params.iter())
-            .map(|param| {
-                let (param, ty) = param;
-                Ok((Some(format!("@{}", param.name)), self.lower_type(ty)?))
-            })
-            .collect::<Result<Vec<_>, IrError>>()?;
-        let ret_ty = self.lower_type(&signature.return_type)?;
-        let handle =
-            self.program
-                .new_func_def_with_param_names(format!("@{}", func.name), params, ret_ty);
         self.globals.insert(
             func.name.clone(),
             SymbolBinding {
-                ty: Type::Function(signature),
-                binding: Binding::Function { func: handle },
+                ty: Type::Function(signature.clone()),
+                binding: Binding::Function {
+                    label: symbol_name(&func.name),
+                    signature,
+                },
             },
         );
         Ok(())
@@ -147,21 +150,33 @@ impl IrGenerator {
 
     fn lower_global_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
         let ty = self.resolved_decl_type(decl)?;
-        let ir_ty = self.lower_type(&ty)?;
-        let init = if let Some(init) = decl.init.as_ref() {
+        let label = symbol_name(&decl.var.name);
+        let (section, data) = if let Some(init) = decl.init.as_ref() {
+            if !ty.is_scalar() {
+                return Err(IrError::lowering(
+                    "only scalar global initializers are supported",
+                    Some(init.span),
+                ));
+            }
             let value = self.const_expr_value(init, "global initializer")?;
-            self.program.new_value().integer(to_i32(value, init.span)?)
+            (Section::Data, vec![Data::Word(to_i32(value, init.span)?)])
         } else {
-            self.program.new_value().zero_init(ir_ty)
+            (Section::Bss, vec![Data::Zero(size_of_type(&ty)?)])
         };
-        let alloc = self.program.new_value().global_alloc(init);
-        self.program
-            .set_value_name(alloc, Some(format!("@{}", decl.var.name)));
+
+        self.program.globals.push(Global {
+            section,
+            align: 2,
+            label: label.clone(),
+            data,
+        });
         self.globals.insert(
             decl.var.name.clone(),
             SymbolBinding {
-                ty: ty.clone(),
-                binding: Binding::Place { ptr: alloc },
+                ty,
+                binding: Binding::Place {
+                    place: Place::Global(label),
+                },
             },
         );
         Ok(())
@@ -174,36 +189,50 @@ impl IrGenerator {
                 Some(func.span),
             ));
         };
-        let Binding::Function { func: handle } = binding.binding else {
+        let Binding::Function {
+            label,
+            signature: _,
+        } = &binding.binding
+        else {
             return Err(IrError::lowering(
                 format!("`{}` is not a function", func.name),
                 Some(func.span),
             ));
         };
 
-        self.current_function = Some(handle);
+        self.current_function = Some(FunctionBuilder {
+            label: label.clone(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: Vec::new(),
+        });
         self.current_return_type = Some(*self.resolved_function_type(func)?.return_type);
         self.current_bb = None;
         self.loop_stack.clear();
         self.scopes.clear();
         self.scopes.push(self.globals.clone());
 
-        let entry = self.new_bb("entry")?;
-        self.append_bb(entry);
+        let entry = self.function_block_label("entry");
+        self.append_bb(entry.clone());
         self.current_bb = Some(entry);
         self.enter_scope();
 
-        let params = self.with_current_func(|data| data.params().to_vec());
-        for (param_value, param) in params.iter().copied().zip(func.params.iter()) {
+        for param in &func.params {
             let ty = self.resolved_var_type(param)?;
-            let ir_ty = self.lower_type(&ty)?;
-            let slot = self.new_named_alloc(&param.name, ir_ty)?;
-            self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(param_value, slot)))?;
+            let incoming = self.alloc_vreg();
+            self.current_func_mut().params.push(incoming);
+            let slot = self.new_source_object(&param.name, size_of_type(&ty)?);
+            self.emit_inst(Inst::Store {
+                dst: self.address_from_place(&Place::Object(slot.clone())),
+                src: Operand::Reg(incoming),
+            })?;
             self.bind_local(
                 param.name.clone(),
                 SymbolBinding {
                     ty,
-                    binding: Binding::Place { ptr: slot },
+                    binding: Binding::Place {
+                        place: Place::Object(slot),
+                    },
                 },
             );
         }
@@ -211,23 +240,28 @@ impl IrGenerator {
         self.lower_block(&func.body)?;
 
         if self.current_bb.is_some() {
-            match self
+            if self
                 .current_return_type
                 .as_ref()
                 .expect("return type must exist")
+                .is_void()
             {
-                ty if ty.is_void() => {
-                    self.emit_terminator(|data| data.dfg_mut().new_value().ret(None))?;
-                }
-                _ => {
-                    let zero = self.int_const(0)?;
-                    self.emit_terminator(|data| data.dfg_mut().new_value().ret(Some(zero)))?;
-                }
+                self.emit_terminator(Inst::Ret { value: None })?;
+            } else {
+                self.emit_terminator(Inst::Ret {
+                    value: Some(Operand::Imm(0)),
+                })?;
             }
         }
 
         self.leave_scope();
-        self.current_function = None;
+        let function = self.current_function.take().expect("function must exist");
+        self.program.functions.push(Function {
+            label: function.label,
+            params: function.params,
+            objects: function.objects,
+            blocks: function.blocks,
+        });
         self.current_return_type = None;
         self.current_bb = None;
         self.scopes.clear();
@@ -266,23 +300,27 @@ impl IrGenerator {
             }
             StmtKind::While(loop_stmt) => self.lower_while(&loop_stmt.condition, &loop_stmt.body),
             StmtKind::Break => {
-                let Some(loop_ctx) = self.loop_stack.last().copied() else {
+                let Some(loop_ctx) = self.loop_stack.last().cloned() else {
                     return Err(IrError::lowering(
                         "`break` used outside loop",
                         Some(stmt.span),
                     ));
                 };
-                self.emit_terminator(|data| data.dfg_mut().new_value().jump(loop_ctx.break_bb))?;
+                self.emit_terminator(Inst::Jump {
+                    target: loop_ctx.break_bb,
+                })?;
                 Ok(())
             }
             StmtKind::Continue => {
-                let Some(loop_ctx) = self.loop_stack.last().copied() else {
+                let Some(loop_ctx) = self.loop_stack.last().cloned() else {
                     return Err(IrError::lowering(
                         "`continue` used outside loop",
                         Some(stmt.span),
                     ));
                 };
-                self.emit_terminator(|data| data.dfg_mut().new_value().jump(loop_ctx.continue_bb))?;
+                self.emit_terminator(Inst::Jump {
+                    target: loop_ctx.continue_bb,
+                })?;
                 Ok(())
             }
             StmtKind::Return => self.lower_return(None, stmt.span),
@@ -292,19 +330,28 @@ impl IrGenerator {
 
     fn lower_local_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
         let ty = self.resolved_decl_type(decl)?;
-        let ir_ty = self.lower_type(&ty)?;
-        let slot = self.new_named_alloc(&decl.var.name, ir_ty)?;
+        let slot = self.new_source_object(&decl.var.name, size_of_type(&ty)?);
 
         if let Some(init_expr) = decl.init.as_ref() {
-            let init = self.lower_value(init_expr)?;
-            self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(init.value, slot)))?;
+            let place = Place::Object(slot.clone());
+            if let Some((op, lhs, rhs)) = logical_binary(init_expr) {
+                self.lower_logical_to_place(op, lhs, rhs, &place)?;
+            } else {
+                let init = self.lower_value(init_expr)?;
+                self.emit_inst(Inst::Store {
+                    dst: self.address_from_place(&place),
+                    src: init.operand,
+                })?;
+            }
         }
 
         self.bind_local(
             decl.var.name.clone(),
             SymbolBinding {
                 ty,
-                binding: Binding::Place { ptr: slot },
+                binding: Binding::Place {
+                    place: Place::Object(slot),
+                },
             },
         );
         Ok(())
@@ -319,22 +366,26 @@ impl IrGenerator {
         let then_bb = self.new_named_bb("if.then")?;
         let else_bb = self.new_named_bb("if.else")?;
         let end_bb = self.new_named_bb("if.end")?;
-        self.append_bb(then_bb);
-        self.append_bb(else_bb);
-        self.append_bb(end_bb);
+        self.append_bb(then_bb.clone());
+        self.append_bb(else_bb.clone());
+        self.append_bb(end_bb.clone());
 
-        self.lower_condition(condition, then_bb, else_bb)?;
+        self.lower_condition(condition, then_bb.clone(), else_bb.clone())?;
 
         self.current_bb = Some(then_bb);
         self.lower_stmt(then_branch)?;
         if self.current_bb.is_some() {
-            self.emit_terminator(|data| data.dfg_mut().new_value().jump(end_bb))?;
+            self.emit_terminator(Inst::Jump {
+                target: end_bb.clone(),
+            })?;
         }
 
         self.current_bb = Some(else_bb);
         self.lower_stmt(else_branch)?;
         if self.current_bb.is_some() {
-            self.emit_terminator(|data| data.dfg_mut().new_value().jump(end_bb))?;
+            self.emit_terminator(Inst::Jump {
+                target: end_bb.clone(),
+            })?;
         }
 
         self.current_bb = Some(end_bb);
@@ -345,23 +396,27 @@ impl IrGenerator {
         let cond_bb = self.new_named_bb("while.cond")?;
         let body_bb = self.new_named_bb("while.body")?;
         let end_bb = self.new_named_bb("while.end")?;
-        self.append_bb(cond_bb);
-        self.append_bb(body_bb);
-        self.append_bb(end_bb);
+        self.append_bb(cond_bb.clone());
+        self.append_bb(body_bb.clone());
+        self.append_bb(end_bb.clone());
 
-        self.emit_terminator(|data| data.dfg_mut().new_value().jump(cond_bb))?;
+        self.emit_terminator(Inst::Jump {
+            target: cond_bb.clone(),
+        })?;
 
-        self.current_bb = Some(cond_bb);
-        self.lower_condition(condition, body_bb, end_bb)?;
+        self.current_bb = Some(cond_bb.clone());
+        self.lower_condition(condition, body_bb.clone(), end_bb.clone())?;
 
         self.loop_stack.push(LoopContext {
-            continue_bb: cond_bb,
-            break_bb: end_bb,
+            continue_bb: cond_bb.clone(),
+            break_bb: end_bb.clone(),
         });
         self.current_bb = Some(body_bb);
         self.lower_stmt(body)?;
         if self.current_bb.is_some() {
-            self.emit_terminator(|data| data.dfg_mut().new_value().jump(cond_bb))?;
+            self.emit_terminator(Inst::Jump {
+                target: cond_bb.clone(),
+            })?;
         }
         self.loop_stack.pop();
 
@@ -376,7 +431,7 @@ impl IrGenerator {
             .expect("return type must exist")
             .clone();
         let Some(expr) = expr else {
-            self.emit_terminator(|data| data.dfg_mut().new_value().ret(None))?;
+            self.emit_terminator(Inst::Ret { value: None })?;
             return Ok(());
         };
         let value = self.lower_value(expr)?;
@@ -386,37 +441,39 @@ impl IrGenerator {
                 Some(span),
             ));
         }
-        self.emit_terminator(|data| data.dfg_mut().new_value().ret(Some(value.value)))?;
+        self.emit_terminator(Inst::Ret {
+            value: Some(value.operand),
+        })?;
         Ok(())
     }
 
     fn lower_condition(
         &mut self,
         expr: &Expr,
-        true_bb: BasicBlock,
-        false_bb: BasicBlock,
+        true_bb: String,
+        false_bb: String,
     ) -> Result<(), IrError> {
         match &expr.kind {
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalAnd => {
                 let rhs_bb = self.new_named_bb("land.rhs")?;
-                self.append_bb(rhs_bb);
-                self.lower_condition(&binary.lhs, rhs_bb, false_bb)?;
+                self.append_bb(rhs_bb.clone());
+                self.lower_condition(&binary.lhs, rhs_bb.clone(), false_bb.clone())?;
                 self.current_bb = Some(rhs_bb);
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalOr => {
                 let rhs_bb = self.new_named_bb("lor.rhs")?;
-                self.append_bb(rhs_bb);
-                self.lower_condition(&binary.lhs, true_bb, rhs_bb)?;
+                self.append_bb(rhs_bb.clone());
+                self.lower_condition(&binary.lhs, true_bb.clone(), rhs_bb.clone())?;
                 self.current_bb = Some(rhs_bb);
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             _ => {
                 let cond = self.lower_value(expr)?;
-                self.emit_terminator(|data| {
-                    data.dfg_mut()
-                        .new_value()
-                        .branch(cond.value, true_bb, false_bb)
+                self.emit_terminator(Inst::Branch {
+                    cond: cond.operand,
+                    then_bb: true_bb,
+                    else_bb: false_bb,
                 })
             }
         }
@@ -438,11 +495,11 @@ impl IrGenerator {
             }
             ExprKind::IntLiteral(value) => Ok(TypedValue {
                 ty: Type::int(),
-                value: self.int_const(parse_i32(value, expr.span)?)?,
+                operand: Operand::Imm(parse_i32(value, expr.span)?),
             }),
             ExprKind::BoolLiteral(value) => Ok(TypedValue {
                 ty: Type::bool(),
-                value: self.int_const(i32::from(*value))?,
+                operand: Operand::Imm(i32::from(*value)),
             }),
             ExprKind::Unary(unary) => self.lower_unary_value(unary.op, &unary.operand, expr.span),
             ExprKind::Binary(binary) => {
@@ -484,13 +541,13 @@ impl IrGenerator {
                 Some(span),
             ));
         };
-        match symbol.binding {
+        match &symbol.binding {
             Binding::Function { .. } => {
                 Err(IrError::lowering("function is not an lvalue", Some(span)))
             }
-            Binding::Place { ptr } => Ok(TypedPlace {
+            Binding::Place { place } => Ok(TypedPlace {
                 ty: symbol.ty.clone(),
-                ptr,
+                place: place.clone(),
             }),
         }
     }
@@ -508,21 +565,15 @@ impl IrGenerator {
                         Some(expr.span),
                     ));
                 };
-                let Binding::Function { func } = symbol.binding else {
+                let Binding::Function { label, signature } = &symbol.binding else {
                     return Err(IrError::lowering(
                         "call target is not a function",
                         Some(span),
                     ));
                 };
-                let Type::Function(signature) = symbol.ty.clone() else {
-                    return Err(IrError::lowering(
-                        "call target has invalid type",
-                        Some(span),
-                    ));
-                };
                 Ok(FunctionCallee {
-                    signature,
-                    function: func,
+                    signature: signature.clone(),
+                    label: label.clone(),
                 })
             }
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::Comma => {
@@ -547,9 +598,10 @@ impl IrGenerator {
                 ));
             }
         };
+        let base = self.operand_as_reg(operand.operand)?;
         Ok(TypedPlace {
             ty,
-            ptr: operand.value,
+            place: Place::Indirect(base),
         })
     }
 
@@ -565,27 +617,27 @@ impl IrGenerator {
         }
 
         let operand = self.lower_value(operand)?;
-        let result = match op {
-            UnaryOp::Positive => operand.value,
+        let value = match op {
+            UnaryOp::Positive => operand.operand,
             UnaryOp::Negative => {
-                let zero = self.int_const(0)?;
-                self.emit_inst(|data| {
-                    Ok(data.dfg_mut().new_value().binary(
-                        koopa::ir::BinaryOp::Sub,
-                        zero,
-                        operand.value,
-                    ))
-                })?
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Binary {
+                    op: BinaryOp::Sub,
+                    dst,
+                    lhs: Operand::Imm(0),
+                    rhs: operand.operand,
+                })?;
+                Operand::Reg(dst)
             }
             UnaryOp::Not => {
-                let zero = self.int_const(0)?;
-                self.emit_inst(|data| {
-                    Ok(data.dfg_mut().new_value().binary(
-                        koopa::ir::BinaryOp::Eq,
-                        operand.value,
-                        zero,
-                    ))
-                })?
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Binary {
+                    op: BinaryOp::Eq,
+                    dst,
+                    lhs: operand.operand,
+                    rhs: Operand::Imm(0),
+                })?;
+                Operand::Reg(dst)
             }
             UnaryOp::Deref => unreachable!("dereference is handled before rvalue materialization"),
         };
@@ -595,7 +647,7 @@ impl IrGenerator {
                 UnaryOp::Deref => unreachable!("dereference is handled before result typing"),
                 _ => Type::int(),
             },
-            value: result,
+            operand: value,
         })
     }
 
@@ -631,11 +683,12 @@ impl IrGenerator {
             | AstBinaryOp::NotEqual => {
                 let lhs = self.lower_value(lhs)?;
                 let rhs = self.lower_value(rhs)?;
-                let value = self.emit_inst(|data| {
-                    Ok(data
-                        .dfg_mut()
-                        .new_value()
-                        .binary(map_binary_op(op), lhs.value, rhs.value))
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Binary {
+                    op: map_binary_op(op),
+                    dst,
+                    lhs: lhs.operand,
+                    rhs: rhs.operand,
                 })?;
                 Ok(TypedValue {
                     ty: match op {
@@ -647,7 +700,7 @@ impl IrGenerator {
                         | AstBinaryOp::NotEqual => Type::bool(),
                         _ => Type::int(),
                     },
-                    value,
+                    operand: Operand::Reg(dst),
                 })
             }
         }
@@ -657,9 +710,65 @@ impl IrGenerator {
         let place = self
             .lower_place(lhs)
             .map_err(|_| IrError::lowering("assignment target is not an lvalue", Some(lhs.span)))?;
-        let rhs = self.lower_value(rhs)?;
-        self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(rhs.value, place.ptr)))?;
+        if let Some((op, lhs, rhs)) = logical_binary(rhs) {
+            self.lower_logical_to_place(op, lhs, rhs, &place.place)?;
+        } else {
+            let rhs = self.lower_value(rhs)?;
+            self.emit_inst(Inst::Store {
+                dst: self.address_from_place(&place.place),
+                src: rhs.operand,
+            })?;
+        }
         Ok(place)
+    }
+
+    fn lower_logical_to_place(
+        &mut self,
+        op: AstBinaryOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        place: &Place,
+    ) -> Result<(), IrError> {
+        let rhs_bb = self.new_named_bb("logic.rhs")?;
+        let true_bb = self.new_named_bb("logic.true")?;
+        let false_bb = self.new_named_bb("logic.false")?;
+        let end_bb = self.new_named_bb("logic.end")?;
+        self.append_bb(rhs_bb.clone());
+        self.append_bb(true_bb.clone());
+        self.append_bb(false_bb.clone());
+        self.append_bb(end_bb.clone());
+
+        match op {
+            AstBinaryOp::LogicalAnd => {
+                self.lower_condition(lhs, rhs_bb.clone(), false_bb.clone())?
+            }
+            AstBinaryOp::LogicalOr => self.lower_condition(lhs, true_bb.clone(), rhs_bb.clone())?,
+            _ => unreachable!(),
+        }
+
+        self.current_bb = Some(rhs_bb);
+        self.lower_condition(rhs, true_bb.clone(), false_bb.clone())?;
+
+        self.current_bb = Some(true_bb);
+        self.emit_inst(Inst::Store {
+            dst: self.address_from_place(place),
+            src: Operand::Imm(1),
+        })?;
+        self.emit_terminator(Inst::Jump {
+            target: end_bb.clone(),
+        })?;
+
+        self.current_bb = Some(false_bb);
+        self.emit_inst(Inst::Store {
+            dst: self.address_from_place(place),
+            src: Operand::Imm(0),
+        })?;
+        self.emit_terminator(Inst::Jump {
+            target: end_bb.clone(),
+        })?;
+
+        self.current_bb = Some(end_bb);
+        Ok(())
     }
 
     fn lower_logical_value(
@@ -668,41 +777,54 @@ impl IrGenerator {
         lhs: &Expr,
         rhs: &Expr,
     ) -> Result<TypedValue, IrError> {
-        let result_slot =
-            self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(IrType::get_i32())))?;
         let rhs_bb = self.new_named_bb("logic.rhs")?;
         let true_bb = self.new_named_bb("logic.true")?;
         let false_bb = self.new_named_bb("logic.false")?;
         let end_bb = self.new_named_bb("logic.end")?;
-        self.append_bb(rhs_bb);
-        self.append_bb(true_bb);
-        self.append_bb(false_bb);
-        self.append_bb(end_bb);
+        self.append_bb(rhs_bb.clone());
+        self.append_bb(true_bb.clone());
+        self.append_bb(false_bb.clone());
+        self.append_bb(end_bb.clone());
 
         match op {
-            AstBinaryOp::LogicalAnd => self.lower_condition(lhs, rhs_bb, false_bb)?,
-            AstBinaryOp::LogicalOr => self.lower_condition(lhs, true_bb, rhs_bb)?,
+            AstBinaryOp::LogicalAnd => {
+                self.lower_condition(lhs, rhs_bb.clone(), false_bb.clone())?
+            }
+            AstBinaryOp::LogicalOr => self.lower_condition(lhs, true_bb.clone(), rhs_bb.clone())?,
             _ => unreachable!(),
         }
 
         self.current_bb = Some(rhs_bb);
-        self.lower_condition(rhs, true_bb, false_bb)?;
+        self.lower_condition(rhs, true_bb.clone(), false_bb.clone())?;
 
-        self.current_bb = Some(true_bb);
-        let one = self.int_const(1)?;
-        self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(one, result_slot)))?;
-        self.emit_terminator(|data| data.dfg_mut().new_value().jump(end_bb))?;
+        self.current_bb = Some(true_bb.clone());
+        self.emit_terminator(Inst::Jump {
+            target: end_bb.clone(),
+        })?;
 
-        self.current_bb = Some(false_bb);
-        let zero = self.int_const(0)?;
-        self.emit_inst(|data| Ok(data.dfg_mut().new_value().store(zero, result_slot)))?;
-        self.emit_terminator(|data| data.dfg_mut().new_value().jump(end_bb))?;
+        self.current_bb = Some(false_bb.clone());
+        self.emit_terminator(Inst::Jump {
+            target: end_bb.clone(),
+        })?;
 
         self.current_bb = Some(end_bb);
-        let value = self.emit_inst(|data| Ok(data.dfg_mut().new_value().load(result_slot)))?;
+        let result = self.alloc_vreg();
+        self.emit_inst(Inst::Phi {
+            dst: result,
+            incoming: vec![
+                PhiIncoming {
+                    pred: true_bb,
+                    value: Operand::Imm(1),
+                },
+                PhiIncoming {
+                    pred: false_bb,
+                    value: Operand::Imm(0),
+                },
+            ],
+        })?;
         Ok(TypedValue {
             ty: Type::bool(),
-            value,
+            operand: Operand::Reg(result),
         })
     }
 
@@ -715,17 +837,22 @@ impl IrGenerator {
         let callee = self.lower_function_callee(callee, span)?;
         let mut lowered_args = Vec::with_capacity(args.len());
         for arg in args {
-            lowered_args.push(self.lower_value(arg)?.value);
+            lowered_args.push(self.lower_value(arg)?.operand);
         }
-        let value = self.emit_inst(|data| {
-            Ok(data
-                .dfg_mut()
-                .new_value()
-                .call(callee.function, lowered_args))
+        let ret_ty = *callee.signature.return_type;
+        let dst = if ret_ty.is_void() {
+            None
+        } else {
+            Some(self.alloc_vreg())
+        };
+        self.emit_inst(Inst::Call {
+            dst,
+            callee: callee.label,
+            args: lowered_args,
         })?;
         Ok(TypedValue {
-            ty: *callee.signature.return_type,
-            value,
+            ty: ret_ty,
+            operand: dst.map_or(Operand::Imm(0), Operand::Reg),
         })
     }
 
@@ -743,22 +870,23 @@ impl IrGenerator {
         match base_ty {
             Type::Array { element, .. } => {
                 let base = self.lower_place(base)?;
+                let base = self.place_addr_reg(&base.place)?;
                 let index = self.lower_value(index)?;
-                let ptr = self.emit_inst(|data| {
-                    Ok(data
-                        .dfg_mut()
-                        .new_value()
-                        .get_elem_ptr(base.ptr, index.value))
-                })?;
-                Ok(TypedPlace { ty: *element, ptr })
+                let ptr = self.lower_ptr_offset(base, index.operand, size_of_type(&element)?)?;
+                Ok(TypedPlace {
+                    ty: *element,
+                    place: Place::Indirect(ptr),
+                })
             }
             Type::Pointer(pointee) => {
                 let base = self.lower_value(base)?;
+                let base = self.operand_as_reg(base.operand)?;
                 let index = self.lower_value(index)?;
-                let ptr = self.emit_inst(|data| {
-                    Ok(data.dfg_mut().new_value().get_ptr(base.value, index.value))
-                })?;
-                Ok(TypedPlace { ty: *pointee, ptr })
+                let ptr = self.lower_ptr_offset(base, index.operand, size_of_type(&pointee)?)?;
+                Ok(TypedPlace {
+                    ty: *pointee,
+                    place: Place::Indirect(ptr),
+                })
             }
             ty => Err(IrError::lowering(
                 format!("cannot index value of type `{ty}`"),
@@ -768,24 +896,106 @@ impl IrGenerator {
     }
 
     fn materialize_place(&mut self, place: TypedPlace, span: Span) -> Result<TypedValue, IrError> {
-        let value = match &place.ty {
-            Type::Array { .. } => {
-                let zero = self.int_const(0)?;
-                self.emit_inst(|data| Ok(data.dfg_mut().new_value().get_elem_ptr(place.ptr, zero)))?
-            }
+        let operand = match &place.ty {
+            Type::Array { .. } => Operand::Reg(self.place_addr_reg(&place.place)?),
             Type::Function(_) => {
                 return Err(IrError::lowering(
                     "function value cannot be materialized as rvalue",
                     Some(span),
                 ));
             }
-            _ => self.emit_inst(|data| Ok(data.dfg_mut().new_value().load(place.ptr)))?,
+            _ => {
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Load {
+                    dst,
+                    src: LoadSource::Address(self.address_from_place(&place.place)),
+                })?;
+                Operand::Reg(dst)
+            }
         };
         let ty = match place.ty {
             Type::Array { element, .. } => Type::Pointer(element),
             ty => ty,
         };
-        Ok(TypedValue { ty, value })
+        Ok(TypedValue { ty, operand })
+    }
+
+    fn lower_ptr_offset(
+        &mut self,
+        base: VirtualReg,
+        index: Operand,
+        scale: usize,
+    ) -> Result<VirtualReg, IrError> {
+        let rhs = if scale == 1 {
+            index
+        } else {
+            let scaled = self.alloc_vreg();
+            self.emit_inst(Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: scaled,
+                lhs: index,
+                rhs: Operand::Imm(
+                    i32::try_from(scale)
+                        .map_err(|_| IrError::lowering("pointer scale is too large", None))?,
+                ),
+            })?;
+            Operand::Reg(scaled)
+        };
+        let dst = self.alloc_vreg();
+        self.emit_inst(Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            lhs: Operand::Reg(base),
+            rhs,
+        })?;
+        Ok(dst)
+    }
+
+    fn operand_as_reg(&mut self, operand: Operand) -> Result<VirtualReg, IrError> {
+        match operand {
+            Operand::Reg(reg) => Ok(reg),
+            Operand::Imm(value) => {
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Load {
+                    dst,
+                    src: LoadSource::Imm(value),
+                })?;
+                Ok(dst)
+            }
+        }
+    }
+
+    fn place_addr_reg(&mut self, place: &Place) -> Result<VirtualReg, IrError> {
+        match place {
+            Place::Object(object) => {
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::AddrOf {
+                    dst,
+                    src: object.clone(),
+                })?;
+                Ok(dst)
+            }
+            Place::Global(label) => {
+                let dst = self.alloc_vreg();
+                self.emit_inst(Inst::Load {
+                    dst,
+                    src: LoadSource::Label(label.clone()),
+                })?;
+                Ok(dst)
+            }
+            Place::Indirect(reg) => Ok(*reg),
+        }
+    }
+
+    fn address_from_place(&self, place: &Place) -> Address {
+        match place {
+            Place::Object(object) => Address::Object(object.clone()),
+            Place::Global(label) => Address::Global(label.clone()),
+            Place::Indirect(base) => Address::Mem(Mem {
+                base: *base,
+                offset: 0,
+            }),
+        }
     }
 
     fn const_expr_value(&self, expr: &Expr, context: &'static str) -> Result<i64, IrError> {
@@ -800,101 +1010,72 @@ impl IrGenerator {
             })
     }
 
-    fn lower_type(&self, ty: &Type) -> Result<IrType, IrError> {
-        Ok(match ty {
-            Type::BType { kind, .. } => match kind {
-                BTypeKind::Int | BTypeKind::Bool => IrType::get_i32(),
-                BTypeKind::Void => IrType::get_unit(),
-            },
-            Type::Pointer(pointee) => IrType::get_pointer(self.lower_type(pointee)?),
-            Type::Array { element, length } => {
-                let ArrayLength::Const(length) = length else {
-                    return Err(IrError::lowering(
-                        format!("array type `{ty}` is not fully resolved"),
-                        None,
-                    ));
-                };
-                IrType::get_array(self.lower_type(element)?, *length as usize)
-            }
-            Type::Function(function) => IrType::get_function(
-                function
-                    .params
-                    .iter()
-                    .map(|param| self.lower_type(param))
-                    .collect::<Result<Vec<_>, _>>()?,
-                self.lower_type(&function.return_type)?,
-            ),
-        })
-    }
-
-    fn with_current_func<R>(&mut self, f: impl FnOnce(&mut koopa::ir::FunctionData) -> R) -> R {
-        let func = self.current_function.expect("current function must exist");
-        f(self.program.func_mut(func))
-    }
-
-    fn emit_inst(
-        &mut self,
-        build: impl FnOnce(&mut koopa::ir::FunctionData) -> Result<Value, IrError>,
-    ) -> Result<Value, IrError> {
-        let value = self.with_current_func(build)?;
+    fn emit_inst(&mut self, inst: Inst) -> Result<(), IrError> {
         let bb = self
             .current_bb
-            .expect("current basic block must exist before emitting instructions");
-        self.with_current_func(|data| {
-            data.layout_mut()
-                .bb_mut(bb)
-                .insts_mut()
-                .push_key_back(value)
-                .expect("instruction must be inserted into the current basic block");
-        });
-        Ok(value)
+            .as_ref()
+            .expect("current basic block must exist before emitting instructions")
+            .clone();
+        let function = self.current_func_mut();
+        let Some(block) = function.blocks.iter_mut().find(|block| block.label == bb) else {
+            return Err(IrError::lowering(
+                format!("missing current basic block `{bb}`"),
+                None,
+            ));
+        };
+        block.insts.push(inst);
+        Ok(())
     }
 
-    fn emit_terminator(
-        &mut self,
-        build: impl FnOnce(&mut koopa::ir::FunctionData) -> Value,
-    ) -> Result<(), IrError> {
-        self.emit_inst(|data| Ok(build(data)))?;
+    fn emit_terminator(&mut self, inst: Inst) -> Result<(), IrError> {
+        self.emit_inst(inst)?;
         self.current_bb = None;
         Ok(())
     }
 
-    fn int_const(&mut self, value: i32) -> Result<Value, IrError> {
-        Ok(self.with_current_func(|data| data.dfg_mut().new_value().integer(value)))
-    }
-
-    fn new_bb(&mut self, name: &str) -> Result<BasicBlock, IrError> {
-        self.new_bb_with_name(format!("%{name}"))
-    }
-
-    fn new_named_bb(&mut self, base: &str) -> Result<BasicBlock, IrError> {
+    fn new_named_bb(&mut self, base: &str) -> Result<String, IrError> {
         let id = self.next_bb_id;
         self.next_bb_id += 1;
-        self.new_bb_with_name(format!("%{base}.{id}"))
+        Ok(self.function_block_label(&format!("{base}.{id}")))
     }
 
-    fn new_named_alloc(&mut self, base: &str, ty: IrType) -> Result<Value, IrError> {
-        let id = self.next_alloc_id;
-        self.next_alloc_id += 1;
-        let slot = self.emit_inst(|data| Ok(data.dfg_mut().new_value().alloc(ty)))?;
-        self.with_current_func(|data| {
-            data.dfg_mut()
-                .set_value_name(slot, Some(format!("%{base}.{id}")));
+    fn function_block_label(&self, raw: &str) -> String {
+        let function = self
+            .current_function
+            .as_ref()
+            .expect("current function must exist");
+        format!(".L{}_{}", function.label, symbol_name(raw))
+    }
+
+    fn append_bb(&mut self, label: String) {
+        self.current_func_mut().blocks.push(IrBlock {
+            label,
+            insts: Vec::new(),
         });
-        Ok(slot)
     }
 
-    fn new_bb_with_name(&mut self, name: String) -> Result<BasicBlock, IrError> {
-        Ok(self.with_current_func(|data| data.dfg_mut().new_bb().basic_block(Some(name))))
+    fn new_source_object(&mut self, base: &str, size: usize) -> Object {
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        let object = Object {
+            id,
+            name: symbol_name(&format!("{base}.{id}")),
+            size,
+        };
+        self.current_func_mut().objects.push(object.clone());
+        object
     }
 
-    fn append_bb(&mut self, bb: BasicBlock) {
-        self.with_current_func(|data| {
-            data.layout_mut()
-                .bbs_mut()
-                .push_key_back(bb)
-                .expect("basic block must be inserted into the current function layout");
-        });
+    fn alloc_vreg(&mut self) -> VirtualReg {
+        let reg = VirtualReg(self.next_vreg);
+        self.next_vreg += 1;
+        reg
+    }
+
+    fn current_func_mut(&mut self) -> &mut FunctionBuilder {
+        self.current_function
+            .as_mut()
+            .expect("current function must exist")
     }
 
     fn enter_scope(&mut self) {
@@ -957,21 +1138,52 @@ impl IrGenerator {
     }
 }
 
-fn map_binary_op(op: AstBinaryOp) -> koopa::ir::BinaryOp {
+fn map_binary_op(op: AstBinaryOp) -> BinaryOp {
     match op {
-        AstBinaryOp::Mul => koopa::ir::BinaryOp::Mul,
-        AstBinaryOp::Div => koopa::ir::BinaryOp::Div,
-        AstBinaryOp::Rem => koopa::ir::BinaryOp::Mod,
-        AstBinaryOp::Add => koopa::ir::BinaryOp::Add,
-        AstBinaryOp::Sub => koopa::ir::BinaryOp::Sub,
-        AstBinaryOp::Less => koopa::ir::BinaryOp::Lt,
-        AstBinaryOp::LessEq => koopa::ir::BinaryOp::Le,
-        AstBinaryOp::Greater => koopa::ir::BinaryOp::Gt,
-        AstBinaryOp::GreaterEq => koopa::ir::BinaryOp::Ge,
-        AstBinaryOp::Equal => koopa::ir::BinaryOp::Eq,
-        AstBinaryOp::NotEqual => koopa::ir::BinaryOp::NotEq,
+        AstBinaryOp::Mul => BinaryOp::Mul,
+        AstBinaryOp::Div => BinaryOp::Div,
+        AstBinaryOp::Rem => BinaryOp::Mod,
+        AstBinaryOp::Add => BinaryOp::Add,
+        AstBinaryOp::Sub => BinaryOp::Sub,
+        AstBinaryOp::Less => BinaryOp::Lt,
+        AstBinaryOp::LessEq => BinaryOp::Le,
+        AstBinaryOp::Greater => BinaryOp::Gt,
+        AstBinaryOp::GreaterEq => BinaryOp::Ge,
+        AstBinaryOp::Equal => BinaryOp::Eq,
+        AstBinaryOp::NotEqual => BinaryOp::NotEq,
         _ => unreachable!(),
     }
+}
+
+fn logical_binary(expr: &Expr) -> Option<(AstBinaryOp, &Expr, &Expr)> {
+    let ExprKind::Binary(binary) = &expr.kind else {
+        return None;
+    };
+    match binary.op {
+        AstBinaryOp::LogicalAnd | AstBinaryOp::LogicalOr => {
+            Some((binary.op, &binary.lhs, &binary.rhs))
+        }
+        _ => None,
+    }
+}
+
+fn size_of_type(ty: &Type) -> Result<usize, IrError> {
+    Ok(match ty {
+        Type::BType { kind, .. } => match kind {
+            BTypeKind::Int | BTypeKind::Bool => 4,
+            BTypeKind::Void => 0,
+        },
+        Type::Pointer(_) | Type::Function(_) => 4,
+        Type::Array { element, length } => {
+            let ArrayLength::Const(length) = length else {
+                return Err(IrError::lowering(
+                    format!("array type `{ty}` is not fully resolved"),
+                    None,
+                ));
+            };
+            size_of_type(element)? * (*length as usize)
+        }
+    })
 }
 
 fn parse_i32(value: &str, span: Span) -> Result<i32, IrError> {
@@ -982,4 +1194,8 @@ fn parse_i32(value: &str, span: Span) -> Result<i32, IrError> {
 
 fn to_i32(value: i64, span: Span) -> Result<i32, IrError> {
     i32::try_from(value).map_err(|_| IrError::lowering("integer constant out of range", Some(span)))
+}
+
+fn symbol_name(raw: &str) -> String {
+    raw.trim_start_matches(['@', '%']).replace(['[', ']'], "_")
 }

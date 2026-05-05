@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use crate::backend::{LoweredInst, generate_lowered_program, generate_riscv_text};
+use crate::backend::{RegLocation, generate_allocated_program, generate_riscv_text};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
-use crate::ir::generate_program_with_analysis;
+use crate::ir::{Inst, generate_program_with_analysis};
 use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn lower(source: &str) -> String {
@@ -15,13 +15,12 @@ fn lower(source: &str) -> String {
     generate_riscv_text(&program).unwrap()
 }
 
-fn lower_ir(source: &str) -> crate::backend::LoweredProgram {
+fn lower_ir(source: &str) -> crate::ir::Program {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let ast = normalize_comp_unit(&unit);
     let analysis = analyze_normalized_comp_unit(&ast).unwrap();
-    let program = generate_program_with_analysis(&ast, analysis).unwrap();
-    generate_lowered_program(&program).unwrap()
+    generate_program_with_analysis(&ast, analysis).unwrap()
 }
 
 #[test]
@@ -42,6 +41,15 @@ fn lower_control_flow_to_riscv() {
     assert!(asm.contains("bnez"));
     assert!(asm.contains("j .L"));
     assert!(asm.matches(".L").count() >= 3);
+}
+
+#[test]
+fn lower_phi_short_circuit_value_to_riscv() {
+    let asm = lower("int main() { int x = 1; return x && 1; }");
+
+    assert!(asm.contains("li"));
+    assert!(asm.contains("bnez"));
+    assert!(asm.contains("ret"));
 }
 
 #[test]
@@ -99,13 +107,13 @@ fn lowered_ir_tracks_objects_and_core_insts() {
         main.blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::Call { .. }))
+            .any(|inst| matches!(inst, Inst::Call { .. }))
     );
     assert!(
         main.blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::Ret { .. }))
+            .any(|inst| matches!(inst, Inst::Ret { .. }))
     );
 
     let add1 = lowered
@@ -131,13 +139,13 @@ fn lowered_ir_separates_address_materialization_from_memory_loads() {
         main.blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::AddrOf { .. }))
+            .any(|inst| matches!(inst, Inst::AddrOf { .. }))
     );
     assert!(
         main.blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::Call { .. }))
+            .any(|inst| matches!(inst, Inst::Call { .. }))
     );
 
     let first = lowered
@@ -150,6 +158,35 @@ fn lowered_ir_separates_address_materialization_from_memory_loads() {
             .blocks
             .iter()
             .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, LoweredInst::Load { .. }))
+            .any(|inst| matches!(inst, Inst::Load { .. }))
     );
+}
+
+#[test]
+fn backend_allocates_physical_registers_before_emit() {
+    let ir = lower_ir("int main() { int x = 1; int y = 2; return x + y; }");
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert!(
+        main.locations
+            .values()
+            .any(|location| matches!(location, RegLocation::Phys(_)))
+    );
+}
+
+#[test]
+fn backend_keeps_simultaneously_live_params_apart() {
+    let ir = lower_ir("int sum(int x, int y) { return x + y; }");
+    let function = ir
+        .functions
+        .iter()
+        .find(|function| function.label == "sum")
+        .unwrap();
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let sum = allocation.functions.get("sum").unwrap();
+
+    let lhs = sum.location(function.params[0]).unwrap();
+    let rhs = sum.location(function.params[1]).unwrap();
+    assert_ne!(lhs, rhs);
 }

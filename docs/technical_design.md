@@ -12,8 +12,8 @@ Implemented:
 4. semantic AST normalization
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
-7. Koopa IR generation from the semantic tree
-8. backend lowering from Koopa IR to lowered IR and RISC-V assembly text
+7. repository-owned IR generation from the semantic tree
+8. physical register allocation and RISC-V assembly text emission
 
 Not implemented yet:
 
@@ -49,8 +49,8 @@ Source
 -> sema::ast::CompUnit
 -> sema::analyze::analyze_normalized_comp_unit
 -> Analysis or SemanticError
--> ir::generate_program / ir::generate_koopa_text
--> backend::generate_lowered_program
+-> ir::generate_program_with_analysis / ir::generate_ir_text
+-> backend::generate_allocated_program
 -> backend::generate_riscv_program / backend::generate_riscv_text
 ```
 
@@ -83,6 +83,8 @@ src/
 │   └── types.rs
 ├── ir/
 │   ├── error.rs
+│   ├── core.rs
+│   ├── format.rs
 │   ├── gen.rs
 │   ├── mod.rs
 │   └── tests.rs
@@ -91,9 +93,9 @@ src/
 │   ├── emit.rs
 │   ├── error.rs
 │   ├── frame.rs
-│   ├── lir.rs
 │   ├── lower.rs
 │   ├── mod.rs
+│   ├── regalloc.rs
 │   └── tests.rs
 ├── lib.rs
 └── main.rs
@@ -194,12 +196,11 @@ Current semantic error groups include:
 IR-generation errors currently wrap:
 
 1. semantic-analysis failures from pre-lowering analysis
-2. local lowering errors such as unsupported runtime situations or unresolved types
-3. I/O failures when rendering Koopa text through the backend generator
+2. local lowering errors such as unresolved types or unsupported runtime situations
 
 Backend errors currently wrap:
 
-1. local backend-lowering errors
+1. local backend allocation or emission errors
 2. formatting failures while rendering assembly text
 
 ## 7. Tests
@@ -222,8 +223,8 @@ The current design leaves clear next steps:
 
 1. extend frontend declarators beyond the current array form
 2. extend semantic `Type` with more scalar kinds
-3. add optimization passes on top of Koopa IR
-4. add register allocation on top of the current lowered IR
+3. add optimization passes on top of the unified IR
+4. improve register allocation and instruction selection
 5. preserve additional semantic facts only when later passes need them
 
 The important separation to keep is:
@@ -232,5 +233,5 @@ The important separation to keep is:
 2. semantic AST stays analysis-oriented
 3. semantic `Type` stays distinct from syntax `BType`
 4. IR lowering consumes semantic `Analysis` facts but does not mutate the semantic tree
-5. backend lowering consumes Koopa IR and keeps an explicit separation between values (`VirtualReg`) and stack objects (`Object`)
+5. backend allocation consumes the unified IR and keeps an explicit separation between values (`VirtualReg`) and source objects (`Object`)
 6. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
