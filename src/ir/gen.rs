@@ -140,7 +140,7 @@ impl IrGenerator {
             SymbolBinding {
                 ty: Type::Function(signature.clone()),
                 binding: Binding::Function {
-                    label: symbol_name(&func.name),
+                    label: func.name.clone(),
                     signature,
                 },
             },
@@ -150,7 +150,7 @@ impl IrGenerator {
 
     fn lower_global_decl(&mut self, decl: &Decl) -> Result<(), IrError> {
         let ty = self.resolved_decl_type(decl)?;
-        let label = symbol_name(&decl.var.name);
+        let label = decl.var.name.clone();
         let (section, data) = if let Some(init) = decl.init.as_ref() {
             if !ty.is_scalar() {
                 return Err(IrError::lowering(
@@ -334,15 +334,11 @@ impl IrGenerator {
 
         if let Some(init_expr) = decl.init.as_ref() {
             let place = Place::Object(slot.clone());
-            if let Some((op, lhs, rhs)) = logical_binary(init_expr) {
-                self.lower_logical_to_place(op, lhs, rhs, &place)?;
-            } else {
-                let init = self.lower_value(init_expr)?;
-                self.emit_inst(Inst::Store {
-                    dst: self.address_from_place(&place),
-                    src: init.operand,
-                })?;
-            }
+            let init = self.lower_value(init_expr)?;
+            self.emit_inst(Inst::Store {
+                dst: self.address_from_place(&place),
+                src: init.operand,
+            })?;
         }
 
         self.bind_local(
@@ -710,65 +706,12 @@ impl IrGenerator {
         let place = self
             .lower_place(lhs)
             .map_err(|_| IrError::lowering("assignment target is not an lvalue", Some(lhs.span)))?;
-        if let Some((op, lhs, rhs)) = logical_binary(rhs) {
-            self.lower_logical_to_place(op, lhs, rhs, &place.place)?;
-        } else {
-            let rhs = self.lower_value(rhs)?;
-            self.emit_inst(Inst::Store {
-                dst: self.address_from_place(&place.place),
-                src: rhs.operand,
-            })?;
-        }
+        let rhs = self.lower_value(rhs)?;
+        self.emit_inst(Inst::Store {
+            dst: self.address_from_place(&place.place),
+            src: rhs.operand,
+        })?;
         Ok(place)
-    }
-
-    fn lower_logical_to_place(
-        &mut self,
-        op: AstBinaryOp,
-        lhs: &Expr,
-        rhs: &Expr,
-        place: &Place,
-    ) -> Result<(), IrError> {
-        let rhs_bb = self.new_named_bb("logic.rhs")?;
-        let true_bb = self.new_named_bb("logic.true")?;
-        let false_bb = self.new_named_bb("logic.false")?;
-        let end_bb = self.new_named_bb("logic.end")?;
-        self.append_bb(rhs_bb.clone());
-        self.append_bb(true_bb.clone());
-        self.append_bb(false_bb.clone());
-        self.append_bb(end_bb.clone());
-
-        match op {
-            AstBinaryOp::LogicalAnd => {
-                self.lower_condition(lhs, rhs_bb.clone(), false_bb.clone())?
-            }
-            AstBinaryOp::LogicalOr => self.lower_condition(lhs, true_bb.clone(), rhs_bb.clone())?,
-            _ => unreachable!(),
-        }
-
-        self.current_bb = Some(rhs_bb);
-        self.lower_condition(rhs, true_bb.clone(), false_bb.clone())?;
-
-        self.current_bb = Some(true_bb);
-        self.emit_inst(Inst::Store {
-            dst: self.address_from_place(place),
-            src: Operand::Imm(1),
-        })?;
-        self.emit_terminator(Inst::Jump {
-            target: end_bb.clone(),
-        })?;
-
-        self.current_bb = Some(false_bb);
-        self.emit_inst(Inst::Store {
-            dst: self.address_from_place(place),
-            src: Operand::Imm(0),
-        })?;
-        self.emit_terminator(Inst::Jump {
-            target: end_bb.clone(),
-        })?;
-
-        self.current_bb = Some(end_bb);
-        Ok(())
     }
 
     fn lower_logical_value(
@@ -1044,7 +987,7 @@ impl IrGenerator {
             .current_function
             .as_ref()
             .expect("current function must exist");
-        format!(".L{}_{}", function.label, symbol_name(raw))
+        format!(".L{}_{}", function.label, raw)
     }
 
     fn append_bb(&mut self, label: String) {
@@ -1059,7 +1002,7 @@ impl IrGenerator {
         self.next_object_id += 1;
         let object = Object {
             id,
-            name: symbol_name(&format!("{base}.{id}")),
+            name: base.to_string(),
             size,
         };
         self.current_func_mut().objects.push(object.clone());
@@ -1155,18 +1098,6 @@ fn map_binary_op(op: AstBinaryOp) -> BinaryOp {
     }
 }
 
-fn logical_binary(expr: &Expr) -> Option<(AstBinaryOp, &Expr, &Expr)> {
-    let ExprKind::Binary(binary) = &expr.kind else {
-        return None;
-    };
-    match binary.op {
-        AstBinaryOp::LogicalAnd | AstBinaryOp::LogicalOr => {
-            Some((binary.op, &binary.lhs, &binary.rhs))
-        }
-        _ => None,
-    }
-}
-
 fn size_of_type(ty: &Type) -> Result<usize, IrError> {
     Ok(match ty {
         Type::BType { kind, .. } => match kind {
@@ -1194,8 +1125,4 @@ fn parse_i32(value: &str, span: Span) -> Result<i32, IrError> {
 
 fn to_i32(value: i64, span: Span) -> Result<i32, IrError> {
     i32::try_from(value).map_err(|_| IrError::lowering("integer constant out of range", Some(span)))
-}
-
-fn symbol_name(raw: &str) -> String {
-    raw.trim_start_matches(['@', '%']).replace(['[', ']'], "_")
 }

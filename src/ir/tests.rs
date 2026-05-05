@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
-use crate::ir::{Program, generate_ir_text, generate_program_with_analysis};
+use crate::ir::{
+    BinaryOp, Block, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming, Program,
+    VirtualReg, analyze_liveness, generate_ir_text, generate_program_with_analysis,
+};
 use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
 fn lower_program(source: &str) -> Program {
@@ -24,7 +27,7 @@ fn lower_simple_function_to_ir() {
 
     assert!(ir.contains("fun @main("));
     assert!(ir.contains(".Lmain_entry:"));
-    assert!(ir.contains("source x.0: 4 bytes"));
+    assert!(ir.contains("source x: 4 bytes"));
     assert!(ir.contains("add"));
     assert!(ir.contains("ret"));
 }
@@ -40,14 +43,14 @@ fn lower_short_circuit_and_loops() {
 }
 
 #[test]
-fn lower_short_circuit_assignment_uses_target_place() {
+fn lower_short_circuit_assignment_uses_phi_value() {
     let ir = lower("int main() { int x = 1; int y = x && 1; return y; }");
 
     assert!(ir.contains("logic.true"));
     assert!(ir.contains("logic.false"));
-    assert!(ir.contains("store 1, y.1"));
-    assert!(ir.contains("store 0, y.1"));
-    assert!(!ir.contains("phi"));
+    assert!(ir.contains("phi"));
+    assert!(!ir.contains("store 1, y"));
+    assert!(!ir.contains("store 0, y"));
     assert!(!ir.contains("logic.result"));
 }
 
@@ -105,7 +108,7 @@ fn lower_global_and_array_access() {
 fn lower_pointer_dereference() {
     let ir = lower("int first(int values[]) { *values = 2; return *values; }");
 
-    assert!(ir.contains("source values.0: 4 bytes"));
+    assert!(ir.contains("source values: 4 bytes"));
     assert!(ir.contains("store 2"));
     assert!(ir.contains("load"));
 }
@@ -138,10 +141,165 @@ fn lower_discarded_function_identifier() {
 }
 
 #[test]
-fn lower_alloc_names_with_unique_suffixes() {
-    let ir = lower("int main(int x) { int x = 1; { int x = 2; return x; } }");
+fn lower_objects_keep_source_names_with_unique_ids() {
+    let program = lower_program("int main(int x) { int x = 1; { int x = 2; return x; } }");
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+    let names = main
+        .objects
+        .iter()
+        .map(|object| object.name.as_str())
+        .collect::<Vec<_>>();
+    let ids = main
+        .objects
+        .iter()
+        .map(|object| object.id)
+        .collect::<HashSet<_>>();
 
-    assert!(ir.contains("source x.0: 4 bytes"));
-    assert!(ir.contains("source x.1: 4 bytes"));
-    assert!(ir.contains("source x.2: 4 bytes"));
+    assert_eq!(names, vec!["x", "x", "x"]);
+    assert_eq!(ids.len(), main.objects.len());
+}
+
+#[test]
+fn liveness_tracks_instruction_boundaries() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let sum = VirtualReg(3);
+    let function = Function {
+        label: "main".into(),
+        params: vec![lhs, rhs],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: sum,
+                    lhs: Operand::Reg(lhs),
+                    rhs: Operand::Reg(rhs),
+                },
+                Inst::Ret {
+                    value: Some(Operand::Reg(sum)),
+                },
+            ],
+        }],
+    };
+
+    let liveness = analyze_liveness(&function).unwrap();
+
+    assert_eq!(
+        liveness
+            .live_before(InstPosition { block: 0, inst: 0 })
+            .unwrap(),
+        &HashSet::from([lhs, rhs])
+    );
+    assert_eq!(
+        liveness
+            .live_after(InstPosition { block: 0, inst: 0 })
+            .unwrap(),
+        &HashSet::from([sum])
+    );
+    assert_eq!(
+        liveness
+            .live_before(InstPosition { block: 0, inst: 1 })
+            .unwrap(),
+        &HashSet::from([sum])
+    );
+    assert!(
+        liveness
+            .live_after(InstPosition { block: 0, inst: 1 })
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn liveness_tracks_phi_uses_on_predecessor_edges() {
+    let cond = VirtualReg(1);
+    let incoming = VirtualReg(2);
+    let merged = VirtualReg(3);
+    let function = Function {
+        label: "main".into(),
+        params: vec![cond],
+        objects: Vec::new(),
+        blocks: vec![
+            Block {
+                label: "entry".into(),
+                insts: vec![Inst::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "then".into(),
+                    else_bb: "else".into(),
+                }],
+            },
+            Block {
+                label: "then".into(),
+                insts: vec![
+                    Inst::Load {
+                        dst: incoming,
+                        src: LoadSource::Imm(1),
+                    },
+                    Inst::Jump {
+                        target: "merge".into(),
+                    },
+                ],
+            },
+            Block {
+                label: "else".into(),
+                insts: vec![Inst::Jump {
+                    target: "merge".into(),
+                }],
+            },
+            Block {
+                label: "merge".into(),
+                insts: vec![
+                    Inst::Phi {
+                        dst: merged,
+                        incoming: vec![
+                            PhiIncoming {
+                                pred: "then".into(),
+                                value: Operand::Reg(incoming),
+                            },
+                            PhiIncoming {
+                                pred: "else".into(),
+                                value: Operand::Imm(0),
+                            },
+                        ],
+                    },
+                    Inst::Ret {
+                        value: Some(Operand::Reg(merged)),
+                    },
+                ],
+            },
+        ],
+    };
+
+    let liveness = analyze_liveness(&function).unwrap();
+
+    assert!(
+        liveness
+            .live_after(InstPosition { block: 1, inst: 1 })
+            .unwrap()
+            .contains(&incoming)
+    );
+    assert!(
+        !liveness
+            .live_after(InstPosition { block: 2, inst: 0 })
+            .unwrap()
+            .contains(&incoming)
+    );
+    assert_eq!(
+        liveness
+            .live_after(InstPosition { block: 3, inst: 0 })
+            .unwrap(),
+        &HashSet::from([merged])
+    );
+    assert!(
+        liveness
+            .live_before(InstPosition { block: 3, inst: 0 })
+            .unwrap()
+            .is_empty()
+    );
 }

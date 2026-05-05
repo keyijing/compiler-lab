@@ -40,7 +40,7 @@ src/backend/
 
 Responsibilities:
 
-1. `regalloc.rs`: data-flow liveness, interference graph construction, and physical register assignment
+1. `regalloc.rs`: interference graph construction and physical register assignment
 2. `frame.rs`: stack-frame layout for source objects, spills, saved registers, return address, and outgoing arguments
 3. `emit.rs`: allocated IR to concrete RISC-V assembly
 4. `asm.rs`: printable assembly representation
@@ -50,21 +50,31 @@ Responsibilities:
 
 The backend performs register allocation before assembly emission.
 
-Current strategy:
+Current allocation strategy:
 
-1. compute block `use` / `def`
-2. solve backward liveness over the CFG
-3. treat `Phi` incoming operands as edge uses from predecessor blocks
-4. build an interference graph from live-before and live-after sets
-5. greedily color virtual registers onto `s0` through `s11`
-6. spill virtual registers that cannot be colored
+1. IR data-flow analysis computes liveness for the function.
+2. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
+3. Virtual registers are sorted by descending interference degree, with the virtual-register id as a stable tie-breaker.
+4. The allocator greedily assigns each virtual register to the first available callee-saved register in `s0` through `s11`.
+5. A physical register is available only if no already-colored interference neighbor uses it.
+6. If no physical register is available, the virtual register is marked as spilled.
 
 The allocator records each virtual register as:
 
 1. `RegLocation::Phys(Reg)`
 2. `RegLocation::Spill`
 
+The interference graph is conservative:
+
+1. every virtual register appears as a graph node, even if it has no edges
+2. all registers live at the same instruction boundary interfere with each other
+3. every instruction definition interferes with every distinct virtual register live after that instruction
+
+The liveness result comes from `ir::analyze_liveness`. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
+
 Using callee-saved `s` registers keeps call handling simple: values assigned to physical registers remain valid across calls, and the frame pass saves/restores only the `s` registers actually used by a function.
+
+Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot through scratch registers when emitting concrete instructions.
 
 ## 5. Frame Layout
 

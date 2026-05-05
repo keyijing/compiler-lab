@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
-use crate::ir::{Function, Inst, Operand, Program, VirtualReg};
+use crate::ir::{Function, InstPosition, Liveness, Program, VirtualReg, analyze_liveness};
 
 const ALLOCATABLE_REGS: [Reg; 12] = [
     Reg::S0,
@@ -54,7 +54,8 @@ pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendEr
 }
 
 fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendError> {
-    let liveness = analyze_liveness(function)?;
+    let liveness =
+        analyze_liveness(function).map_err(|error| BackendError::lowering(error.to_string()))?;
     let graph = build_interference(function, &liveness);
     let mut regs = function.virtual_regs().into_iter().collect::<Vec<_>>();
     regs.sort_by(|lhs, rhs| {
@@ -99,108 +100,6 @@ fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendE
     })
 }
 
-#[derive(Clone, Debug)]
-struct Liveness {
-    live_before: HashMap<(usize, usize), HashSet<VirtualReg>>,
-    live_after: HashMap<(usize, usize), HashSet<VirtualReg>>,
-}
-
-fn analyze_liveness(function: &Function) -> Result<Liveness, BackendError> {
-    let labels = function.block_labels();
-    let mut block_use = vec![HashSet::new(); function.blocks.len()];
-    let mut block_def = vec![HashSet::new(); function.blocks.len()];
-
-    for (block_index, block) in function.blocks.iter().enumerate() {
-        for inst in &block.insts {
-            if !matches!(inst, Inst::Phi { .. }) {
-                for reg in inst.uses() {
-                    if !block_def[block_index].contains(&reg) {
-                        block_use[block_index].insert(reg);
-                    }
-                }
-            }
-            for reg in inst.defs() {
-                block_def[block_index].insert(reg);
-            }
-        }
-    }
-
-    let mut live_in = vec![HashSet::new(); function.blocks.len()];
-    let mut live_out = vec![HashSet::new(); function.blocks.len()];
-
-    loop {
-        let mut changed = false;
-        for (block_index, block) in function.blocks.iter().enumerate().rev() {
-            let mut out = HashSet::new();
-            for successor in block.successor_labels() {
-                let Some(successor_index) = labels.get(successor).copied() else {
-                    return Err(BackendError::lowering(format!(
-                        "unknown successor block `{successor}`"
-                    )));
-                };
-                out.extend(live_in[successor_index].iter().copied());
-                for inst in &function.blocks[successor_index].insts {
-                    let Inst::Phi { incoming, .. } = inst else {
-                        continue;
-                    };
-                    out.extend(incoming.iter().filter_map(|incoming| {
-                        if incoming.pred == block.label {
-                            match &incoming.value {
-                                Operand::Reg(reg) => Some(*reg),
-                                Operand::Imm(_) => None,
-                            }
-                        } else {
-                            None
-                        }
-                    }));
-                }
-            }
-
-            let mut input = block_use[block_index].clone();
-            input.extend(
-                out.difference(&block_def[block_index])
-                    .copied()
-                    .collect::<Vec<_>>(),
-            );
-
-            if live_out[block_index] != out {
-                live_out[block_index] = out;
-                changed = true;
-            }
-            if live_in[block_index] != input {
-                live_in[block_index] = input;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut live_before = HashMap::new();
-    let mut live_after = HashMap::new();
-    for (block_index, block) in function.blocks.iter().enumerate() {
-        let mut live = live_out[block_index].clone();
-        for (inst_index, inst) in block.insts.iter().enumerate().rev() {
-            live_after.insert((block_index, inst_index), live.clone());
-            for reg in inst.defs() {
-                live.remove(&reg);
-            }
-            if !matches!(inst, Inst::Phi { .. }) {
-                for reg in inst.uses() {
-                    live.insert(reg);
-                }
-            }
-            live_before.insert((block_index, inst_index), live.clone());
-        }
-    }
-
-    Ok(Liveness {
-        live_before,
-        live_after,
-    })
-}
-
 fn build_interference(function: &Function, liveness: &Liveness) -> InterferenceGraph {
     let mut graph = InterferenceGraph::default();
     for reg in function.virtual_regs() {
@@ -208,14 +107,14 @@ fn build_interference(function: &Function, liveness: &Liveness) -> InterferenceG
     }
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
-            if let Some(live_before) = liveness.live_before.get(&(block_index, inst_index)) {
+            let position = InstPosition {
+                block: block_index,
+                inst: inst_index,
+            };
+            if let Some(live_before) = liveness.live_before(position) {
                 add_live_set_interference(live_before, &mut graph);
             }
-            let live_after = liveness
-                .live_after
-                .get(&(block_index, inst_index))
-                .cloned()
-                .unwrap_or_default();
+            let live_after = liveness.live_after(position).cloned().unwrap_or_default();
             add_live_set_interference(&live_after, &mut graph);
             for def in inst.defs() {
                 for live in &live_after {

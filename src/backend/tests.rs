@@ -102,7 +102,7 @@ fn lowered_ir_tracks_objects_and_core_insts() {
         .unwrap();
     assert!(main.params.is_empty());
     assert_eq!(main.objects.len(), 1);
-    assert_eq!(main.objects[0].name, "y.1");
+    assert_eq!(main.objects[0].name, "y");
     assert!(
         main.blocks
             .iter()

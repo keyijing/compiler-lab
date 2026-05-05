@@ -32,6 +32,7 @@ let text = lab::ir::generate_ir_text(&program)?;
 ```text
 src/ir/
 ├── core.rs
+├── dataflow.rs
 ├── error.rs
 ├── format.rs
 ├── gen.rs
@@ -42,9 +43,10 @@ src/ir/
 Responsibilities:
 
 1. `core.rs`: IR data model, CFG helpers, and def/use helpers
-2. `gen.rs`: semantic tree to IR lowering
-3. `format.rs`: human-readable IR text
-4. `error.rs`: IR-generation error type
+2. `dataflow.rs`: IR-level data-flow analyses such as liveness
+3. `gen.rs`: semantic tree to IR lowering
+4. `format.rs`: human-readable IR text
+5. `error.rs`: IR-generation error type
 
 ## 4. IR Model
 
@@ -67,7 +69,7 @@ Variables are represented directly by their storage/value carrier:
 
 Identity rules:
 
-1. `Object.id` uniquely identifies a source storage object. `Object.name` is only for readable output and diagnostics.
+1. `Object.id` uniquely identifies a source storage object. `Object.name` stores the original source name for readable output and diagnostics, and it may repeat when scopes shadow each other.
 2. `VirtualReg`'s numeric id uniquely identifies a virtual register.
 3. Globals are uniquely identified by their symbol label string.
 4. Basic blocks are uniquely identified by their block label string.
@@ -94,6 +96,15 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is edge-sensitive: each incoming value is conceptually used on the edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
+`ir::analyze_liveness` implements the current liveness pass:
+
+1. compute block-level `use` and `def` sets
+2. solve backward liveness to a fixed point over `Block::successor_labels()`
+3. add `Phi` incoming values to the predecessor block's live-out set for the matching CFG edge
+4. derive instruction-level `live_before` and `live_after` sets
+
+Instruction-level liveness is keyed by `InstPosition { block, inst }`, where `block` is the index in `Function::blocks` and `inst` is the index in that block's instruction list.
+
 ## 6. Lowering Strategy
 
 `src/ir/gen.rs` lowers directly from the normalized semantic tree into this IR.
@@ -113,9 +124,8 @@ Representative decisions:
 4. short-circuit `&&` and `||` lower through control flow
 5. calls keep argument operands ordered for the backend ABI pass
 
-Short-circuit expressions have two lowering forms:
-
-1. If the expression has an assignment target, such as `x = a && b` or `int x = a || b`, the true and false branches store `1` or `0` directly into that target object.
-2. If the expression is used where a value is needed but no assignment target exists, such as `return a && b`, the merge block uses `Phi` to produce a strict-SSA `VirtualReg`.
+Short-circuit expressions used as values always merge through `Phi`.
+The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`.
+Assignments and local initializers then store that virtual-register value through the ordinary store path.
 
 The IR remains typed only where lowering needs semantic type facts. Type checking stays in `src/sema`, while sizes and pointer scaling are resolved during IR generation.

@@ -1,4 +1,5 @@
 mod core;
+mod dataflow;
 pub mod error;
 mod format;
 mod r#gen;
@@ -7,6 +8,7 @@ pub use core::{
     Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Mem, Object, Operand,
     PhiIncoming, Program, Section, StoreDest, VirtualReg,
 };
+pub use dataflow::{InstPosition, Liveness, analyze_liveness};
 pub use error::IrError;
 pub use format::generate_ir_text;
 pub use r#gen::generate_program_with_analysis;
