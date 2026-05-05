@@ -74,7 +74,7 @@ The interference graph is conservative:
 
 The liveness result comes from `ir::analyze_liveness`. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
 
-The `a` and `t` registers are caller-saved. The allocator may use them for ordinary values, but it blocks them for virtual registers live across calls. The emitter currently uses `t0` through `t2` as internal scratch registers, so register allocation also blocks those physical nodes at instruction sites where scratch emission can overwrite a still-needed value. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
+The `a` and `t` registers are caller-saved. The allocator may use them for ordinary values, but it blocks them for virtual registers live across calls. The emitter currently uses `t0`, `t1`, and `t2` as internal scratch registers. Register allocation conservatively blocks those physical nodes at instruction sites where scratch emission can overwrite a still-needed value. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
 
 Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot through scratch registers when emitting concrete instructions.
 
@@ -95,13 +95,24 @@ Function parameters are moved from ABI locations (`a0-a7` or caller stack slots)
 
 The emitter receives both the IR and the allocation result.
 
-Instruction selection is still deliberately simple:
+Instruction selection is still deliberately simple, but it prefers allocated physical registers when they are available:
 
-1. operands are read from physical registers or spill slots into scratch registers when needed
-2. results are written back to their allocated physical register or spill slot
+1. `Operand::Reg(vreg)` uses the physical register from `RegLocation::Phys` directly
+2. immediate operands, spilled operands, and spilled results use a scratch register only when a concrete RISC-V instruction needs a register
 3. source objects address stack slots directly
 4. global loads and stores materialize the label address before `lw` / `sw`
 5. calls marshal arguments into `a0-a7` or the outgoing argument area
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
+
+Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
+
+1. materializing immediate operands
+2. loading spilled virtual registers from stack slots before an instruction
+3. holding an instruction result before storing it back to a spill slot
+4. materializing stack or memory addresses when an offset cannot fit in a RISC-V signed 12-bit load/store immediate
+5. materializing global addresses for stores when the source value must be preserved
+6. temporary values needed by call argument moves, stack arguments, and phi-edge copies
+
+When choosing a scratch register, `emit.rs` excludes physical registers that still hold source operands needed later in the same instruction sequence. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
 This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or select immediate RISC-V forms.

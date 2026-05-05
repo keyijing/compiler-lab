@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
-    Address, Function, Inst, InstPosition, Liveness, Operand, Program, VirtualReg, analyze_liveness,
+    Function, Inst, InstPosition, Liveness, Operand, Program, VirtualReg, analyze_liveness,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -264,34 +264,8 @@ fn add_fixed_register_interference(
         }
     }
 
-    match inst {
-        Inst::Binary { lhs, rhs, .. } => {
-            if let Operand::Reg(rhs) = rhs
-                && !matches!(lhs, Operand::Reg(lhs) if lhs == rhs)
-            {
-                for temp in [Reg::T0, Reg::T1] {
-                    graph.add_edge(
-                        InterferenceNode::Virtual(*rhs),
-                        InterferenceNode::Phys(temp),
-                    );
-                }
-            }
-        }
-        Inst::Store {
-            dst: Address::Mem(mem),
-            src,
-        } => {
-            if !matches!(src, Operand::Reg(src) if *src == mem.base) {
-                for temp in [Reg::T0, Reg::T1] {
-                    graph.add_edge(
-                        InterferenceNode::Virtual(mem.base),
-                        InterferenceNode::Phys(temp),
-                    );
-                }
-            }
-        }
-        Inst::Call { args, .. } => add_call_arg_interference(args, graph),
-        _ => {}
+    if let Inst::Call { args, .. } = inst {
+        add_call_arg_interference(args, graph);
     }
 }
 
@@ -333,27 +307,14 @@ fn add_call_arg_interference(args: &[Operand], graph: &mut InterferenceGraph) {
 fn clobbered_regs(inst: &Inst) -> Vec<Reg> {
     match inst {
         Inst::Phi { .. } => Vec::new(),
-        Inst::Load { src, .. } => {
-            if source_needs_addr_scratch(src) {
-                vec![Reg::T0, Reg::T1]
-            } else {
-                vec![Reg::T0]
-            }
-        }
-        Inst::AddrOf { .. } => vec![Reg::T0, Reg::T1],
-        Inst::Store { .. } => vec![Reg::T0, Reg::T1],
-        Inst::Binary { .. } => vec![Reg::T0, Reg::T1],
-        Inst::Branch { .. } => vec![Reg::T0],
-        Inst::Jump { .. } => vec![Reg::T0],
+        Inst::Load { .. }
+        | Inst::AddrOf { .. }
+        | Inst::Store { .. }
+        | Inst::Binary { .. }
+        | Inst::Branch { .. }
+        | Inst::Jump { .. } => SCRATCH_REGS.to_vec(),
         Inst::Call { .. } => CALLER_SAVED_REGS.to_vec(),
         Inst::Ret { .. } => vec![Reg::A0],
-    }
-}
-
-fn source_needs_addr_scratch(source: &crate::ir::LoadSource) -> bool {
-    match source {
-        crate::ir::LoadSource::Imm(_) | crate::ir::LoadSource::Label(_) => false,
-        crate::ir::LoadSource::Address(_) => true,
     }
 }
 

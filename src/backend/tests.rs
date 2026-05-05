@@ -1,6 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::backend::{Reg, RegLocation, generate_allocated_program, generate_riscv_text};
+use crate::backend::emit::emit_asm_program;
+use crate::backend::{
+    AllocatedProgram, FunctionAllocation, Reg, RegLocation, generate_allocated_program,
+    generate_riscv_text,
+};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
@@ -71,7 +75,10 @@ fn lower_global_and_indexing_to_riscv() {
 
     assert!(asm.contains(".data"));
     assert!(asm.contains("g:"));
-    assert!(asm.contains("la t0, g") || asm.contains("la t1, g") || asm.contains("la t2, g"));
+    assert!(
+        asm.lines()
+            .any(|line| line.trim_start().starts_with("la ") && line.trim_end().ends_with(", g"))
+    );
     assert!(asm.contains("mul"));
 }
 
@@ -176,6 +183,56 @@ fn backend_allocates_physical_registers_before_emit() {
             .values()
             .any(|location| matches!(location, RegLocation::Phys(_)))
     );
+}
+
+#[test]
+fn emitter_uses_allocated_registers_for_binary_operands() {
+    let lhs = VirtualReg(0);
+    let rhs = VirtualReg(1);
+    let dst = VirtualReg(2);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "sum".to_string(),
+            params: vec![lhs, rhs],
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lsum_entry".to_string(),
+                insts: vec![
+                    Inst::Binary {
+                        op: BinaryOp::Add,
+                        dst,
+                        lhs: Operand::Reg(lhs),
+                        rhs: Operand::Reg(rhs),
+                    },
+                    Inst::Ret {
+                        value: Some(Operand::Reg(dst)),
+                    },
+                ],
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "sum".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (lhs, RegLocation::Phys(Reg::A2)),
+                    (rhs, RegLocation::Phys(Reg::A3)),
+                    (dst, RegLocation::Phys(Reg::A4)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("add a4, a2, a3"));
+    assert!(!asm.contains("add t0, t0, t1"));
 }
 
 #[test]
