@@ -55,7 +55,7 @@ Current allocation strategy:
 1. IR data-flow analysis computes liveness for the function.
 2. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
 3. Virtual registers are sorted by descending interference degree, with the virtual-register id as a stable tie-breaker.
-4. The allocator greedily assigns each virtual register to the first available physical register in priority order: `a0` through `a7`, then `t0` through `t6`, then `s0` through `s11`.
+4. The allocator greedily assigns each virtual register to the first available physical register in priority order: `a0` through `a7`, then `t3` through `t6`, then `s0` through `s11`.
 5. A physical register is available only if no already-colored interference neighbor uses it, and no fixed physical-register node blocks that register.
 6. If no physical register is available, the virtual register is marked as spilled.
 
@@ -70,11 +70,17 @@ The interference graph is conservative:
 2. all registers live at the same instruction boundary interfere with each other
 3. every instruction definition interferes with every distinct virtual register live after that instruction
 4. values live across a call interfere with caller-saved `a` and `t` physical-register nodes
-5. values that would be overwritten by fixed argument, return, or scratch-register emission interfere with those physical-register nodes
+5. values that would be overwritten by fixed argument or return-register emission interfere with those physical-register nodes
 
 The liveness result comes from `ir::analyze_liveness`. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
 
-The `a` and `t` registers are caller-saved. The allocator may use them for ordinary values, but it blocks them for virtual registers live across calls. The emitter currently uses `t0`, `t1`, and `t2` as internal scratch registers. Register allocation conservatively blocks those physical nodes at instruction sites where scratch emission can overwrite a still-needed value. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
+The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t3-t6` for ordinary values, but it blocks them for virtual registers live across calls. The emitter reserves `t0`, `t1`, and `t2` as internal scratch registers, so those registers are not part of `ALLOCATABLE_REGS` and are never assigned to `VirtualReg` values. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
+
+`regalloc.rs` keeps explicit ABI register sets:
+
+1. `CALLER_SAVED_REGS`: `a0-a7` and `t0-t6`, used to block values live across calls
+2. `CALLEE_SAVED_REGS`: `s0-s11`, used to collect `FunctionAllocation::used_callee_saved`
+3. `ALLOCATABLE_REGS`: `a0-a7`, `t3-t6`, and `s0-s11`, used as the greedy coloring candidates
 
 Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot through scratch registers when emitting concrete instructions.
 
@@ -113,6 +119,6 @@ Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 5. materializing global addresses for stores when the source value must be preserved
 6. temporary values needed by call argument moves, stack arguments, and phi-edge copies
 
-When choosing a scratch register, `emit.rs` excludes physical registers that still hold source operands needed later in the same instruction sequence. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
+Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. The emitter only needs local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
 This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or select immediate RISC-V forms.

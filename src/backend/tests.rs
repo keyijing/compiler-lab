@@ -324,6 +324,9 @@ fn backend_can_allocate_all_temporary_registers() {
         })
         .collect::<HashSet<_>>();
 
+    assert!(!allocated_t_regs.contains(&Reg::T0));
+    assert!(!allocated_t_regs.contains(&Reg::T1));
+    assert!(!allocated_t_regs.contains(&Reg::T2));
     assert!(allocated_t_regs.contains(&Reg::T3));
     assert!(allocated_t_regs.contains(&Reg::T4));
     assert!(allocated_t_regs.contains(&Reg::T5));

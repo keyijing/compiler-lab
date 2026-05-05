@@ -90,7 +90,7 @@ fn emit_function(
         if index < ARG_REGS.len() {
             write_phys_to_vreg(&frame, allocation, &mut prologue, ARG_REGS[index], param)?;
         } else {
-            let target = vreg_write_target(allocation, param, &[])?;
+            let target = vreg_write_target(allocation, param)?;
             emit_load_stack(
                 &mut prologue,
                 target,
@@ -168,9 +168,20 @@ fn emit_inst(
 ) -> Result<(), BackendError> {
     match inst {
         Inst::Phi { .. } => Ok(()),
-        Inst::Load { dst, src } => emit_load_to_vreg(frame, allocation, out, src, *dst),
-        Inst::AddrOf { dst, src } => emit_addr_of_to_vreg(frame, allocation, out, src, *dst),
-        Inst::Store { dst, src } => emit_store_inst(frame, allocation, out, dst, src),
+        Inst::Load { dst, src } => {
+            let target = vreg_write_target(allocation, *dst)?;
+            load_source_value(frame, allocation, out, src, target)?;
+            write_phys_to_vreg(frame, allocation, out, target, *dst)
+        }
+        Inst::AddrOf { dst, src } => {
+            let target = vreg_write_target(allocation, *dst)?;
+            load_object_addr(frame, out, src, target)?;
+            write_phys_to_vreg(frame, allocation, out, target, *dst)
+        }
+        Inst::Store { dst, src } => {
+            let src = load_operand_for_use(frame, allocation, out, src, None)?;
+            store_to_dest(frame, allocation, out, dst, src.reg)
+        }
         Inst::Binary { op, dst, lhs, rhs } => {
             emit_binary_inst(frame, allocation, out, *op, *dst, lhs, rhs)
         }
@@ -186,7 +197,7 @@ fn emit_inst(
                     "phi copies on conditional edges require edge splitting",
                 ));
             }
-            let cond = load_operand_for_use(frame, allocation, out, cond, &[], None)?;
+            let cond = load_operand_for_use(frame, allocation, out, cond, None)?;
             out.push(AsmInst::Bnez {
                 rs: cond.reg,
                 label: then_bb.clone(),
@@ -205,18 +216,11 @@ fn emit_inst(
         }
         Inst::Call { dst, callee, args } => {
             for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
-                let excluded = operands_phys_regs(allocation, &args[index + 1..])?;
-                load_operand_to_fixed_reg(frame, allocation, out, arg, ARG_REGS[index], &excluded)?;
+                load_operand(frame, allocation, out, arg, ARG_REGS[index])?;
             }
             for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
-                let excluded = operands_phys_regs(allocation, &args[index + 1..])?;
-                let arg = load_operand_for_use(frame, allocation, out, arg, &excluded, None)?;
-                emit_store_stack_excluding(
-                    out,
-                    arg.reg,
-                    ((index - ARG_REGS.len()) as i32) * 4,
-                    &excluded,
-                );
+                let arg = load_operand_for_use(frame, allocation, out, arg, None)?;
+                emit_store_stack(out, arg.reg, ((index - ARG_REGS.len()) as i32) * 4);
             }
             out.push(AsmInst::Call {
                 label: callee.clone(),
@@ -274,7 +278,12 @@ fn emit_phi_copies(
         return Ok(());
     };
     for (dst, src) in edge_copies {
-        copy_operand_to_vreg(frame, allocation, out, src, *dst)?;
+        let target = match allocation.location(*dst)? {
+            RegLocation::Phys(reg) => Some(reg),
+            RegLocation::Spill => None,
+        };
+        let src = load_operand_for_use(frame, allocation, out, src, target)?;
+        write_phys_to_vreg(frame, allocation, out, src.reg, *dst)?;
     }
     Ok(())
 }
@@ -283,43 +292,6 @@ fn emit_phi_copies(
 struct OperandReg {
     reg: Reg,
     owned: bool,
-}
-
-fn emit_load_to_vreg(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    src: &LoadSource,
-    dst: VirtualReg,
-) -> Result<(), BackendError> {
-    let excluded = load_source_phys_regs(allocation, src)?;
-    let target = vreg_write_target(allocation, dst, &excluded)?;
-    load_source_value(frame, allocation, out, src, target)?;
-    write_phys_to_vreg(frame, allocation, out, target, dst)
-}
-
-fn emit_addr_of_to_vreg(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    src: &Object,
-    dst: VirtualReg,
-) -> Result<(), BackendError> {
-    let target = vreg_write_target(allocation, dst, &[])?;
-    load_object_addr(frame, out, src, target)?;
-    write_phys_to_vreg(frame, allocation, out, target, dst)
-}
-
-fn emit_store_inst(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    dst: &StoreDest,
-    src: &Operand,
-) -> Result<(), BackendError> {
-    let excluded = address_phys_regs(allocation, dst)?;
-    let src = load_operand_for_use(frame, allocation, out, src, &excluded, None)?;
-    store_to_dest(frame, allocation, out, dst, src.reg)
 }
 
 fn emit_binary_inst(
@@ -331,19 +303,14 @@ fn emit_binary_inst(
     lhs: &Operand,
     rhs: &Operand,
 ) -> Result<(), BackendError> {
-    let source_regs = operand_phys_regs(allocation, lhs, rhs)?;
     let dst_reg = match allocation.location(dst)? {
         RegLocation::Phys(reg) => Some(reg),
         RegLocation::Spill => None,
     };
 
-    let lhs_preferred = dst_reg.filter(|reg| !source_regs.contains(reg));
-    let lhs = load_operand_for_use(frame, allocation, out, lhs, &source_regs, lhs_preferred)?;
-
-    let mut rhs_excluded = source_regs.clone();
-    rhs_excluded.push(lhs.reg);
-    let rhs_preferred = dst_reg.filter(|reg| !rhs_excluded.contains(reg));
-    let rhs = load_operand_for_use(frame, allocation, out, rhs, &rhs_excluded, rhs_preferred)?;
+    let lhs = load_operand_for_use(frame, allocation, out, lhs, dst_reg)?;
+    let rhs_scratch = choose_scratch(&[lhs.reg]);
+    let rhs = load_operand_for_use(frame, allocation, out, rhs, Some(rhs_scratch))?;
 
     let result = dst_reg.unwrap_or_else(|| {
         if lhs.owned {
@@ -351,28 +318,11 @@ fn emit_binary_inst(
         } else if rhs.owned {
             rhs.reg
         } else {
-            choose_scratch(&source_regs)
+            Reg::T0
         }
     });
     emit_binary(op, out, result, lhs.reg, rhs.reg);
     write_phys_to_vreg(frame, allocation, out, result, dst)
-}
-
-fn copy_operand_to_vreg(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    src: &Operand,
-    dst: VirtualReg,
-) -> Result<(), BackendError> {
-    let source = operand_phys_reg(allocation, src)?;
-    let excluded = source.into_iter().collect::<Vec<_>>();
-    let preferred = match allocation.location(dst)? {
-        RegLocation::Phys(reg) if !excluded.contains(&reg) => Some(reg),
-        RegLocation::Phys(_) | RegLocation::Spill => None,
-    };
-    let src = load_operand_for_use(frame, allocation, out, src, &excluded, preferred)?;
-    write_phys_to_vreg(frame, allocation, out, src.reg, dst)
 }
 
 fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Reg) {
@@ -492,21 +442,8 @@ fn load_operand(
     operand: &Operand,
     target: Reg,
 ) -> Result<(), BackendError> {
-    load_operand_to_fixed_reg(frame, allocation, out, operand, target, &[])
-}
-
-fn load_operand_to_fixed_reg(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    operand: &Operand,
-    target: Reg,
-    excluded: &[Reg],
-) -> Result<(), BackendError> {
     match operand {
-        Operand::Reg(reg) => {
-            read_vreg_to_phys_excluding(frame, allocation, out, *reg, target, excluded)
-        }
+        Operand::Reg(reg) => read_vreg_to_phys(frame, allocation, out, *reg, target),
         Operand::Imm(value) => {
             out.push(AsmInst::Li {
                 rd: target,
@@ -522,7 +459,6 @@ fn load_operand_for_use(
     allocation: &FunctionAllocation,
     out: &mut Vec<AsmInst>,
     operand: &Operand,
-    excluded: &[Reg],
     preferred: Option<Reg>,
 ) -> Result<OperandReg, BackendError> {
     match operand {
@@ -532,8 +468,8 @@ fn load_operand_for_use(
                 owned: false,
             }),
             RegLocation::Spill => {
-                let target = materialization_target(excluded, preferred);
-                read_vreg_to_phys_excluding(frame, allocation, out, *reg, target, excluded)?;
+                let target = preferred.unwrap_or(Reg::T0);
+                read_vreg_to_phys(frame, allocation, out, *reg, target)?;
                 Ok(OperandReg {
                     reg: target,
                     owned: true,
@@ -541,7 +477,7 @@ fn load_operand_for_use(
             }
         },
         Operand::Imm(value) => {
-            let target = materialization_target(excluded, preferred);
+            let target = preferred.unwrap_or(Reg::T0);
             out.push(AsmInst::Li {
                 rd: target,
                 imm: *value,
@@ -554,84 +490,13 @@ fn load_operand_for_use(
     }
 }
 
-fn materialization_target(excluded: &[Reg], preferred: Option<Reg>) -> Reg {
-    preferred
-        .filter(|reg| !excluded.contains(reg))
-        .unwrap_or_else(|| choose_scratch(excluded))
-}
-
 fn vreg_write_target(
     allocation: &FunctionAllocation,
     reg: VirtualReg,
-    excluded: &[Reg],
 ) -> Result<Reg, BackendError> {
     match allocation.location(reg)? {
         RegLocation::Phys(reg) => Ok(reg),
-        RegLocation::Spill => Ok(choose_scratch(excluded)),
-    }
-}
-
-fn operand_phys_regs(
-    allocation: &FunctionAllocation,
-    lhs: &Operand,
-    rhs: &Operand,
-) -> Result<Vec<Reg>, BackendError> {
-    let mut regs = Vec::new();
-    if let Some(reg) = operand_phys_reg(allocation, lhs)? {
-        regs.push(reg);
-    }
-    if let Some(reg) = operand_phys_reg(allocation, rhs)? {
-        regs.push(reg);
-    }
-    Ok(regs)
-}
-
-fn operands_phys_regs(
-    allocation: &FunctionAllocation,
-    operands: &[Operand],
-) -> Result<Vec<Reg>, BackendError> {
-    let mut regs = Vec::new();
-    for operand in operands {
-        if let Some(reg) = operand_phys_reg(allocation, operand)? {
-            regs.push(reg);
-        }
-    }
-    Ok(regs)
-}
-
-fn operand_phys_reg(
-    allocation: &FunctionAllocation,
-    operand: &Operand,
-) -> Result<Option<Reg>, BackendError> {
-    match operand {
-        Operand::Reg(reg) => match allocation.location(*reg)? {
-            RegLocation::Phys(reg) => Ok(Some(reg)),
-            RegLocation::Spill => Ok(None),
-        },
-        Operand::Imm(_) => Ok(None),
-    }
-}
-
-fn load_source_phys_regs(
-    allocation: &FunctionAllocation,
-    source: &LoadSource,
-) -> Result<Vec<Reg>, BackendError> {
-    match source {
-        LoadSource::Address(address) => address_phys_regs(allocation, address),
-        LoadSource::Imm(_) | LoadSource::Label(_) => Ok(Vec::new()),
-    }
-}
-
-fn address_phys_regs(
-    allocation: &FunctionAllocation,
-    address: &Address,
-) -> Result<Vec<Reg>, BackendError> {
-    match address {
-        Address::Mem(mem) => match allocation.location(mem.base)? {
-            RegLocation::Phys(reg) => Ok(vec![reg]),
-            RegLocation::Spill => Ok(Vec::new()),
-        },
-        Address::Object(_) | Address::Global(_) => Ok(Vec::new()),
+        RegLocation::Spill => Ok(Reg::T0),
     }
 }
 
@@ -723,50 +588,35 @@ fn load_mem_value(
     mem: &Mem,
     target: Reg,
 ) -> Result<(), BackendError> {
-    match allocation.location(mem.base)? {
-        RegLocation::Phys(base) if fits_i12(mem.offset) => {
-            out.push(AsmInst::Lw {
-                rd: target,
-                offset: mem.offset,
-                base,
-            });
-            Ok(())
-        }
-        RegLocation::Phys(base) => {
-            emit_add_imm(out, target, base, mem.offset);
-            out.push(AsmInst::Lw {
-                rd: target,
-                offset: 0,
-                base: target,
-            });
-            Ok(())
-        }
-        RegLocation::Spill => {
-            read_vreg_to_phys(frame, allocation, out, mem.base, target)?;
-            if mem.offset != 0 {
-                emit_add_imm(out, target, target, mem.offset);
-            }
-            out.push(AsmInst::Lw {
-                rd: target,
-                offset: 0,
-                base: target,
-            });
-            Ok(())
-        }
+    if let RegLocation::Phys(base) = allocation.location(mem.base)?
+        && fits_i12(mem.offset)
+    {
+        out.push(AsmInst::Lw {
+            rd: target,
+            offset: mem.offset,
+            base,
+        });
+    } else {
+        load_mem_addr(frame, allocation, out, mem, target)?;
+        out.push(AsmInst::Lw {
+            rd: target,
+            offset: 0,
+            base: target,
+        });
     }
+    Ok(())
 }
 
-fn load_mem_addr_excluding(
+fn load_mem_addr(
     frame: &FrameInfo,
     allocation: &FunctionAllocation,
     out: &mut Vec<AsmInst>,
     mem: &Mem,
     target: Reg,
-    excluded: &[Reg],
 ) -> Result<(), BackendError> {
-    read_vreg_to_phys_excluding(frame, allocation, out, mem.base, target, excluded)?;
+    read_vreg_to_phys(frame, allocation, out, mem.base, target)?;
     if mem.offset != 0 {
-        emit_add_imm_excluding(out, target, target, mem.offset, excluded);
+        emit_add_imm(out, target, target, mem.offset);
     }
     Ok(())
 }
@@ -790,10 +640,8 @@ fn store_to_dest(
                 });
                 return Ok(());
             }
-            let mut excluded = vec![src];
-            excluded.extend(address_phys_regs(allocation, dst)?);
-            let addr = choose_scratch(&excluded);
-            load_mem_addr_excluding(frame, allocation, out, mem, addr, &[src])?;
+            let addr = choose_scratch(&[src]);
+            load_mem_addr(frame, allocation, out, mem, addr)?;
             out.push(AsmInst::Sw {
                 rs: src,
                 offset: 0,
@@ -833,17 +681,6 @@ fn read_vreg_to_phys(
     reg: VirtualReg,
     target: Reg,
 ) -> Result<(), BackendError> {
-    read_vreg_to_phys_excluding(frame, allocation, out, reg, target, &[])
-}
-
-fn read_vreg_to_phys_excluding(
-    frame: &FrameInfo,
-    allocation: &FunctionAllocation,
-    out: &mut Vec<AsmInst>,
-    reg: VirtualReg,
-    target: Reg,
-    excluded: &[Reg],
-) -> Result<(), BackendError> {
     match allocation.location(reg)? {
         RegLocation::Phys(source) => {
             if source != target {
@@ -859,7 +696,7 @@ fn read_vreg_to_phys_excluding(
                 frame.reg_slots.get(&reg).copied().ok_or_else(|| {
                     BackendError::lowering(format!("missing spill slot for `{reg}`"))
                 })?;
-            emit_load_stack_excluding(out, target, slot.offset, excluded);
+            emit_load_stack(out, target, slot.offset);
             Ok(())
         }
     }
@@ -891,15 +728,10 @@ fn write_phys_to_vreg(
 }
 
 fn emit_add_imm(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32) {
-    emit_add_imm_excluding(out, rd, rs, imm, &[]);
-}
-
-fn emit_add_imm_excluding(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32, excluded: &[Reg]) {
     if fits_i12(imm) {
         out.push(AsmInst::Addi { rd, rs, imm });
     } else {
-        let excluded = scratch_exclusions(excluded, &[rd, rs]);
-        let scratch = choose_scratch(&excluded);
+        let scratch = choose_scratch(&[rd, rs]);
         out.push(AsmInst::Li { rd: scratch, imm });
         out.push(AsmInst::Add {
             rd,
@@ -910,10 +742,6 @@ fn emit_add_imm_excluding(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32, ex
 }
 
 fn emit_load_stack(out: &mut Vec<AsmInst>, rd: Reg, offset: i32) {
-    emit_load_stack_excluding(out, rd, offset, &[]);
-}
-
-fn emit_load_stack_excluding(out: &mut Vec<AsmInst>, rd: Reg, offset: i32, excluded: &[Reg]) {
     if fits_i12(offset) {
         out.push(AsmInst::Lw {
             rd,
@@ -921,9 +749,8 @@ fn emit_load_stack_excluding(out: &mut Vec<AsmInst>, rd: Reg, offset: i32, exclu
             base: Reg::Sp,
         });
     } else {
-        let excluded = scratch_exclusions(excluded, &[rd]);
-        let scratch = choose_scratch(&excluded);
-        emit_add_imm_excluding(out, scratch, Reg::Sp, offset, &excluded);
+        let scratch = choose_scratch(&[rd]);
+        emit_add_imm(out, scratch, Reg::Sp, offset);
         out.push(AsmInst::Lw {
             rd,
             offset: 0,
@@ -933,10 +760,6 @@ fn emit_load_stack_excluding(out: &mut Vec<AsmInst>, rd: Reg, offset: i32, exclu
 }
 
 fn emit_store_stack(out: &mut Vec<AsmInst>, rs: Reg, offset: i32) {
-    emit_store_stack_excluding(out, rs, offset, &[]);
-}
-
-fn emit_store_stack_excluding(out: &mut Vec<AsmInst>, rs: Reg, offset: i32, excluded: &[Reg]) {
     if fits_i12(offset) {
         out.push(AsmInst::Sw {
             rs,
@@ -944,9 +767,8 @@ fn emit_store_stack_excluding(out: &mut Vec<AsmInst>, rs: Reg, offset: i32, excl
             base: Reg::Sp,
         });
     } else {
-        let excluded = scratch_exclusions(excluded, &[rs]);
-        let scratch = choose_scratch(&excluded);
-        emit_add_imm_excluding(out, scratch, Reg::Sp, offset, &excluded);
+        let scratch = choose_scratch(&[rs]);
+        emit_add_imm(out, scratch, Reg::Sp, offset);
         out.push(AsmInst::Sw {
             rs,
             offset: 0,
@@ -955,14 +777,10 @@ fn emit_store_stack_excluding(out: &mut Vec<AsmInst>, rs: Reg, offset: i32, excl
     }
 }
 
-fn scratch_exclusions(excluded: &[Reg], extra: &[Reg]) -> Vec<Reg> {
-    excluded.iter().chain(extra).copied().collect()
-}
-
-fn choose_scratch(excluded: &[Reg]) -> Reg {
+fn choose_scratch(blocked: &[Reg]) -> Reg {
     [Reg::T0, Reg::T1, Reg::T2]
         .into_iter()
-        .find(|reg| !excluded.contains(reg))
+        .find(|reg| !blocked.contains(reg))
         .expect("at least one temporary register must be available")
 }
 

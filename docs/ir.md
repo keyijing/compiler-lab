@@ -105,7 +105,7 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 Instruction-level liveness is keyed by `InstPosition { block, inst }`, where `block` is the index in `Function::blocks` and `inst` is the index in that block's instruction list.
 
-For register allocation, `Phi` needs special treatment because it is lowered as edge copies rather than emitted as a normal instruction. The allocator still treats the `Phi` destination as an SSA definition, but it must preserve the incoming operands on their predecessor edges and avoid assigning those values to scratch registers that the copy sequence may overwrite. The backend currently inserts those copies on predecessor `Jump` edges; conditional edges with required phi copies need edge splitting before emission.
+For register allocation, `Phi` needs special treatment because it is lowered as edge copies rather than emitted as a normal instruction. The allocator still treats the `Phi` destination as an SSA definition, and it must preserve the incoming operands on their predecessor edges. Scratch registers are reserved by the backend emitter and are not allocatable virtual-register locations. The backend currently inserts phi copies on predecessor `Jump` edges; conditional edges with required phi copies need edge splitting before emission.
 
 ## 6. Lowering Strategy
 
