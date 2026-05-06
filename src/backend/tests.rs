@@ -8,7 +8,7 @@ use crate::backend::{
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    BinaryOp, Block, Function, Inst, LoadSource, Operand, Program, VirtualReg,
+    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, Program, VirtualReg,
     generate_program_with_analysis,
 };
 use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
@@ -282,6 +282,96 @@ fn emitter_preserves_rhs_when_dst_register_overlaps() {
     assert!(asm.contains("li t0, 0"));
     assert!(asm.contains("sub a0, t0, a0"));
     assert!(!asm.contains("sub a0, a0, a0"));
+}
+
+#[test]
+fn emitter_preserves_store_source_when_stack_offset_needs_scratch() {
+    let asm = lower("int main() { int values[1000]; int sum = 0; return sum; }");
+
+    assert!(asm.contains("li t0, 0"));
+    assert!(asm.contains("li t2, 4000\n  add t1, sp, t2\n  sw t0, 0(t1)"));
+    assert!(!asm.contains("li t0, 4000\n  add t1, sp, t0\n  sw t0, 0(t1)"));
+}
+
+#[test]
+fn emitter_preserves_store_source_when_pointer_offset_needs_scratch() {
+    let base = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "store_far".to_string(),
+            params: vec![base],
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lstore_far_entry".to_string(),
+                insts: vec![
+                    Inst::Store {
+                        dst: Address::Mem(Mem { base, offset: 4096 }),
+                        src: Operand::Imm(7),
+                    },
+                    Inst::Ret { value: None },
+                ],
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "store_far".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([(base, RegLocation::Phys(Reg::A0))]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li t0, 7\n  mv t1, a0\n  li t2, 4096\n  add t1, t1, t2\n  sw t0, 0(t1)"));
+    assert!(!asm.contains("li t0, 4096\n  add t1, t1, t0\n  sw t0, 0(t1)"));
+}
+
+#[test]
+fn emitter_preserves_stack_argument_when_outgoing_offset_needs_scratch() {
+    let args = (0..=520).map(Operand::Imm).collect::<Vec<_>>();
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "caller".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lcaller_entry".to_string(),
+                insts: vec![
+                    Inst::Call {
+                        dst: None,
+                        callee: "many".to_string(),
+                        args,
+                    },
+                    Inst::Ret { value: None },
+                ],
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "caller".to_string(),
+            FunctionAllocation {
+                locations: HashMap::new(),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li t0, 520\n  li t2, 2048\n  add t1, sp, t2\n  sw t0, 0(t1)"));
+    assert!(!asm.contains("li t0, 2048\n  add t1, sp, t0\n  sw t0, 0(t1)"));
 }
 
 #[test]

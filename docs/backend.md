@@ -119,7 +119,9 @@ Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 5. materializing global addresses for stores when the source value must be preserved
 6. temporary values needed by call argument moves, stack arguments, and phi-edge copies
 
-Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. The emitter only needs local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
+Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. When an emitted sequence must preserve a physical register across nested helper calls, such as storing a value while materializing a large stack offset, `emit.rs` carries a `ScratchRegs` scope that excludes preserved registers from later scratch choices. This prevents address-materialization helpers from reusing and clobbering the value register being stored.
+
+The emitter still makes local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
 Binary instruction emission separates register choice from operand loading:
 
