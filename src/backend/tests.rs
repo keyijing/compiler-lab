@@ -236,6 +236,55 @@ fn emitter_uses_allocated_registers_for_binary_operands() {
 }
 
 #[test]
+fn emitter_preserves_rhs_when_dst_register_overlaps() {
+    let rhs = VirtualReg(0);
+    let dst = VirtualReg(1);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "negate".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lnegate_entry".to_string(),
+                insts: vec![
+                    Inst::Binary {
+                        op: BinaryOp::Sub,
+                        dst,
+                        lhs: Operand::Imm(0),
+                        rhs: Operand::Reg(rhs),
+                    },
+                    Inst::Ret {
+                        value: Some(Operand::Reg(dst)),
+                    },
+                ],
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "negate".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (rhs, RegLocation::Phys(Reg::A0)),
+                    (dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li t0, 0"));
+    assert!(asm.contains("sub a0, t0, a0"));
+    assert!(!asm.contains("sub a0, a0, a0"));
+}
+
+#[test]
 fn backend_prefers_caller_saved_registers_first() {
     let value = VirtualReg(0);
     let ir = Program {

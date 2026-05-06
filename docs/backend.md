@@ -121,4 +121,14 @@ Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 
 Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. The emitter only needs local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
+Binary instruction emission separates register choice from operand loading:
+
+1. inspect lhs and rhs first to see whether each operand already has a physical-register source
+2. choose the destination physical register, using the allocated destination register when available or a scratch register for spilled destinations
+3. choose the concrete lhs and rhs registers, reusing allocated operand registers where possible
+4. load operands into those chosen registers
+5. emit the binary instruction and write the result back to the destination virtual-register location
+
+This ordering avoids clobbering a still-needed source operand when the destination virtual register shares the same physical register as one operand. For example, unary negation lowers to `0 - value`; if the destination and `value` both live in `a0`, the emitter must load `0` into a different register and emit `sub a0, t0, a0` rather than `sub a0, a0, a0`.
+
 This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or select immediate RISC-V forms.

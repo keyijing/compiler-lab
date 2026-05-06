@@ -179,8 +179,8 @@ fn emit_inst(
             write_phys_to_vreg(frame, allocation, out, target, *dst)
         }
         Inst::Store { dst, src } => {
-            let src = load_operand_for_use(frame, allocation, out, src, None)?;
-            store_to_dest(frame, allocation, out, dst, src.reg)
+            let src = load_operand(frame, allocation, out, src, None)?;
+            store_to_dest(frame, allocation, out, dst, src)
         }
         Inst::Binary { op, dst, lhs, rhs } => {
             emit_binary_inst(frame, allocation, out, *op, *dst, lhs, rhs)
@@ -197,9 +197,9 @@ fn emit_inst(
                     "phi copies on conditional edges require edge splitting",
                 ));
             }
-            let cond = load_operand_for_use(frame, allocation, out, cond, None)?;
+            let cond = load_operand(frame, allocation, out, cond, None)?;
             out.push(AsmInst::Bnez {
-                rs: cond.reg,
+                rs: cond,
                 label: then_bb.clone(),
             });
             out.push(AsmInst::J {
@@ -216,11 +216,11 @@ fn emit_inst(
         }
         Inst::Call { dst, callee, args } => {
             for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
-                load_operand(frame, allocation, out, arg, ARG_REGS[index])?;
+                load_operand_into(frame, allocation, out, arg, ARG_REGS[index])?;
             }
             for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
-                let arg = load_operand_for_use(frame, allocation, out, arg, None)?;
-                emit_store_stack(out, arg.reg, ((index - ARG_REGS.len()) as i32) * 4);
+                let arg = load_operand(frame, allocation, out, arg, None)?;
+                emit_store_stack(out, arg, ((index - ARG_REGS.len()) as i32) * 4);
             }
             out.push(AsmInst::Call {
                 label: callee.clone(),
@@ -232,7 +232,7 @@ fn emit_inst(
         }
         Inst::Ret { value } => {
             if let Some(value) = value.as_ref() {
-                load_operand(frame, allocation, out, value, Reg::A0)?;
+                load_operand_into(frame, allocation, out, value, Reg::A0)?;
             }
             out.push(AsmInst::J {
                 label: exit_label.to_string(),
@@ -282,16 +282,10 @@ fn emit_phi_copies(
             RegLocation::Phys(reg) => Some(reg),
             RegLocation::Spill => None,
         };
-        let src = load_operand_for_use(frame, allocation, out, src, target)?;
-        write_phys_to_vreg(frame, allocation, out, src.reg, *dst)?;
+        let src = load_operand(frame, allocation, out, src, target)?;
+        write_phys_to_vreg(frame, allocation, out, src, *dst)?;
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct OperandReg {
-    reg: Reg,
-    owned: bool,
 }
 
 fn emit_binary_inst(
@@ -303,26 +297,47 @@ fn emit_binary_inst(
     lhs: &Operand,
     rhs: &Operand,
 ) -> Result<(), BackendError> {
+    let lhs_source = operand_phys_source(allocation, lhs)?;
+    let rhs_source = operand_phys_source(allocation, rhs)?;
     let dst_reg = match allocation.location(dst)? {
-        RegLocation::Phys(reg) => Some(reg),
-        RegLocation::Spill => None,
+        RegLocation::Phys(reg) => reg,
+        RegLocation::Spill => choose_scratch(&blocked_regs([lhs_source, rhs_source])),
     };
 
-    let lhs = load_operand_for_use(frame, allocation, out, lhs, dst_reg)?;
-    let rhs_scratch = choose_scratch(&[lhs.reg]);
-    let rhs = load_operand_for_use(frame, allocation, out, rhs, Some(rhs_scratch))?;
+    let lhs_reg = match lhs_source {
+        Some(reg) => reg,
+        None if rhs_source != Some(dst_reg) => dst_reg,
+        None => choose_scratch(&blocked_regs([Some(dst_reg), rhs_source])),
+    };
 
-    let result = dst_reg.unwrap_or_else(|| {
-        if lhs.owned {
-            lhs.reg
-        } else if rhs.owned {
-            rhs.reg
-        } else {
-            Reg::T0
-        }
-    });
-    emit_binary(op, out, result, lhs.reg, rhs.reg);
-    write_phys_to_vreg(frame, allocation, out, result, dst)
+    let rhs_reg = match rhs_source {
+        Some(reg) => reg,
+        None if lhs_reg != dst_reg => dst_reg,
+        None => choose_scratch(&blocked_regs([Some(dst_reg), Some(lhs_reg), lhs_source])),
+    };
+
+    load_operand_into(frame, allocation, out, lhs, lhs_reg)?;
+    load_operand_into(frame, allocation, out, rhs, rhs_reg)?;
+
+    emit_binary(op, out, dst_reg, lhs_reg, rhs_reg);
+    write_phys_to_vreg(frame, allocation, out, dst_reg, dst)
+}
+
+fn blocked_regs(regs: impl IntoIterator<Item = Option<Reg>>) -> Vec<Reg> {
+    regs.into_iter().flatten().collect()
+}
+
+fn operand_phys_source(
+    allocation: &FunctionAllocation,
+    operand: &Operand,
+) -> Result<Option<Reg>, BackendError> {
+    let Operand::Reg(reg) = operand else {
+        return Ok(None);
+    };
+    match allocation.location(*reg)? {
+        RegLocation::Phys(reg) => Ok(Some(reg)),
+        RegLocation::Spill => Ok(None),
+    }
 }
 
 fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Reg) {
@@ -435,57 +450,46 @@ fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Re
     }
 }
 
-fn load_operand(
+fn load_operand_into(
     frame: &FrameInfo,
     allocation: &FunctionAllocation,
     out: &mut Vec<AsmInst>,
     operand: &Operand,
     target: Reg,
-) -> Result<(), BackendError> {
+) -> Result<Reg, BackendError> {
     match operand {
-        Operand::Reg(reg) => read_vreg_to_phys(frame, allocation, out, *reg, target),
+        Operand::Reg(reg) => {
+            read_vreg_to_phys(frame, allocation, out, *reg, target)?;
+            Ok(target)
+        }
         Operand::Imm(value) => {
             out.push(AsmInst::Li {
                 rd: target,
                 imm: *value,
             });
-            Ok(())
+            Ok(target)
         }
     }
 }
 
-fn load_operand_for_use(
+fn load_operand(
     frame: &FrameInfo,
     allocation: &FunctionAllocation,
     out: &mut Vec<AsmInst>,
     operand: &Operand,
     preferred: Option<Reg>,
-) -> Result<OperandReg, BackendError> {
+) -> Result<Reg, BackendError> {
     match operand {
         Operand::Reg(reg) => match allocation.location(*reg)? {
-            RegLocation::Phys(source) => Ok(OperandReg {
-                reg: source,
-                owned: false,
-            }),
+            RegLocation::Phys(source) => Ok(source),
             RegLocation::Spill => {
                 let target = preferred.unwrap_or(Reg::T0);
-                read_vreg_to_phys(frame, allocation, out, *reg, target)?;
-                Ok(OperandReg {
-                    reg: target,
-                    owned: true,
-                })
+                load_operand_into(frame, allocation, out, operand, target)
             }
         },
-        Operand::Imm(value) => {
+        Operand::Imm(_) => {
             let target = preferred.unwrap_or(Reg::T0);
-            out.push(AsmInst::Li {
-                rd: target,
-                imm: *value,
-            });
-            Ok(OperandReg {
-                reg: target,
-                owned: true,
-            })
+            load_operand_into(frame, allocation, out, operand, target)
         }
     }
 }
