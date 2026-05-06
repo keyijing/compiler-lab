@@ -103,7 +103,7 @@ impl Analyzer {
             ExprKind::IntLiteral(value) => Ok(Attributes {
                 ty: Type::int(),
                 is_lvalue: false,
-                value: value.parse().ok(),
+                value: Some(parse_int_literal(value, expr.span)?),
             }),
             ExprKind::BoolLiteral(value) => Ok(Attributes {
                 ty: Type::bool(),
@@ -671,4 +671,22 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn parse_int_literal(literal: &str, span: Span) -> Result<i64, SemanticError> {
+    let (digits, radix) = if let Some(digits) = literal
+        .strip_prefix("0x")
+        .or_else(|| literal.strip_prefix("0X"))
+    {
+        (digits, 16)
+    } else if literal.len() > 1 && literal.starts_with('0') {
+        (&literal[1..], 8)
+    } else {
+        (literal, 10)
+    };
+
+    i64::from_str_radix(digits, radix).map_err(|_| SemanticError {
+        kind: SemanticErrorKind::InvalidIntegerLiteral,
+        span,
+    })
 }

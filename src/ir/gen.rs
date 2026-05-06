@@ -489,9 +489,12 @@ impl IrGenerator {
                 let place = self.lower_identifier_place(name, expr.span)?;
                 self.materialize_place(place, expr.span)
             }
-            ExprKind::IntLiteral(value) => Ok(TypedValue {
+            ExprKind::IntLiteral(_) => Ok(TypedValue {
                 ty: Type::int(),
-                operand: Operand::Imm(parse_i32(value, expr.span)?),
+                operand: Operand::Imm(to_i32(
+                    self.const_expr_value(expr, "integer literal")?,
+                    expr.span,
+                )?),
             }),
             ExprKind::BoolLiteral(value) => Ok(TypedValue {
                 ty: Type::bool(),
@@ -1115,12 +1118,6 @@ fn size_of_type(ty: &Type) -> Result<usize, IrError> {
             size_of_type(element)? * (*length as usize)
         }
     })
-}
-
-fn parse_i32(value: &str, span: Span) -> Result<i32, IrError> {
-    value
-        .parse::<i32>()
-        .map_err(|_| IrError::lowering("invalid integer literal", Some(span)))
 }
 
 fn to_i32(value: i64, span: Span) -> Result<i32, IrError> {

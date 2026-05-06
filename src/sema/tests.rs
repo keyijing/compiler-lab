@@ -270,6 +270,49 @@ fn normalize_array_declarators_into_nested_types() {
 }
 
 #[test]
+fn analyze_integer_literals_to_values() {
+    let tokens = Lexer::tokenize("int main() { return 0x133fAb + 01234; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let ast = normalize_comp_unit(&unit);
+    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    let BlockItem::Stmt(stmt) = &func.body.items[0] else {
+        panic!("expected normalized statement");
+    };
+    let StmtKind::ReturnValue(expr) = &stmt.kind else {
+        panic!("expected normalized return");
+    };
+    let ExprKind::Binary(binary) = &expr.kind else {
+        panic!("expected binary expression");
+    };
+
+    assert!(matches!(binary.lhs.kind, ExprKind::IntLiteral(ref value) if value == "0x133fAb"));
+    assert!(matches!(binary.rhs.kind, ExprKind::IntLiteral(ref value) if value == "01234"));
+    assert_eq!(
+        analysis
+            .expr_attributes(&binary.lhs)
+            .and_then(|attributes| attributes.value),
+        Some(1_261_483)
+    );
+    assert_eq!(
+        analysis
+            .expr_attributes(&binary.rhs)
+            .and_then(|attributes| attributes.value),
+        Some(668)
+    );
+}
+
+#[test]
+fn reject_integer_literals_outside_i64_range() {
+    let error = analyze_err("int main() { return 0x8000000000000000; }");
+
+    assert_eq!(error.kind, SemanticErrorKind::InvalidIntegerLiteral);
+}
+
+#[test]
 fn normalize_operators_into_dedicated_nodes() {
     let tokens = Lexer::tokenize("int main() { return 1 + 2; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();

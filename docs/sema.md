@@ -188,13 +188,14 @@ Responsibilities:
 2. manage scope entry and exit
 3. resolve identifiers
 4. check expression typing
-5. validate implicit conversions
-6. validate assignment legality
-7. validate call shape
-8. validate indexing
-9. validate pointer dereference
-10. validate `break`, `continue`, and `return`
-11. resolve array-length expressions into constant sizes before symbols are stored
+5. parse integer literals into `i64` values and reject out-of-range literals
+6. validate implicit conversions
+7. validate assignment legality
+8. validate call shape
+9. validate indexing
+10. validate pointer dereference
+11. validate `break`, `continue`, and `return`
+12. resolve array-length expressions into constant sizes before symbols are stored
 
 ### 7.1 Attributes
 
@@ -211,6 +212,7 @@ Attributes {
 `Analyzer::analyze_expr` returns `Attributes` for expressions, while statement and item traversal use explicit recursive helper methods such as `analyze_stmt`, `analyze_block`, and `analyze_item`.
 
 `value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded.
+Integer literal values are parsed here from the original normalized `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
 
 Each normalized semantic node now carries a stable `NodeId` assigned during normalization. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
 
@@ -299,13 +301,14 @@ Current semantic error groups include:
 6. invalid binary operands
 7. type mismatch
 8. invalid array length
-9. not callable
-10. argument count mismatch
-11. invalid index base
-12. break outside loop
-13. continue outside loop
-14. missing return value
-15. unexpected return value
+9. invalid integer literal
+10. not callable
+11. argument count mismatch
+12. invalid index base
+13. break outside loop
+14. continue outside loop
+15. missing return value
+16. unexpected return value
 
 ## 10. Tests
 
@@ -327,4 +330,6 @@ They currently cover:
 10. return type mismatches
 11. lvalue propagation through assignment and comma
 12. pointer dereference typing and lvalue behavior
-13. array-length constant folding, const-symbol lengths, and negative-length rejection
+13. integer literal parsing for decimal, octal, and hexadecimal values
+14. out-of-range integer literal rejection
+15. array-length constant folding, const-symbol lengths, and negative-length rejection

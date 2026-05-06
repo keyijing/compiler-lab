@@ -125,9 +125,10 @@ Representative decisions:
 3. pointer and array indexing lowers to scaled multiply plus add
 4. short-circuit `&&` and `||` lower through control flow
 5. calls keep argument operands ordered for the backend ABI pass
+6. integer literal immediates come from semantic `Analysis` constant values instead of reparsing literal text during IR generation
 
 Short-circuit expressions used as values always merge through `Phi`.
 The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`.
 Assignments and local initializers then store that virtual-register value through the ordinary store path.
 
-The IR remains typed only where lowering needs semantic type facts. Type checking stays in `src/sema`, while sizes and pointer scaling are resolved during IR generation.
+The IR remains typed only where lowering needs semantic type facts. Type checking and integer-literal parsing stay in `src/sema`, while sizes, pointer scaling, and final `i64` to IR-immediate range checks are resolved during IR generation.

@@ -33,6 +33,15 @@ fn lower_simple_function_to_ir() {
 }
 
 #[test]
+fn lower_integer_literals_by_prefix() {
+    let octal_ir = lower("int main() { return 01234; }");
+    assert!(octal_ir.contains("ret 668"));
+
+    let hex_ir = lower("int main() { return 0x133fAb; }");
+    assert!(hex_ir.contains("ret 1261483"));
+}
+
+#[test]
 fn lower_short_circuit_and_loops() {
     let ir = lower("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
 

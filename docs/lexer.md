@@ -198,6 +198,7 @@ Responsibilities:
 4. Return `IntLiteral` if valid, otherwise report `InvalidNumberLiteral`.
 
 This design intentionally matches the identifier strategy: consume first, validate after.
+The lexer validates only the spelling of decimal, octal, and hexadecimal integer literals. It keeps the original literal text in `TokenKind::IntLiteral(String)`; numeric conversion and range checking happen later in semantic analysis.
 
 ### `skip_trivia(&mut self) -> Result<(), LexError>`
 
@@ -294,6 +295,8 @@ Rejected examples:
 1. `09`
 2. `123_abc`
 3. `0x1g`
+
+This helper does not check whether the literal fits in any target integer type. A very large but well-formed literal is accepted lexically and rejected by semantic analysis if it cannot be represented as `i64`.
 
 ## 7. Position Tracking
 

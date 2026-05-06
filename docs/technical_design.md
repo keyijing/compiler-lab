@@ -186,13 +186,14 @@ Current semantic error groups include:
 6. invalid binary operands
 7. type mismatch
 8. invalid array length
-9. not callable
-10. argument count mismatch
-11. invalid index base
-12. break outside loop
-13. continue outside loop
-14. missing return value
-15. unexpected return value
+9. invalid integer literal
+10. not callable
+11. argument count mismatch
+12. invalid index base
+13. break outside loop
+14. continue outside loop
+15. missing return value
+16. unexpected return value
 
 IR-generation errors currently wrap:
 

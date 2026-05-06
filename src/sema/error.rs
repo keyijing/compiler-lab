@@ -40,6 +40,7 @@ pub enum SemanticErrorKind {
     UnsizedArrayOutsideParam,
     InvalidArrayLengthOmission,
     InvalidArrayLength,
+    InvalidIntegerLiteral,
     NonConstantExpression {
         context: &'static str,
     },
@@ -95,6 +96,7 @@ impl fmt::Display for SemanticErrorKind {
                 f.write_str("only the outermost array declarator may omit its length")
             }
             Self::InvalidArrayLength => f.write_str("array length must be non-negative"),
+            Self::InvalidIntegerLiteral => f.write_str("integer literal is out of range"),
             Self::NonConstantExpression { context } => {
                 write!(f, "{context} must be a constant expression")
             }
