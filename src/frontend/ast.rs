@@ -46,14 +46,16 @@ pub struct CompUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CompUnitItem {
     Decl(Decl),
+    FuncDecl(FuncDecl),
     FuncDef(FuncDef),
 }
 
 impl CompUnitItem {
-    pub fn span(&self) -> &Span {
+    pub fn span(&self) -> Span {
         match self {
-            Self::Decl(decl) => decl.span(),
-            Self::FuncDef(func) => &func.span,
+            Self::Decl(decl) => *decl.span(),
+            Self::FuncDecl(func) => func.span,
+            Self::FuncDef(func) => func.span(),
         }
     }
 }
@@ -133,11 +135,25 @@ impl Declarator {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FuncDef {
+    pub decl: FuncDecl,
+    pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FuncDecl {
     pub return_type: BType,
     pub name: String,
     pub params: Vec<FuncParam>,
-    pub body: Block,
     pub span: Span,
+}
+
+impl FuncDef {
+    pub fn span(&self) -> Span {
+        Span {
+            start: self.decl.span.start,
+            end: self.body.span.end,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -395,6 +411,7 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     fn comp_unit_item(&mut self, item: &CompUnitItem, indent: usize) -> fmt::Result {
         match item {
             CompUnitItem::Decl(decl) => self.decl(decl, indent),
+            CompUnitItem::FuncDecl(func) => self.func_decl(func, indent),
             CompUnitItem::FuncDef(func) => self.func_def(func, indent),
         }
     }
@@ -475,14 +492,29 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     fn func_def(&mut self, func: &FuncDef, indent: usize) -> fmt::Result {
         self.line(
             indent,
-            format_args!("FuncDef name={} return={}", func.name, func.return_type),
+            format_args!(
+                "FuncDef name={} return={}",
+                func.decl.name, func.decl.return_type
+            ),
+        )?;
+        self.line(indent + 1, "Params")?;
+        for param in &func.decl.params {
+            self.func_param(param, indent + 2)?;
+        }
+        self.line(indent + 1, "Body")?;
+        self.block(&func.body, indent + 2)
+    }
+
+    fn func_decl(&mut self, func: &FuncDecl, indent: usize) -> fmt::Result {
+        self.line(
+            indent,
+            format_args!("FuncDecl name={} return={}", func.name, func.return_type),
         )?;
         self.line(indent + 1, "Params")?;
         for param in &func.params {
             self.func_param(param, indent + 2)?;
         }
-        self.line(indent + 1, "Body")?;
-        self.block(&func.body, indent + 2)
+        Ok(())
     }
 
     fn func_param(&mut self, param: &FuncParam, indent: usize) -> fmt::Result {

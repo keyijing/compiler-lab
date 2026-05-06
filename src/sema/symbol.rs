@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::frontend::token::Span;
-use crate::sema::ast::{Decl, FuncDef, Var};
+use crate::sema::ast::{Decl, FuncDecl, Var};
 use crate::sema::{FunctionType, SemanticError, SemanticErrorKind, Type};
 
 pub type SymbolId = usize;
@@ -64,6 +64,7 @@ pub struct SymbolTable {
     pub symbols: Vec<Symbol>,
     current_scope: ScopeId,
     current_function: Option<FunctionContext>,
+    defined_functions: HashSet<SymbolId>,
 }
 
 impl Default for SymbolTable {
@@ -84,6 +85,7 @@ impl SymbolTable {
             symbols: Vec::new(),
             current_scope: 0,
             current_function: None,
+            defined_functions: HashSet::new(),
         }
     }
 
@@ -95,22 +97,56 @@ impl SymbolTable {
         self.leave_scope();
     }
 
-    pub(crate) fn declare_function(&mut self, func: &FuncDef) -> Result<SymbolId, SemanticError> {
-        let signature = FunctionType {
+    pub(crate) fn declare_function(
+        &mut self,
+        func: &FuncDecl,
+        is_definition: bool,
+    ) -> Result<SymbolId, SemanticError> {
+        let scope_id = self.current_scope;
+        let ty = Type::Function(FunctionType {
             return_type: Box::new(Type::from_btype(func.return_type)),
             params: func.params.iter().map(|param| param.ty.clone()).collect(),
-        };
+        });
 
-        self.declare_symbol(
+        if let Some(previous) = self.scopes[scope_id].symbols.get(&func.name).copied() {
+            let symbol = &self.symbols[previous];
+            if symbol.kind == SymbolKind::Function && symbol.ty == ty {
+                if is_definition && !self.defined_functions.insert(previous) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::DuplicateSymbol {
+                            name: func.name.clone(),
+                            previous_span: symbol.span,
+                        },
+                        span: func.span,
+                    });
+                }
+                return Ok(previous);
+            }
+
+            return Err(SemanticError {
+                kind: SemanticErrorKind::DuplicateSymbol {
+                    name: func.name.clone(),
+                    previous_span: symbol.span,
+                },
+                span: func.span,
+            });
+        }
+
+        let symbol_id = self.declare_symbol(
             func.name.clone(),
             SymbolKind::Function,
-            Type::Function(signature),
+            ty,
             func.span,
             StorageClass::Global,
-        )
+        )?;
+        if is_definition {
+            self.defined_functions.insert(symbol_id);
+        }
+
+        Ok(symbol_id)
     }
 
-    pub(crate) fn enter_function_scope(&mut self, func: &FuncDef) {
+    pub(crate) fn enter_function_scope(&mut self, func: &FuncDecl) {
         let function = self
             .lookup_symbol(&func.name)
             .expect("function must be declared before checking its body");

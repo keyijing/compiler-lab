@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{
-    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDef, NodeId, Stmt,
-    StmtKind, Var,
+    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl, FuncDef, NodeId,
+    Stmt, StmtKind, Var,
 };
 use crate::sema::{
     ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable,
@@ -41,7 +41,7 @@ impl Analysis {
             .map(|attributes| &attributes.ty)
     }
 
-    pub fn resolved_function_type(&self, func: &FuncDef) -> Option<&FunctionType> {
+    pub fn resolved_function_type(&self, func: &FuncDecl) -> Option<&FunctionType> {
         match &self.attributes.get(&func.id)?.ty {
             Type::Function(signature) => Some(signature),
             _ => None,
@@ -368,11 +368,31 @@ impl Analyzer {
     fn analyze_item(&mut self, item: &CompUnitItem) -> Result<(), SemanticError> {
         match item {
             CompUnitItem::Decl(decl) => self.analyze_decl(decl),
+            CompUnitItem::FuncDecl(func) => self.analyze_func_decl(func),
             CompUnitItem::FuncDef(func) => self.analyze_func_def(func),
         }
     }
 
+    fn analyze_func_decl(&mut self, func: &FuncDecl) -> Result<(), SemanticError> {
+        let resolved_func = self.resolve_func_signature(func)?;
+        self.symbols.declare_function(&resolved_func, false)?;
+        Ok(())
+    }
+
     fn analyze_func_def(&mut self, func: &FuncDef) -> Result<(), SemanticError> {
+        let resolved_decl = self.resolve_func_signature(&func.decl)?;
+
+        self.symbols.declare_function(&resolved_decl, true)?;
+        self.symbols.enter_function_scope(&resolved_decl);
+        for param in &resolved_decl.params {
+            self.symbols.declare_param(param)?;
+        }
+        let result = self.analyze_block(&func.body);
+        self.symbols.leave_function_scope();
+        result
+    }
+
+    fn resolve_func_signature(&mut self, func: &FuncDecl) -> Result<FuncDecl, SemanticError> {
         let mut resolved_func = func.clone();
         for param in &mut resolved_func.params {
             param.ty = self.resolve_param_type(&param.ty, param.span)?;
@@ -400,15 +420,7 @@ impl Analyzer {
                 value: None,
             },
         );
-
-        self.symbols.declare_function(&resolved_func)?;
-        self.symbols.enter_function_scope(&resolved_func);
-        for param in &resolved_func.params {
-            self.symbols.declare_param(param)?;
-        }
-        let result = self.analyze_block(&func.body);
-        self.symbols.leave_function_scope();
-        result
+        Ok(resolved_func)
     }
 
     fn analyze_decl(&mut self, decl: &Decl) -> Result<(), SemanticError> {

@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
-    ExprKind, FuncDef, FunctionType, Stmt, StmtKind, Type, Var,
+    ExprKind, FuncDecl, FuncDef, FunctionType, Stmt, StmtKind, Type, Var,
 };
 
 pub fn generate_program_with_analysis(
@@ -104,8 +104,10 @@ impl IrGenerator {
 
     fn generate(mut self, root: &SemaCompUnit) -> Result<Program, IrError> {
         for item in &root.items {
-            if let CompUnitItem::FuncDef(func) = item {
-                self.declare_function(func)?;
+            match item {
+                CompUnitItem::FuncDecl(func) => self.declare_function(func)?,
+                CompUnitItem::FuncDef(func) => self.declare_function(&func.decl)?,
+                CompUnitItem::Decl(_) => {}
             }
         }
 
@@ -124,7 +126,7 @@ impl IrGenerator {
         Ok(self.program)
     }
 
-    fn declare_function(&mut self, func: &FuncDef) -> Result<(), IrError> {
+    fn declare_function(&mut self, func: &FuncDecl) -> Result<(), IrError> {
         let signature = self.resolved_function_type(func)?;
         if signature.params.len() != func.params.len() {
             return Err(IrError::lowering(
@@ -183,10 +185,10 @@ impl IrGenerator {
     }
 
     fn lower_function(&mut self, func: &FuncDef) -> Result<(), IrError> {
-        let Some(binding) = self.globals.get(&func.name) else {
+        let Some(binding) = self.globals.get(&func.decl.name) else {
             return Err(IrError::lowering(
-                format!("unknown function `{}`", func.name),
-                Some(func.span),
+                format!("unknown function `{}`", func.decl.name),
+                Some(func.span()),
             ));
         };
         let Binding::Function {
@@ -195,8 +197,8 @@ impl IrGenerator {
         } = &binding.binding
         else {
             return Err(IrError::lowering(
-                format!("`{}` is not a function", func.name),
-                Some(func.span),
+                format!("`{}` is not a function", func.decl.name),
+                Some(func.span()),
             ));
         };
 
@@ -206,7 +208,7 @@ impl IrGenerator {
             objects: Vec::new(),
             blocks: Vec::new(),
         });
-        self.current_return_type = Some(*self.resolved_function_type(func)?.return_type);
+        self.current_return_type = Some(*self.resolved_function_type(&func.decl)?.return_type);
         self.current_bb = None;
         self.loop_stack.clear();
         self.scopes.clear();
@@ -217,7 +219,7 @@ impl IrGenerator {
         self.current_bb = Some(entry);
         self.enter_scope();
 
-        for param in &func.params {
+        for param in &func.decl.params {
             let ty = self.resolved_var_type(param)?;
             let incoming = self.alloc_vreg();
             self.current_func_mut().params.push(incoming);
@@ -1071,7 +1073,7 @@ impl IrGenerator {
             })
     }
 
-    fn resolved_function_type(&self, func: &FuncDef) -> Result<FunctionType, IrError> {
+    fn resolved_function_type(&self, func: &FuncDecl) -> Result<FunctionType, IrError> {
         self.analysis
             .resolved_function_type(func)
             .cloned()

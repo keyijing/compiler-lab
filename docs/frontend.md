@@ -116,7 +116,7 @@ the parser expected end of input.
 
 The supported syntax surface includes:
 
-1. top-level declarations and function definitions
+1. top-level declarations, function declarations, and function definitions
 2. `const` and variable declarations
 3. pointer and array declarators
 4. function parameters and block bodies
@@ -128,6 +128,11 @@ Expression parsing uses precedence climbing. Assignment is right-associative;
 the other current binary operators are left-associative. Calls and indexing bind
 tighter than unary operators, and unary operators bind tighter than binary
 operators.
+
+Function declarations use the same function-header shape as function definitions,
+but end in `;`. `FuncDef` stores that shared header as `decl: FuncDecl` plus the
+definition body, so later phases can work with one signature representation for
+both declared-only and defined functions.
 
 ## 6. Frontend AST
 

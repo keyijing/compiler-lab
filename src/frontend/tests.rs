@@ -57,7 +57,7 @@ mod token_tests {
 mod ast_tests {
     use super::super::ast::{
         Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, Expr,
-        ExprKind, FuncDef, Stmt, StmtKind, UnaryOp,
+        ExprKind, FuncDecl, FuncDef, Stmt, StmtKind, UnaryOp,
     };
     use super::super::token::{Span, TokenKind};
 
@@ -200,12 +200,15 @@ mod ast_tests {
         let span = Span::default();
         let unit = CompUnit {
             items: vec![CompUnitItem::FuncDef(FuncDef {
-                return_type: BType {
-                    kind: BTypeKind::Int,
+                decl: FuncDecl {
+                    return_type: BType {
+                        kind: BTypeKind::Int,
+                        span,
+                    },
+                    name: "main".into(),
+                    params: Vec::new(),
                     span,
                 },
-                name: "main".into(),
-                params: Vec::new(),
                 body: Block {
                     items: vec![BlockItem::Stmt(Stmt {
                         kind: StmtKind::Return(Some(Expr {
@@ -216,7 +219,6 @@ mod ast_tests {
                     })],
                     span,
                 },
-                span,
             })],
             span,
         };
@@ -676,15 +678,15 @@ mod parser_tests {
 
         match &unit.items[0] {
             CompUnitItem::FuncDef(func) => {
-                assert_eq!(func.params.len(), 2);
-                assert_eq!(func.params[0].declarator.ident.name, "values");
+                assert_eq!(func.decl.params.len(), 2);
+                assert_eq!(func.decl.params[0].declarator.ident.name, "values");
                 assert!(matches!(
-                    func.params[0].declarator.ops.as_slice(),
+                    func.decl.params[0].declarator.ops.as_slice(),
                     [DeclaratorOp::Array { length: None, .. }]
                 ));
-                assert_eq!(func.params[1].declarator.ident.name, "matrix");
+                assert_eq!(func.decl.params[1].declarator.ident.name, "matrix");
                 assert!(matches!(
-                    func.params[1].declarator.ops.as_slice(),
+                    func.decl.params[1].declarator.ops.as_slice(),
                     [
                         DeclaratorOp::Array {
                             length: None,
@@ -775,9 +777,35 @@ mod parser_tests {
         assert!(matches!(items[1], CompUnitItem::Decl(Decl::Var(_))));
         match &items[2] {
             CompUnitItem::FuncDef(func) => {
+                assert_eq!(func.decl.return_type.kind, BTypeKind::Int);
+                assert_eq!(func.decl.name, "add");
+                assert_eq!(func.decl.params.len(), 2);
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_function_declarations() {
+        let unit =
+            test_support::parse_comp_unit_from_source("int add(int lhs, int rhs); void log();")
+                .unwrap();
+        let items = &unit.items;
+
+        assert_eq!(items.len(), 2);
+        match &items[0] {
+            CompUnitItem::FuncDecl(func) => {
                 assert_eq!(func.return_type.kind, BTypeKind::Int);
                 assert_eq!(func.name, "add");
                 assert_eq!(func.params.len(), 2);
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+        match &items[1] {
+            CompUnitItem::FuncDecl(func) => {
+                assert_eq!(func.return_type.kind, BTypeKind::Void);
+                assert_eq!(func.name, "log");
+                assert!(func.params.is_empty());
             }
             other => panic!("unexpected item: {other:?}"),
         }

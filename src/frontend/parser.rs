@@ -2,8 +2,8 @@ use std::fmt;
 
 use crate::frontend::ast::{
     Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
-    ConstDef, Decl, Declarator, DeclaratorOp, Expr, ExprKind, FuncDef, FuncParam, Ident, Stmt,
-    StmtKind, UnaryOp, VarDecl, VarDef,
+    ConstDef, Decl, Declarator, DeclaratorOp, Expr, ExprKind, FuncDecl, FuncDef, FuncParam, Ident,
+    Stmt, StmtKind, UnaryOp, VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
 
@@ -208,6 +208,12 @@ struct FuncTypeParser;
 struct FuncDefParser;
 
 #[derive(Debug, Clone, Copy, Default)]
+struct FuncDeclParser;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FuncHeaderParser;
+
+#[derive(Debug, Clone, Copy, Default)]
 struct FuncParamsParser;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -285,10 +291,12 @@ impl Parser for CompUnitParser {
         while state.peek_token().is_some() {
             let item = if let Some(func) = try_parse(FuncDefParser, state) {
                 CompUnitItem::FuncDef(func)
+            } else if let Some(func) = try_parse(FuncDeclParser, state) {
+                CompUnitItem::FuncDecl(func)
             } else if let Some(decl) = try_parse(DeclParser, state) {
                 CompUnitItem::Decl(decl)
             } else {
-                return Err(state.error("declaration or function definition"));
+                return Err(state.error("declaration or function"));
             };
             items.push(item);
         }
@@ -578,6 +586,37 @@ impl Parser for FuncDefParser {
     type Output = FuncDef;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        let header = FuncHeaderParser.parse(state)?;
+        let body = BlockParser.parse(state)?;
+
+        Ok(FuncDef { decl: header, body })
+    }
+}
+
+impl Parser for FuncDeclParser {
+    type Output = FuncDecl;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        let header = FuncHeaderParser.parse(state)?;
+        let semicolon =
+            TokenParser::new(|kind| matches!(kind, TokenKind::Semicolon), "`;`").parse(state)?;
+
+        Ok(FuncDecl {
+            return_type: header.return_type,
+            name: header.name,
+            params: header.params,
+            span: Span {
+                start: header.span.start,
+                end: semicolon.span.end,
+            },
+        })
+    }
+}
+
+impl Parser for FuncHeaderParser {
+    type Output = FuncDecl;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         let return_type = FuncTypeParser.parse(state)?;
         let start = return_type.span.start;
         let ident = IdentifierParser.parse(state)?;
@@ -587,18 +626,17 @@ impl Parser for FuncDefParser {
         } else {
             FuncParamsParser.parse(state)?
         };
-        TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
-        let body = BlockParser.parse(state)?;
+        let close =
+            TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
 
-        Ok(FuncDef {
+        Ok(FuncDecl {
             return_type,
             name: ident.name,
             params,
             span: Span {
                 start,
-                end: body.span.end,
+                end: close.span.end,
             },
-            body,
         })
     }
 }

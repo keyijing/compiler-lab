@@ -128,9 +128,9 @@ fn assign_stable_distinct_node_ids_during_normalization() {
         panic!("expected return statement");
     };
 
-    assert_ne!(ast.id, func.id);
-    assert_ne!(func.id, func.params[0].id);
-    assert_ne!(func.id, func.body.id);
+    assert_ne!(ast.id, func.decl.id);
+    assert_ne!(func.decl.id, func.decl.params[0].id);
+    assert_ne!(func.decl.id, func.body.id);
     assert_ne!(local_decl.id, local_decl.var.id);
     assert_ne!(local_decl.id, init.id);
     assert_ne!(ret_stmt.id, init.id);
@@ -177,18 +177,18 @@ fn expose_resolved_decl_param_and_function_types_in_analysis() {
         panic!("expected normalized function");
     };
     assert_eq!(
-        analysis.resolved_function_type(func),
+        analysis.resolved_function_type(&func.decl),
         Some(&FunctionType {
             return_type: Box::new(Type::int()),
             params: vec![Type::Pointer(Box::new(Type::int())), Type::int()],
         })
     );
     assert_eq!(
-        analysis.resolved_var_type(&func.params[0]),
+        analysis.resolved_var_type(&func.decl.params[0]),
         Some(&Type::Pointer(Box::new(Type::int())))
     );
     assert_eq!(
-        analysis.resolved_var_type(&func.params[1]),
+        analysis.resolved_var_type(&func.decl.params[1]),
         Some(&Type::int())
     );
 
@@ -401,6 +401,38 @@ fn reject_forward_reference_to_later_global_function() {
     assert!(matches!(
         error.kind,
         SemanticErrorKind::UndefinedSymbol { ref name } if name == "add"
+    ));
+}
+
+#[test]
+fn allow_declared_function_before_later_definition() {
+    analyze(
+        "int add(int x, int y); int main() { return add(1, 2); } int add(int x, int y) { return x + y; }",
+    );
+}
+
+#[test]
+fn allow_function_declaration_without_definition() {
+    analyze("int ext(int x); int main() { return ext(1); }");
+}
+
+#[test]
+fn reject_function_definition_with_conflicting_declaration() {
+    let error = analyze_err("int f(int x); int f(bool x) { return x; }");
+
+    assert!(matches!(
+        error.kind,
+        SemanticErrorKind::DuplicateSymbol { ref name, .. } if name == "f"
+    ));
+}
+
+#[test]
+fn reject_duplicate_function_definitions() {
+    let error = analyze_err("int f() { return 1; } int f() { return 2; }");
+
+    assert!(matches!(
+        error.kind,
+        SemanticErrorKind::DuplicateSymbol { ref name, .. } if name == "f"
     ));
 }
 
@@ -653,7 +685,7 @@ fn normalize_unsized_array_params_into_omitted_array_lengths() {
     };
 
     assert_eq!(
-        func.params[0].ty,
+        func.decl.params[0].ty,
         Type::Array {
             element: Box::new(Type::int()),
             length: ArrayLength::Omitted,

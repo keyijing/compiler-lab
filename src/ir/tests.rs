@@ -150,6 +150,23 @@ fn lower_discarded_function_identifier() {
 }
 
 #[test]
+fn lower_calls_to_declared_external_functions() {
+    let ir = lower("int ext(int x); int main() { return ext(7); }");
+
+    assert!(ir.contains("fun @main("));
+    assert!(!ir.contains("fun @ext("));
+    assert!(ir.contains("call @ext(7)"));
+}
+
+#[test]
+fn lower_declared_then_defined_function_once() {
+    let program = lower_program("int f(); int f() { return 1; }");
+
+    assert_eq!(program.functions.len(), 1);
+    assert_eq!(program.functions[0].label, "f");
+}
+
+#[test]
 fn lower_objects_keep_source_names_with_unique_ids() {
     let program = lower_program("int main(int x) { int x = 1; { int x = 2; return x; } }");
     let main = program

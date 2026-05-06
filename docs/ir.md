@@ -113,12 +113,18 @@ For register allocation, `Phi` needs special treatment because it is lowered as 
 
 High-level phases:
 
-1. predeclare functions so recursive calls can resolve
+1. register function declarations and definitions so recursive and external calls can resolve
 2. lower global declarations into global data
 3. lower function parameters into incoming virtual registers and source objects
 4. lower statements and expressions into CFG blocks and RISC-V-shaped instructions
 
 Representative decisions:
+
+Function declarations create callable global bindings but do not produce IR
+function bodies. Definitions reuse the same signature representation and are
+lowered in the function-body phase. This keeps calls to declared-only runtime or
+externally linked functions in the IR as `call @name(...)` without adding a
+`fun @name` body.
 
 1. scalar variables live in `Object` storage and materialize through explicit `Load`
 2. arrays decay to pointer values by materializing object or global addresses

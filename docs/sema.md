@@ -79,25 +79,27 @@ Important semantic node types:
 
 1. `CompUnit` and `CompUnitItem`
 2. `Decl`
-3. `FuncDef`
-4. `Block` and `BlockItem`
-5. `Stmt` and `StmtKind`
-6. `IfStmt`
-7. `WhileStmt`
-8. `Expr` and `ExprKind`
-9. `UnaryExpr`
-10. `BinaryExpr`
-11. `CallExpr`
-12. `IndexExpr`
+3. `FuncDecl`
+4. `FuncDef`
+5. `Block` and `BlockItem`
+6. `Stmt` and `StmtKind`
+7. `IfStmt`
+8. `WhileStmt`
+9. `Expr` and `ExprKind`
+10. `UnaryExpr`
+11. `BinaryExpr`
+12. `CallExpr`
+13. `IndexExpr`
 
 Normalized declaration shape:
 
 1. normalized semantic nodes carry a stable `NodeId` plus source `span`
 2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional normalized initializer
-3. function parameters are also stored as `Vec<Var>` inside `FuncDef`
-4. normalization converts frontend `BType + Declarator` directly into semantic `Type`
-5. empty statements normalize to `StmtKind::Nop`
-6. missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present
+3. function signatures are stored in `FuncDecl`, and `FuncDef` stores `decl: FuncDecl` plus its body
+4. function parameters are stored as `Vec<Var>` inside `FuncDecl`
+5. normalization converts frontend `BType + Declarator` directly into semantic `Type`
+6. empty statements normalize to `StmtKind::Nop`
+7. missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present
 
 ## 5. Semantic Types
 
@@ -184,7 +186,7 @@ File:
 
 Responsibilities:
 
-1. declare functions, variables, constants, and parameters
+1. declare function prototypes, function definitions, variables, constants, and parameters
 2. manage scope entry and exit
 3. resolve identifiers
 4. check expression typing
@@ -231,9 +233,14 @@ For declaration and function type reuse, `Analysis` also exposes:
 
 1. `analysis.resolved_decl_type(decl)`
 2. `analysis.resolved_var_type(var)`
-3. `analysis.resolved_function_type(func)`
+3. `analysis.resolved_function_type(func_decl)`
 
 These read directly from the same `NodeId`-keyed attribute table instead of maintaining separate side caches or wrapper accessors for each node category.
+
+Function declarations may appear before definitions, and a declaration may be
+left without a definition so later linking can resolve the symbol. Repeated
+declarations are accepted when the resolved function type matches. A definition
+must match any earlier declaration, and duplicate definitions are rejected.
 
 ### 7.2 Assignment Model
 

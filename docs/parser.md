@@ -79,17 +79,17 @@ Current error kinds:
 1. `UnexpectedToken { expected, found }`
 2. `UnexpectedEnd { expected }`
 
-The `expected` message uses the parser's diagnostic wording, for example `` `)` `` or `declaration or function definition`.
+The `expected` message uses the parser's diagnostic wording, for example `` `)` `` or `declaration or function`.
 
 ## 4. Supported Grammar Surface
 
 The parser currently handles:
 
-1. Translation units made of top-level declarations and function definitions.
+1. Translation units made of top-level declarations, function declarations, and function definitions.
 2. `const` declarations.
 3. Variable declarations with optional initializers.
 4. Declarators built from identifiers, pointer prefixes, grouping parentheses, and array suffixes.
-5. Function definitions with parameter lists and block bodies.
+5. Function declarations ending in `;`, and function definitions with parameter lists and block bodies.
 6. Block statements.
 7. `if` / `else`.
 8. `while`.

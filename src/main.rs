@@ -8,6 +8,17 @@ use lab::frontend::parser::parse_comp_unit;
 use lab::ir::generate_program_with_analysis;
 use lab::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
 
+const RUNTIME_DECLS: &str = "\
+int getint();
+int getch();
+int getarray(int *values);
+void putint(int value);
+void putch(int value);
+void putarray(int length, int *values);
+void starttime();
+void stoptime();
+";
+
 fn main() {
     let options = match parse_args(env::args().skip(1)) {
         Ok(options) => options,
@@ -76,7 +87,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
 }
 
 fn compile_to_riscv(source: &str) -> Result<String, String> {
-    let tokens = Lexer::tokenize(source).map_err(|error| format!("lex error: {error}"))?;
+    let source = format!("{RUNTIME_DECLS}\n{source}");
+    let tokens = Lexer::tokenize(&source).map_err(|error| format!("lex error: {error}"))?;
     let unit = parse_comp_unit(tokens).map_err(|error| format!("parse error: {error}"))?;
     let ast = normalize_comp_unit(&unit);
     let analysis =

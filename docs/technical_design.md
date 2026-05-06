@@ -41,6 +41,7 @@ Runnable pipeline demos live in:
 
 ```text
 Source
+-> runtime library declarations are prepended by the CLI
 -> Lexer
 -> Vec<Token>
 -> Parser
@@ -55,6 +56,24 @@ Source
 ```
 
 The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree and returns an `Analysis` containing the resolved symbol table plus per-expression attributes.
+
+The CLI compile path prepends declarations for the supported runtime library
+functions before lexing:
+
+```c
+int getint();
+int getch();
+int getarray(int *values);
+void putint(int value);
+void putch(int value);
+void putarray(int length, int *values);
+void starttime();
+void stoptime();
+```
+
+These declarations are parsed and analyzed like user-written function
+declarations. If no definition appears in the input, IR generation treats calls
+to them as external symbols for the linker to resolve.
 
 ## 3. Source Layout
 

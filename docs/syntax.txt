@@ -1,4 +1,4 @@
-CompUnit      ::= (Decl | FuncDef) [CompUnit];
+CompUnit      ::= (Decl | FuncDecl | FuncDef) [CompUnit];
 
 Decl          ::= ConstDecl | VarDecl;
 ConstDecl     ::= "const" BType ConstDef {"," ConstDef} ";";
@@ -13,7 +13,9 @@ ArrayDeclarator ::= PrimaryDeclarator {"[" [Exp] "]"};
 PrimaryDeclarator ::= IDENT | "(" Declarator ")";
 InitVal       ::= Exp;
 
-FuncDef       ::= FuncType IDENT "(" [FuncFParams] ")" Block;
+FuncDecl      ::= FuncHeader ";";
+FuncDef       ::= FuncHeader Block;
+FuncHeader    ::= FuncType IDENT "(" [FuncFParams] ")";
 FuncType      ::= "void" | "int" | "bool";
 FuncFParams   ::= FuncFParam {"," FuncFParam};
 FuncFParam    ::= BType Declarator;
