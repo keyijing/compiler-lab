@@ -59,10 +59,11 @@ The CLI accepts one output mode flag:
 
 ```text
 compiler -riscv <input-file> [-o <output-file>]
+compiler -perf <input-file> [-o <output-file>]
 compiler -ir <input-file> [-o <output-file>]
 ```
 
-`-riscv` emits RISC-V assembly text. `-ir` emits the human-readable repository IR. If `-o` is omitted, the selected output is written to stdout.
+`-riscv` emits RISC-V assembly text. `-perf` currently emits the same RISC-V assembly text as `-riscv`, but is reserved for optimization-enabled code generation. `-ir` emits the human-readable repository IR. If `-o` is omitted, the selected output is written to stdout.
 
 The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree and returns an `Analysis` containing the resolved symbol table plus per-expression attributes.
 

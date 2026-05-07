@@ -1,6 +1,5 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
 use std::path::PathBuf;
 
 use lab::backend::generate_riscv_text;
@@ -25,7 +24,7 @@ fn main() {
         Ok(options) => options,
         Err(error) => {
             eprintln!("{error}");
-            eprintln!("usage: compiler (-riscv|-ir) <input-file> [-o <output-file>]");
+            eprintln!("usage: compiler (-riscv|-perf|-ir) <input-file> [-o <output-file>]");
             std::process::exit(2);
         }
     };
@@ -54,10 +53,7 @@ fn main() {
             }
         }
         None => {
-            if let Err(error) = io::stdout().write_all(output.as_bytes()) {
-                eprintln!("failed to write stdout: {error}");
-                std::process::exit(1);
-            }
+            print!("{output}");
         }
     }
 }
@@ -65,6 +61,7 @@ fn main() {
 #[derive(Clone, Copy)]
 enum OutputKind {
     Riscv,
+    Perf,
     Ir,
 }
 
@@ -77,9 +74,10 @@ struct Options {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let kind = match args.next().as_deref() {
         Some("-riscv") => OutputKind::Riscv,
+        Some("-perf") => OutputKind::Perf,
         Some("-ir") => OutputKind::Ir,
-        Some(arg) => return Err(format!("expected -riscv or -ir, found {arg}")),
-        None => return Err("missing -riscv or -ir flag".to_string()),
+        Some(arg) => return Err(format!("expected -riscv, -perf, or -ir, found {arg}")),
+        None => return Err("missing -riscv, -perf, or -ir flag".to_string()),
     };
 
     let input = args
@@ -118,7 +116,7 @@ fn compile(source: &str, kind: OutputKind) -> Result<String, String> {
     let program = generate_program_with_analysis(&ast, analysis)
         .map_err(|error| format!("ir error: {error}"))?;
     match kind {
-        OutputKind::Riscv => {
+        OutputKind::Riscv | OutputKind::Perf => {
             generate_riscv_text(&program).map_err(|error| format!("backend error: {error}"))
         }
         OutputKind::Ir => {
