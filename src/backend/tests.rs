@@ -329,7 +329,7 @@ fn emitter_preserves_store_source_when_pointer_offset_needs_scratch() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains("li t0, 7\n  mv t1, a0\n  li t2, 4096\n  add t1, t1, t2\n  sw t0, 0(t1)"));
+    assert!(asm.contains("li t0, 7\n  li t2, 4096\n  add t1, a0, t2\n  sw t0, 0(t1)"));
     assert!(!asm.contains("li t0, 4096\n  add t1, t1, t0\n  sw t0, 0(t1)"));
 }
 

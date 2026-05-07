@@ -5,8 +5,8 @@ use crate::backend::error::BackendError;
 use crate::backend::frame::{FrameInfo, layout_frame};
 use crate::backend::regalloc::{AllocatedProgram, FunctionAllocation, RegLocation};
 use crate::ir::{
-    Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Mem, Operand, Program,
-    Section, VirtualReg,
+    Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Operand, Program, Section,
+    VirtualReg,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -124,7 +124,7 @@ impl FunctionEmitter<'_> {
             emit_add_imm(&mut prologue, Reg::Sp, Reg::Sp, -self.frame.size);
         }
         if let Some(slot) = self.frame.ra_slot {
-            emit_store_stack(&mut prologue, Reg::Ra, slot.offset);
+            self.store_stack(&mut prologue, Reg::Ra, slot.offset)?;
         }
         for reg in &self.allocation.used_callee_saved {
             let slot = self
@@ -133,18 +133,18 @@ impl FunctionEmitter<'_> {
                 .get(reg)
                 .copied()
                 .ok_or_else(|| BackendError::lowering("missing saved-register stack slot"))?;
-            emit_store_stack(&mut prologue, *reg, slot.offset);
+            self.store_stack(&mut prologue, *reg, slot.offset)?;
         }
         for (index, param) in self.function.params.iter().copied().enumerate() {
             if index < ARG_REGS.len() {
                 self.store_vreg(&mut prologue, ARG_REGS[index], param)?;
             } else {
                 let dst = self.select_reg_for_vreg(param)?;
-                emit_load_stack(
+                self.load_stack(
                     &mut prologue,
                     dst,
                     self.frame.size + ((index - ARG_REGS.len()) as i32) * 4,
-                );
+                )?;
                 self.store_vreg(&mut prologue, dst, param)?;
             }
         }
@@ -160,10 +160,10 @@ impl FunctionEmitter<'_> {
                 .get(reg)
                 .copied()
                 .ok_or_else(|| BackendError::lowering("missing saved-register stack slot"))?;
-            emit_load_stack(&mut epilogue, *reg, slot.offset);
+            self.load_stack(&mut epilogue, *reg, slot.offset)?;
         }
         if let Some(slot) = self.frame.ra_slot {
-            emit_load_stack(&mut epilogue, Reg::Ra, slot.offset);
+            self.load_stack(&mut epilogue, Reg::Ra, slot.offset)?;
         }
         if self.frame.size != 0 {
             emit_add_imm(&mut epilogue, Reg::Sp, Reg::Sp, self.frame.size);
@@ -199,45 +199,12 @@ impl FunctionEmitter<'_> {
                         imm: *value,
                     }),
                     LoadSource::Address(address) => {
-                        match address {
-                            Address::Mem(mem) => {
-                                if let RegLocation::Phys(base) =
-                                    self.allocation.location(mem.base)?
-                                    && fits_i12(mem.offset)
-                                {
-                                    out.push(AsmInst::Lw {
-                                        rd: dst_reg,
-                                        offset: mem.offset,
-                                        base,
-                                    });
-                                } else {
-                                    self.load_mem_addr(out, mem, dst_reg, ScratchRegs::none())?;
-                                    out.push(AsmInst::Lw {
-                                        rd: dst_reg,
-                                        offset: 0,
-                                        base: dst_reg,
-                                    });
-                                }
-                            }
-                            Address::Object(object) => {
-                                let slot =
-                                    self.frame.object_slots.get(object).copied().ok_or_else(
-                                        || BackendError::lowering("missing stack object slot"),
-                                    )?;
-                                emit_load_stack(out, dst_reg, slot.offset);
-                            }
-                            Address::Global(label) => {
-                                out.push(AsmInst::La {
-                                    rd: dst_reg,
-                                    label: label.clone(),
-                                });
-                                out.push(AsmInst::Lw {
-                                    rd: dst_reg,
-                                    offset: 0,
-                                    base: dst_reg,
-                                });
-                            }
-                        }
+                        let addr = self.lower_address(out, address, &[])?;
+                        out.push(AsmInst::Lw {
+                            rd: dst_reg,
+                            offset: addr.imm,
+                            base: addr.base,
+                        });
                     }
                     LoadSource::Label(label) => out.push(AsmInst::La {
                         rd: dst_reg,
@@ -260,55 +227,14 @@ impl FunctionEmitter<'_> {
             Inst::Store { dst, src } => {
                 let src_reg = self.select_reg_for_operand(src, None)?;
                 self.load_operand(out, src, src_reg)?;
-                match dst {
-                    Address::Mem(mem) => {
-                        if let RegLocation::Phys(base) = self.allocation.location(mem.base)?
-                            && fits_i12(mem.offset)
-                        {
-                            out.push(AsmInst::Sw {
-                                rs: src_reg,
-                                offset: mem.offset,
-                                base,
-                            });
-                            return Ok(());
-                        }
-                        let preserved = [src_reg];
-                        let scratch = ScratchRegs::preserving(&preserved);
-                        let addr = scratch.choose(&[]);
-                        self.load_mem_addr(out, mem, addr, scratch)?;
-                        out.push(AsmInst::Sw {
-                            rs: src_reg,
-                            offset: 0,
-                            base: addr,
-                        });
-                        Ok(())
-                    }
-                    Address::Object(object) => {
-                        let slot = self
-                            .frame
-                            .object_slots
-                            .get(object)
-                            .copied()
-                            .ok_or_else(|| BackendError::lowering("missing stack object slot"))?;
-                        emit_store_stack(out, src_reg, slot.offset);
-                        Ok(())
-                    }
-                    Address::Global(label) => {
-                        let preserved = [src_reg];
-                        let scratch = ScratchRegs::preserving(&preserved);
-                        let addr = scratch.choose(&[]);
-                        out.push(AsmInst::La {
-                            rd: addr,
-                            label: label.clone(),
-                        });
-                        out.push(AsmInst::Sw {
-                            rs: src_reg,
-                            offset: 0,
-                            base: addr,
-                        });
-                        Ok(())
-                    }
-                }
+                let preserved = [src_reg];
+                let addr = self.lower_address(out, dst, &preserved)?;
+                out.push(AsmInst::Sw {
+                    rs: src_reg,
+                    offset: addr.imm,
+                    base: addr.base,
+                });
+                Ok(())
             }
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
             Inst::Branch {
@@ -354,7 +280,7 @@ impl FunctionEmitter<'_> {
                 for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
                     let arg_reg = self.select_reg_for_operand(arg, None)?;
                     self.load_operand(out, arg, arg_reg)?;
-                    emit_store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4);
+                    self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4)?;
                 }
                 out.push(AsmInst::Call {
                     label: callee.clone(),
@@ -409,16 +335,16 @@ impl FunctionEmitter<'_> {
         let lhs_reg = match lhs {
             Operand::Reg(reg) => match self.allocation.location(*reg)? {
                 RegLocation::Phys(reg) => reg,
-                RegLocation::Spill => ScratchRegs::none().choose(&[dst_reg]),
+                RegLocation::Spill => choose_scratch(&[dst_reg]),
             },
-            Operand::Imm(_) => ScratchRegs::none().choose(&[dst_reg]),
+            Operand::Imm(_) => choose_scratch(&[dst_reg]),
         };
         let rhs_reg = match rhs {
             Operand::Reg(reg) => match self.allocation.location(*reg)? {
                 RegLocation::Phys(reg) => reg,
-                RegLocation::Spill => ScratchRegs::none().choose(&[dst_reg, lhs_reg]),
+                RegLocation::Spill => choose_scratch(&[dst_reg, lhs_reg]),
             },
-            Operand::Imm(_) => ScratchRegs::none().choose(&[dst_reg, lhs_reg]),
+            Operand::Imm(_) => choose_scratch(&[dst_reg, lhs_reg]),
         };
 
         self.load_operand(out, lhs, lhs_reg)?;
@@ -445,7 +371,7 @@ impl FunctionEmitter<'_> {
                     let slot = self.frame.reg_slots.get(reg).copied().ok_or_else(|| {
                         BackendError::lowering(format!("missing spill slot for `{reg}`"))
                     })?;
-                    emit_load_stack_with_scratch(out, dst, slot.offset, ScratchRegs::none());
+                    self.load_stack(out, dst, slot.offset)?;
                     Ok(dst)
                 }
             },
@@ -467,49 +393,135 @@ impl FunctionEmitter<'_> {
         match operand {
             Operand::Reg(reg) => match self.allocation.location(*reg)? {
                 RegLocation::Phys(reg) => Ok(reg),
-                RegLocation::Spill => {
-                    Ok(preferred.unwrap_or_else(|| ScratchRegs::none().choose(&[])))
-                }
+                RegLocation::Spill => Ok(preferred.unwrap_or_else(|| choose_scratch(&[]))),
             },
-            Operand::Imm(_) => Ok(preferred.unwrap_or_else(|| ScratchRegs::none().choose(&[]))),
+            Operand::Imm(_) => Ok(preferred.unwrap_or_else(|| choose_scratch(&[]))),
         }
     }
 
     fn select_reg_for_vreg(&self, reg: VirtualReg) -> Result<Reg, BackendError> {
         match self.allocation.location(reg)? {
             RegLocation::Phys(reg) => Ok(reg),
-            RegLocation::Spill => Ok(ScratchRegs::none().choose(&[])),
+            RegLocation::Spill => Ok(choose_scratch(&[])),
         }
     }
 
-    fn load_mem_addr(
+    fn lower_address(
         &self,
         out: &mut Vec<AsmInst>,
-        mem: &Mem,
-        dst: Reg,
-        scratch: ScratchRegs<'_>,
-    ) -> Result<(), BackendError> {
-        match self.allocation.location(mem.base)? {
-            RegLocation::Phys(src) => {
-                if src != dst {
-                    out.push(AsmInst::Mv { rd: dst, rs: src });
+        address: &Address,
+        preserved: &[Reg],
+    ) -> Result<AddressOperand, BackendError> {
+        let addr = match address {
+            Address::Mem(mem) => match self.allocation.location(mem.base)? {
+                RegLocation::Phys(base) => AddressOperand {
+                    imm: mem.offset,
+                    base,
+                },
+                RegLocation::Spill => {
+                    let slot = self
+                        .frame
+                        .reg_slots
+                        .get(&mem.base)
+                        .copied()
+                        .ok_or_else(|| {
+                            BackendError::lowering(format!("missing spill slot for `{}`", mem.base))
+                        })?;
+                    let offset = slot
+                        .offset
+                        .checked_add(mem.offset)
+                        .ok_or_else(|| BackendError::lowering("stack address offset overflow"))?;
+                    AddressOperand {
+                        imm: offset,
+                        base: Reg::Sp,
+                    }
                 }
-            }
-            RegLocation::Spill => {
+            },
+            Address::Object(object) => {
                 let slot = self
                     .frame
-                    .reg_slots
-                    .get(&mem.base)
+                    .object_slots
+                    .get(object)
                     .copied()
-                    .ok_or_else(|| {
-                        BackendError::lowering(format!("missing spill slot for `{}`", mem.base))
-                    })?;
-                emit_load_stack_with_scratch(out, dst, slot.offset, scratch);
+                    .ok_or_else(|| BackendError::lowering("missing stack object slot"))?;
+                AddressOperand {
+                    imm: slot.offset,
+                    base: Reg::Sp,
+                }
+            }
+            Address::Global(label) => {
+                let addr = choose_scratch(preserved);
+                out.push(AsmInst::La {
+                    rd: addr,
+                    label: label.clone(),
+                });
+                AddressOperand { imm: 0, base: addr }
+            }
+        };
+        Ok(self.ensure_imm_i12(out, addr, preserved))
+    }
+
+    fn ensure_imm_i12(
+        &self,
+        out: &mut Vec<AsmInst>,
+        addr: AddressOperand,
+        preserved: &[Reg],
+    ) -> AddressOperand {
+        if fits_i12(addr.imm) {
+            addr
+        } else {
+            let base = addr.base;
+            let materialized = choose_scratch(preserved);
+            let mut avoid = preserved.to_vec();
+            avoid.extend([materialized, base]);
+            let imm = choose_scratch(&avoid);
+            out.push(AsmInst::Li {
+                rd: imm,
+                imm: addr.imm,
+            });
+            out.push(AsmInst::Add {
+                rd: materialized,
+                rs1: base,
+                rs2: imm,
+            });
+            AddressOperand {
+                imm: 0,
+                base: materialized,
             }
         }
-        if mem.offset != 0 {
-            emit_add_imm_with_scratch(out, dst, dst, mem.offset, scratch);
-        }
+    }
+
+    fn load_stack(&self, out: &mut Vec<AsmInst>, rd: Reg, offset: i32) -> Result<(), BackendError> {
+        let addr = AddressOperand {
+            imm: offset,
+            base: Reg::Sp,
+        };
+        let addr = self.ensure_imm_i12(out, addr, &[]);
+        out.push(AsmInst::Lw {
+            rd,
+            offset: addr.imm,
+            base: addr.base,
+        });
+        Ok(())
+    }
+
+    fn store_stack(
+        &self,
+        out: &mut Vec<AsmInst>,
+        rs: Reg,
+        offset: i32,
+    ) -> Result<(), BackendError> {
+        let preserved = [rs];
+        let addr = AddressOperand {
+            imm: offset,
+            base: Reg::Sp,
+        };
+        let addr = self.ensure_imm_i12(out, addr, &preserved);
+        out.push(AsmInst::Sw {
+            rs,
+            offset: addr.imm,
+            base: addr.base,
+        });
         Ok(())
     }
 
@@ -530,11 +542,17 @@ impl FunctionEmitter<'_> {
                 let slot = self.frame.reg_slots.get(&vreg).copied().ok_or_else(|| {
                     BackendError::lowering(format!("missing spill slot for `{vreg}`"))
                 })?;
-                emit_store_stack(out, src, slot.offset);
+                self.store_stack(out, src, slot.offset)?;
                 Ok(())
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct AddressOperand {
+    imm: i32,
+    base: Reg,
 }
 
 fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Reg) {
@@ -648,20 +666,10 @@ fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Re
 }
 
 fn emit_add_imm(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32) {
-    emit_add_imm_with_scratch(out, rd, rs, imm, ScratchRegs::none());
-}
-
-fn emit_add_imm_with_scratch(
-    out: &mut Vec<AsmInst>,
-    rd: Reg,
-    rs: Reg,
-    imm: i32,
-    scratch: ScratchRegs<'_>,
-) {
     if fits_i12(imm) {
         out.push(AsmInst::Addi { rd, rs, imm });
     } else {
-        let addr = scratch.choose(&[rd, rs]);
+        let addr = choose_scratch(&[rs]);
         out.push(AsmInst::Li { rd: addr, imm });
         out.push(AsmInst::Add {
             rd,
@@ -671,73 +679,11 @@ fn emit_add_imm_with_scratch(
     }
 }
 
-fn emit_load_stack(out: &mut Vec<AsmInst>, rd: Reg, offset: i32) {
-    emit_load_stack_with_scratch(out, rd, offset, ScratchRegs::none());
-}
-
-fn emit_load_stack_with_scratch(
-    out: &mut Vec<AsmInst>,
-    rd: Reg,
-    offset: i32,
-    scratch: ScratchRegs<'_>,
-) {
-    if fits_i12(offset) {
-        out.push(AsmInst::Lw {
-            rd,
-            offset,
-            base: Reg::Sp,
-        });
-    } else {
-        let addr = scratch.choose(&[rd]);
-        emit_add_imm_with_scratch(out, addr, Reg::Sp, offset, scratch);
-        out.push(AsmInst::Lw {
-            rd,
-            offset: 0,
-            base: addr,
-        });
-    }
-}
-
-fn emit_store_stack(out: &mut Vec<AsmInst>, rs: Reg, offset: i32) {
-    if fits_i12(offset) {
-        out.push(AsmInst::Sw {
-            rs,
-            offset,
-            base: Reg::Sp,
-        });
-    } else {
-        let preserved = [rs];
-        let scratch = ScratchRegs::preserving(&preserved);
-        let addr = scratch.choose(&[]);
-        emit_add_imm_with_scratch(out, addr, Reg::Sp, offset, scratch);
-        out.push(AsmInst::Sw {
-            rs,
-            offset: 0,
-            base: addr,
-        });
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ScratchRegs<'a> {
-    preserved: &'a [Reg],
-}
-
-impl ScratchRegs<'_> {
-    fn none() -> Self {
-        Self { preserved: &[] }
-    }
-
-    fn preserving(preserved: &[Reg]) -> ScratchRegs<'_> {
-        ScratchRegs { preserved }
-    }
-
-    fn choose(self, blocked: &[Reg]) -> Reg {
-        [Reg::T0, Reg::T1, Reg::T2]
-            .into_iter()
-            .find(|reg| !blocked.contains(reg) && !self.preserved.contains(reg))
-            .expect("at least one temporary register must be available")
-    }
+fn choose_scratch(avoid: &[Reg]) -> Reg {
+    [Reg::T0, Reg::T1, Reg::T2]
+        .into_iter()
+        .find(|reg| !avoid.contains(reg))
+        .expect("at least one temporary register must be available")
 }
 
 fn fits_i12(value: i32) -> bool {

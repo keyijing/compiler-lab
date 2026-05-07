@@ -82,7 +82,7 @@ The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t
 2. `CALLEE_SAVED_REGS`: `s0-s11`, used to collect `FunctionAllocation::used_callee_saved`
 3. `ALLOCATABLE_REGS`: `a0-a7`, `t3-t6`, and `s0-s11`, used as the greedy coloring candidates
 
-Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot through scratch registers when emitting concrete instructions.
+Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot with `sp`-relative addressing when the offset fits, using scratch registers only when the concrete instruction requires materializing an address or value.
 
 ## 5. Frame Layout
 
@@ -110,6 +110,8 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 5. calls marshal arguments into `a0-a7` or the outgoing argument area
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
 
+Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
+
 Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 
 1. materializing immediate operands
@@ -119,7 +121,7 @@ Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 5. materializing global addresses for stores when the source value must be preserved
 6. temporary values needed by call argument moves, stack arguments, and phi-edge copies
 
-Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. Scratch selection therefore only needs to avoid other scratch registers currently in use, plus any explicitly preserved scratch/source register in a nested helper sequence. For example, storing a value while materializing a large stack offset carries a `ScratchRegs` scope that prevents the address helper from reusing and clobbering the value register being stored.
+Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. Scratch selection therefore only needs to avoid other scratch registers currently in use, plus any explicitly preserved scratch/source registers passed to an address helper. For example, storing a value while materializing a large stack offset passes the value register as preserved so the address helper cannot reuse and clobber it.
 
 The emitter still makes local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
