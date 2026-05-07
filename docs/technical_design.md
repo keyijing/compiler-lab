@@ -172,10 +172,11 @@ Important frontend AST types:
 6. `BType`
 7. `BTypeKind`
 8. `Declarator`
+9. `InitVal`
 
 `BType` is syntax-level type information only. It is separate from semantic `Type`.
 
-`Declarator` stores an `Ident` plus a flat `Vec<DeclaratorOp>` so pointer prefixes and array suffixes can be preserved without building a recursive syntax tree. Array dimensions stay syntax-level expressions, and omitted lengths are carried forward until semantic checking decides whether they are valid.
+`Declarator` stores an `Ident` plus a flat `Vec<DeclaratorOp>` so pointer prefixes and array suffixes can be preserved without building a recursive syntax tree. Array dimensions stay syntax-level expressions, and omitted lengths are carried forward until semantic checking decides whether they are valid. `InitVal` stores declaration initializer syntax as either an expression or a braced initializer list.
 
 ## 5. Semantic Analysis
 

@@ -3,15 +3,14 @@ CompUnit      ::= (Decl | FuncDecl | FuncDef) [CompUnit];
 Decl          ::= ConstDecl | VarDecl;
 ConstDecl     ::= "const" BType ConstDef {"," ConstDef} ";";
 BType         ::= "int" | "bool";
-ConstDef      ::= Declarator "=" ConstInitVal;
-ConstInitVal  ::= ConstExp;
+ConstDef      ::= Declarator "=" InitVal;
 VarDecl       ::= BType VarDef {"," VarDef} ";";
 VarDef        ::= Declarator ["=" InitVal];
 Declarator    ::= PointerDeclarator;
 PointerDeclarator ::= "*" PointerDeclarator | ArrayDeclarator;
 ArrayDeclarator ::= PrimaryDeclarator {"[" [Exp] "]"};
 PrimaryDeclarator ::= IDENT | "(" Declarator ")";
-InitVal       ::= Exp;
+InitVal       ::= Exp | "{" [InitVal {"," InitVal} [","]] "}";
 
 FuncDecl      ::= FuncHeader ";";
 FuncDef       ::= FuncHeader Block;

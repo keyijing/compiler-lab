@@ -85,7 +85,7 @@ pub struct ConstDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConstDef {
     pub declarator: Declarator,
-    pub init: Expr,
+    pub init: InitVal,
     pub span: Span,
 }
 
@@ -99,8 +99,23 @@ pub struct VarDecl {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VarDef {
     pub declarator: Declarator,
-    pub init: Option<Expr>,
+    pub init: Option<InitVal>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum InitVal {
+    Expr(Expr),
+    List { items: Vec<InitVal>, span: Span },
+}
+
+impl InitVal {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Expr(expr) => expr.span,
+            Self::List { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -435,7 +450,7 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
         self.line(indent, "ConstDef")?;
         self.declarator(&def.declarator, indent + 1)?;
         self.line(indent + 1, "Init")?;
-        self.expr(&def.init, indent + 2)
+        self.init_val(&def.init, indent + 2)
     }
 
     fn var_decl(&mut self, decl: &VarDecl, indent: usize) -> fmt::Result {
@@ -451,9 +466,22 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
         self.declarator(&def.declarator, indent + 1)?;
         if let Some(init) = &def.init {
             self.line(indent + 1, "Init")?;
-            self.expr(init, indent + 2)?;
+            self.init_val(init, indent + 2)?;
         }
         Ok(())
+    }
+
+    fn init_val(&mut self, init: &InitVal, indent: usize) -> fmt::Result {
+        match init {
+            InitVal::Expr(expr) => self.expr(expr, indent),
+            InitVal::List { items, .. } => {
+                self.line(indent, "InitList")?;
+                for item in items {
+                    self.init_val(item, indent + 1)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn declarator(&mut self, declarator: &Declarator, indent: usize) -> fmt::Result {

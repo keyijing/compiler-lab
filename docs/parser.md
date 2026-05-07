@@ -87,7 +87,7 @@ The parser currently handles:
 
 1. Translation units made of top-level declarations, function declarations, and function definitions.
 2. `const` declarations.
-3. Variable declarations with optional initializers.
+3. Variable declarations with optional expression or braced-list initializers.
 4. Declarators built from identifiers, pointer prefixes, grouping parentheses, and array suffixes.
 5. Function declarations ending in `;`, and function definitions with parameter lists and block bodies.
 6. Block statements.
@@ -105,6 +105,7 @@ Declarator behavior:
 4. Array dimensions stay syntax-level expressions in the frontend AST, and `[]` is represented as `length: None`.
 5. Multi-dimensional arrays are parsed outermost-first, so `matrix[a][b]` stores `a` before `b` in `ops`.
 6. The parser accepts omitted array lengths uniformly; later semantic checking decides whether a given `[]` is valid in context.
+7. `ConstDef` and `VarDef` initializers use `InitVal`, which stores either an expression or a nested braced initializer list.
 
 ## 5. Expression Parsing
 
@@ -137,7 +138,7 @@ Precedence overview, from lowest to highest:
 
 Special handling for comma-delimited subexpressions:
 
-1. Declaration initializers and call arguments parse with minimum precedence equal to `=` precedence.
+1. Expression declaration initializers and call arguments parse with minimum precedence equal to `=` precedence.
 2. This keeps assignment expressions inside the subexpression.
 3. This leaves outer delimiter commas to the owning parser.
 

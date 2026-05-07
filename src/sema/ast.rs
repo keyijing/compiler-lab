@@ -36,7 +36,7 @@ impl CompUnitItem {
 pub struct Decl {
     pub id: NodeId,
     pub var: Var,
-    pub init: Option<Expr>,
+    pub init: Option<InitVal>,
     pub span: Span,
 }
 
@@ -170,6 +170,21 @@ pub struct IndexExpr {
     pub index: Box<Expr>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitVal {
+    Expr(Expr),
+    List { items: Vec<InitVal>, span: Span },
+}
+
+impl InitVal {
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Expr(expr) => expr.span,
+            Self::List { span, .. } => *span,
+        }
+    }
+}
+
 impl fmt::Display for CompUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut printer = AstPrinter::new(f);
@@ -232,7 +247,7 @@ impl Normalizer {
                 .map(|def| Decl {
                     id: self.alloc_id(),
                     var: self.normalize_var(decl.btype, &def.declarator, true),
-                    init: Some(self.normalize_expr(&def.init)),
+                    init: Some(self.normalize_init_val(&def.init)),
                     span: def.span,
                 })
                 .collect(),
@@ -242,7 +257,7 @@ impl Normalizer {
                 .map(|def| Decl {
                     id: self.alloc_id(),
                     var: self.normalize_var(decl.btype, &def.declarator, false),
-                    init: def.init.as_ref().map(|expr| self.normalize_expr(expr)),
+                    init: def.init.as_ref().map(|init| self.normalize_init_val(init)),
                     span: def.span,
                 })
                 .collect(),
@@ -421,6 +436,19 @@ impl Normalizer {
             span: expr.span,
         }
     }
+
+    fn normalize_init_val(&mut self, init: &syntax::InitVal) -> InitVal {
+        match init {
+            syntax::InitVal::Expr(expr) => InitVal::Expr(self.normalize_expr(expr)),
+            syntax::InitVal::List { items, span } => InitVal::List {
+                items: items
+                    .iter()
+                    .map(|item| self.normalize_init_val(item))
+                    .collect(),
+                span: *span,
+            },
+        }
+    }
 }
 
 struct AstPrinter<'a, 'b> {
@@ -462,9 +490,22 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
         )?;
         if let Some(init) = &decl.init {
             self.line(indent + 1, "Init")?;
-            self.expr(init, indent + 2)?;
+            self.init_val(init, indent + 2)?;
         }
         Ok(())
+    }
+
+    fn init_val(&mut self, init: &InitVal, indent: usize) -> fmt::Result {
+        match init {
+            InitVal::Expr(expr) => self.expr(expr, indent),
+            InitVal::List { items, .. } => {
+                self.line(indent, "InitList")?;
+                for item in items {
+                    self.init_val(item, indent + 1)?;
+                }
+                Ok(())
+            }
+        }
     }
 
     fn func_def(&mut self, func: &FuncDef, indent: usize) -> fmt::Result {

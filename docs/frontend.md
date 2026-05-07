@@ -143,14 +143,20 @@ Important nodes:
 1. `CompUnit` and `CompUnitItem`
 2. `Decl`, `ConstDecl`, `VarDecl`, `ConstDef`, and `VarDef`
 3. `Declarator` and `DeclaratorOp`
-4. `FuncDef` and `FuncParam`
-5. `Block`, `BlockItem`, and `Stmt`
-6. `Expr`, `UnaryOp`, and `BinaryOp`
+4. `InitVal`
+5. `FuncDef` and `FuncParam`
+6. `Block`, `BlockItem`, and `Stmt`
+7. `Expr`, `UnaryOp`, and `BinaryOp`
 
 Declarators keep pointer prefixes and array suffixes in a flat
 `Vec<DeclaratorOp>`. Array lengths remain syntax expressions, and an omitted
 length is represented as `None`; semantic analysis later decides which omitted
 lengths are valid and which array lengths are constant.
+
+Declaration initializers are represented as `InitVal`, either a single
+expression or a braced initializer list. The frontend accepts the syntactic
+shape uniformly; semantic analysis decides which target types may use braced
+lists.
 
 The AST implements `Display` as a simple tree printer with two-space
 indentation. This is mainly for tests and examples, not for source

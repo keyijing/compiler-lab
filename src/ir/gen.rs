@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::sema::{
     Analysis, ArrayLength, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr,
-    ExprKind, FuncDecl, FuncDef, FunctionType, Stmt, StmtKind, Type, Var,
+    ExprKind, FuncDecl, FuncDef, FunctionType, InitVal, Stmt, StmtKind, Type, Var,
 };
 
 pub fn generate_program_with_analysis(
@@ -154,14 +154,9 @@ impl IrGenerator {
         let ty = self.resolved_decl_type(decl)?;
         let label = decl.var.name.clone();
         let (section, data) = if let Some(init) = decl.init.as_ref() {
-            if !ty.is_scalar() {
-                return Err(IrError::lowering(
-                    "only scalar global initializers are supported",
-                    Some(init.span),
-                ));
-            }
-            let value = self.const_expr_value(init, "global initializer")?;
-            (Section::Data, vec![Data::Word(to_i32(value, init.span)?)])
+            let mut data = Vec::new();
+            self.lower_global_initializer(&ty, init, &mut data)?;
+            (Section::Data, data)
         } else {
             (Section::Bss, vec![Data::Zero(size_of_type(&ty)?)])
         };
@@ -334,13 +329,17 @@ impl IrGenerator {
         let ty = self.resolved_decl_type(decl)?;
         let slot = self.new_source_object(&decl.var.name, size_of_type(&ty)?);
 
-        if let Some(init_expr) = decl.init.as_ref() {
-            let place = Place::Object(slot.clone());
-            let init = self.lower_value(init_expr)?;
-            self.emit_inst(Inst::Store {
-                dst: self.address_from_place(&place),
-                src: init.operand,
-            })?;
+        if let Some(init) = decl.init.as_ref() {
+            if matches!(ty, Type::Array { .. }) {
+                let base = self.place_addr_reg(&Place::Object(slot.clone()))?;
+                self.lower_local_initializer(&ty, init, base, 0)?;
+            } else {
+                let value = self.lower_scalar_initializer(init)?;
+                self.emit_inst(Inst::Store {
+                    dst: self.address_from_place(&Place::Object(slot.clone())),
+                    src: value.operand,
+                })?;
+            }
         }
 
         self.bind_local(
@@ -353,6 +352,199 @@ impl IrGenerator {
             },
         );
         Ok(())
+    }
+
+    fn lower_global_initializer(
+        &self,
+        ty: &Type,
+        init: &InitVal,
+        data: &mut Vec<Data>,
+    ) -> Result<(), IrError> {
+        match ty {
+            Type::Array { element, length } => {
+                let InitVal::List { items, .. } = init else {
+                    return Err(IrError::lowering(
+                        "array initializer must use braces",
+                        Some(init.span()),
+                    ));
+                };
+                let length = array_len_usize(length, init.span())?;
+                let mut index = 0;
+                for _ in 0..length {
+                    if index >= items.len() {
+                        push_zero_data(data, size_of_type(element)?);
+                    } else {
+                        self.lower_global_initializer_from_items(element, items, &mut index, data)?;
+                    }
+                }
+                Ok(())
+            }
+            Type::Function(_) => Err(IrError::lowering(
+                "function cannot be initialized",
+                Some(init.span()),
+            )),
+            _ => {
+                let expr = scalar_initializer_expr(init)?;
+                let value = self.const_expr_value(expr, "global initializer")?;
+                data.push(Data::Word(to_i32(value, expr.span)?));
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_global_initializer_from_items(
+        &self,
+        ty: &Type,
+        items: &[InitVal],
+        index: &mut usize,
+        data: &mut Vec<Data>,
+    ) -> Result<(), IrError> {
+        match ty {
+            Type::Array { element, length } => {
+                if matches!(items[*index], InitVal::List { .. }) {
+                    self.lower_global_initializer(ty, &items[*index], data)?;
+                    *index += 1;
+                    return Ok(());
+                }
+                let length = array_len_usize(length, items[*index].span())?;
+                for _ in 0..length {
+                    if *index >= items.len() {
+                        push_zero_data(data, size_of_type(element)?);
+                    } else {
+                        self.lower_global_initializer_from_items(element, items, index, data)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                self.lower_global_initializer(ty, &items[*index], data)?;
+                *index += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn lower_local_initializer(
+        &mut self,
+        ty: &Type,
+        init: &InitVal,
+        base: VirtualReg,
+        offset: i32,
+    ) -> Result<(), IrError> {
+        match ty {
+            Type::Array { element, length } => {
+                let InitVal::List { items, .. } = init else {
+                    return Err(IrError::lowering(
+                        "array initializer must use braces",
+                        Some(init.span()),
+                    ));
+                };
+                let length = array_len_usize(length, init.span())?;
+                let element_size = size_of_type(element)?;
+                let mut index = 0;
+                for element_index in 0..length {
+                    let element_offset = add_offset(offset, element_index, element_size)?;
+                    if index >= items.len() {
+                        self.zero_local_initializer(element, base, element_offset)?;
+                    } else {
+                        self.lower_local_initializer_from_items(
+                            element,
+                            items,
+                            &mut index,
+                            base,
+                            element_offset,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Type::Function(_) => Err(IrError::lowering(
+                "function cannot be initialized",
+                Some(init.span()),
+            )),
+            _ => {
+                let value = self.lower_scalar_initializer(init)?;
+                self.emit_inst(Inst::Store {
+                    dst: Address::Mem(Mem { base, offset }),
+                    src: value.operand,
+                })
+            }
+        }
+    }
+
+    fn lower_local_initializer_from_items(
+        &mut self,
+        ty: &Type,
+        items: &[InitVal],
+        index: &mut usize,
+        base: VirtualReg,
+        offset: i32,
+    ) -> Result<(), IrError> {
+        match ty {
+            Type::Array { element, length } => {
+                if matches!(items[*index], InitVal::List { .. }) {
+                    self.lower_local_initializer(ty, &items[*index], base, offset)?;
+                    *index += 1;
+                    return Ok(());
+                }
+                let length = array_len_usize(length, items[*index].span())?;
+                let element_size = size_of_type(element)?;
+                for element_index in 0..length {
+                    let element_offset = add_offset(offset, element_index, element_size)?;
+                    if *index >= items.len() {
+                        self.zero_local_initializer(element, base, element_offset)?;
+                    } else {
+                        self.lower_local_initializer_from_items(
+                            element,
+                            items,
+                            index,
+                            base,
+                            element_offset,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                self.lower_local_initializer(ty, &items[*index], base, offset)?;
+                *index += 1;
+                Ok(())
+            }
+        }
+    }
+
+    fn zero_local_initializer(
+        &mut self,
+        ty: &Type,
+        base: VirtualReg,
+        offset: i32,
+    ) -> Result<(), IrError> {
+        match ty {
+            Type::Array { element, length } => {
+                let length = array_len_usize(length, Span::default())?;
+                let element_size = size_of_type(element)?;
+                for element_index in 0..length {
+                    self.zero_local_initializer(
+                        element,
+                        base,
+                        add_offset(offset, element_index, element_size)?,
+                    )?;
+                }
+                Ok(())
+            }
+            Type::Function(_) => Err(IrError::lowering(
+                "function cannot be zero-initialized",
+                None,
+            )),
+            _ => self.emit_inst(Inst::Store {
+                dst: Address::Mem(Mem { base, offset }),
+                src: Operand::Imm(0),
+            }),
+        }
+    }
+
+    fn lower_scalar_initializer(&mut self, init: &InitVal) -> Result<TypedValue, IrError> {
+        self.lower_value(scalar_initializer_expr(init)?)
     }
 
     fn lower_if(
@@ -1120,6 +1312,47 @@ fn size_of_type(ty: &Type) -> Result<usize, IrError> {
             size_of_type(element)? * (*length as usize)
         }
     })
+}
+
+fn scalar_initializer_expr(init: &InitVal) -> Result<&Expr, IrError> {
+    match init {
+        InitVal::Expr(expr) => Ok(expr),
+        InitVal::List { items, span } => {
+            let Some(first) = items.first() else {
+                return Err(IrError::lowering("empty scalar initializer", Some(*span)));
+            };
+            scalar_initializer_expr(first)
+        }
+    }
+}
+
+fn array_len_usize(length: &ArrayLength, span: Span) -> Result<usize, IrError> {
+    let ArrayLength::Const(length) = length else {
+        return Err(IrError::lowering(
+            "array length is not fully resolved",
+            Some(span),
+        ));
+    };
+    usize::try_from(*length).map_err(|_| IrError::lowering("array length is too large", Some(span)))
+}
+
+fn add_offset(base: i32, index: usize, element_size: usize) -> Result<i32, IrError> {
+    let offset = index
+        .checked_mul(element_size)
+        .and_then(|offset| i32::try_from(offset).ok())
+        .ok_or_else(|| IrError::lowering("initializer offset is too large", None))?;
+    base.checked_add(offset)
+        .ok_or_else(|| IrError::lowering("initializer offset overflow", None))
+}
+
+fn push_zero_data(data: &mut Vec<Data>, size: usize) {
+    if size == 0 {
+        return;
+    }
+    match data.last_mut() {
+        Some(Data::Zero(previous)) => *previous += size,
+        _ => data.push(Data::Zero(size)),
+    }
 }
 
 fn to_i32(value: i64, span: Span) -> Result<i32, IrError> {

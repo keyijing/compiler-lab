@@ -336,8 +336,8 @@ mod lexer_tests {
 
 mod parser_tests {
     use super::super::ast::{
-        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, DeclaratorOp, Expr, ExprKind, Stmt,
-        StmtKind, UnaryOp,
+        BTypeKind, BinaryOp, BlockItem, CompUnitItem, Decl, DeclaratorOp, Expr, ExprKind, InitVal,
+        Stmt, StmtKind, UnaryOp,
     };
     use super::super::parser::{ParseErrorKind, test_support};
     use super::super::token::TokenKind;
@@ -536,12 +536,12 @@ mod parser_tests {
             CompUnitItem::Decl(Decl::Var(decl)) => {
                 assert_eq!(decl.defs.len(), 2);
                 assert!(matches!(
-                    decl.defs[0].init.as_ref().map(|expr| &expr.kind),
-                    Some(ExprKind::IntLiteral(value)) if value == "1"
+                    decl.defs[0].init.as_ref(),
+                    Some(InitVal::Expr(Expr { kind: ExprKind::IntLiteral(value), .. })) if value == "1"
                 ));
                 assert!(matches!(
-                    decl.defs[1].init.as_ref().map(|expr| &expr.kind),
-                    Some(ExprKind::IntLiteral(value)) if value == "2"
+                    decl.defs[1].init.as_ref(),
+                    Some(InitVal::Expr(Expr { kind: ExprKind::IntLiteral(value), .. })) if value == "2"
                 ));
             }
             other => panic!("unexpected item: {other:?}"),
@@ -593,8 +593,8 @@ mod parser_tests {
                     ] if value == "2"
                 ));
                 assert!(matches!(
-                    decl.defs[1].init.as_ref().map(|expr| &expr.kind),
-                    Some(ExprKind::Identifier(name)) if name == "seed"
+                    decl.defs[1].init.as_ref(),
+                    Some(InitVal::Expr(Expr { kind: ExprKind::Identifier(name), .. })) if name == "seed"
                 ));
             }
             other => panic!("unexpected item: {other:?}"),
@@ -661,9 +661,30 @@ mod parser_tests {
                     }] if value == "8"
                 ));
                 assert!(matches!(
-                    decl.defs[0].init.kind,
-                    ExprKind::Identifier(ref name) if name == "value"
+                    &decl.defs[0].init,
+                    InitVal::Expr(Expr { kind: ExprKind::Identifier(name), .. }) if name == "value"
                 ));
+            }
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_braced_array_initializers() {
+        let unit = test_support::parse_comp_unit_from_source("int a[] = {1, 2, {3, 4},};").unwrap();
+
+        match &unit.items[0] {
+            CompUnitItem::Decl(Decl::Var(decl)) => {
+                assert_eq!(decl.defs.len(), 1);
+                let Some(InitVal::List { items, .. }) = decl.defs[0].init.as_ref() else {
+                    panic!("expected braced initializer");
+                };
+                assert_eq!(items.len(), 3);
+                assert!(matches!(
+                    &items[0],
+                    InitVal::Expr(Expr { kind: ExprKind::IntLiteral(value), .. }) if value == "1"
+                ));
+                assert!(matches!(&items[2], InitVal::List { items, .. } if items.len() == 2));
             }
             other => panic!("unexpected item: {other:?}"),
         }

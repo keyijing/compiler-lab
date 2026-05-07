@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::frontend::ast::{BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{
-    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl, FuncDef, NodeId,
-    Stmt, StmtKind, Var,
+    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl, FuncDef, InitVal,
+    NodeId, Stmt, StmtKind, Var,
 };
 use crate::sema::{
     ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable,
@@ -443,11 +443,10 @@ impl Analyzer {
         );
         let symbol_id = self.symbols.declare_decl(decl, resolved_ty.clone())?;
         if let Some(init) = decl.init.as_ref() {
-            let init_attr = self.analyze_expr(init)?;
-            self.expect_assignable(&resolved_ty, &init_attr.ty, init.span, "initializer")?;
+            let value = self.analyze_initval(&resolved_ty, init)?;
 
             if resolved_ty.is_scalar() && resolved_ty.is_const() {
-                if let Some(value) = init_attr.value {
+                if let Some(value) = value {
                     self.const_symbols.insert(symbol_id, value);
                 }
             }
@@ -584,6 +583,104 @@ impl Analyzer {
                 },
                 span,
             })
+        }
+    }
+
+    fn analyze_initval(
+        &mut self,
+        target: &Type,
+        init: &InitVal,
+    ) -> Result<Option<i64>, SemanticError> {
+        match target {
+            Type::Array { element, length } => {
+                let items = match init {
+                    InitVal::List { items, .. } => items,
+                    InitVal::Expr(expr) => {
+                        let found = self.analyze_expr(expr)?.ty;
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::TypeMismatch {
+                                expected: target.clone(),
+                                found,
+                                context: "initializer",
+                            },
+                            span: init.span(),
+                        });
+                    }
+                };
+                let ArrayLength::Const(length) = length else {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::UnsizedArrayOutsideParam,
+                        span: init.span(),
+                    });
+                };
+                let mut index = 0;
+                for _ in 0..*length {
+                    if index >= items.len() {
+                        break;
+                    }
+                    self.consume_initval(element, items, &mut index)?;
+                }
+                if let Some(extra) = items.get(index) {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::ExcessInitializerElements,
+                        span: extra.span(),
+                    });
+                }
+                Ok(None)
+            }
+            Type::Function(_) => Err(SemanticError {
+                kind: SemanticErrorKind::FunctionInitializer,
+                span: init.span(),
+            }),
+            _ => match init {
+                InitVal::Expr(expr) => {
+                    let attr = self.analyze_expr(expr)?;
+                    self.expect_assignable(target, &attr.ty, expr.span, "initializer")?;
+                    Ok(attr.value)
+                }
+                InitVal::List { span, .. } => Err(SemanticError {
+                    kind: SemanticErrorKind::InvalidScalarInitializer,
+                    span: *span,
+                }),
+            },
+        }
+    }
+
+    fn consume_initval(
+        &mut self,
+        target: &Type,
+        items: &[InitVal],
+        index: &mut usize,
+    ) -> Result<(), SemanticError> {
+        if *index >= items.len() {
+            return Ok(());
+        }
+        match target {
+            Type::Array { element, length } => {
+                if matches!(items[*index], InitVal::List { .. }) {
+                    self.analyze_initval(target, &items[*index])?;
+                    *index += 1;
+                    return Ok(());
+                }
+                let ArrayLength::Const(length) = length else {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::UnsizedArrayOutsideParam,
+                        span: items[*index].span(),
+                    });
+                };
+                for _ in 0..*length {
+                    if *index >= items.len() {
+                        break;
+                    }
+                    self.consume_initval(element, items, index)?;
+                }
+                Ok(())
+            }
+            _ => {
+                self.analyze_initval(target, &items[*index])?;
+                *index += 1;
+                Ok(())
+            }
         }
     }
 

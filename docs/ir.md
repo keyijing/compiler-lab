@@ -135,6 +135,6 @@ externally linked functions in the IR as `call @name(...)` without adding a
 
 Short-circuit expressions used as values always merge through `Phi`.
 The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`.
-Assignments and local initializers then store that virtual-register value through the ordinary store path.
+Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers recursively store each initialized element and zero-fill omitted elements; global array initializers lower to `.word` and `.zero` data items.
 
 The IR remains typed only where lowering needs semantic type facts. Type checking and integer-literal parsing stay in `src/sema`, while sizes, pointer scaling, and final `i64` to IR-immediate range checks are resolved during IR generation.

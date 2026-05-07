@@ -40,6 +40,9 @@ pub enum SemanticErrorKind {
     UnsizedArrayOutsideParam,
     InvalidArrayLengthOmission,
     InvalidArrayLength,
+    ExcessInitializerElements,
+    InvalidScalarInitializer,
+    FunctionInitializer,
     InvalidIntegerLiteral,
     NonConstantExpression {
         context: &'static str,
@@ -96,6 +99,11 @@ impl fmt::Display for SemanticErrorKind {
                 f.write_str("only the outermost array declarator may omit its length")
             }
             Self::InvalidArrayLength => f.write_str("array length must be non-negative"),
+            Self::ExcessInitializerElements => f.write_str("excess initializer elements"),
+            Self::InvalidScalarInitializer => {
+                f.write_str("scalar initializer must be an expression")
+            }
+            Self::FunctionInitializer => f.write_str("functions cannot have initializer values"),
             Self::InvalidIntegerLiteral => f.write_str("integer literal is out of range"),
             Self::NonConstantExpression { context } => {
                 write!(f, "{context} must be a constant expression")

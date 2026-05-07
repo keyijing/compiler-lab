@@ -3,7 +3,7 @@ use std::fmt;
 use crate::frontend::ast::{
     Associativity, BType, BTypeKind, BinaryOp, Block, BlockItem, CompUnit, CompUnitItem, ConstDecl,
     ConstDef, Decl, Declarator, DeclaratorOp, Expr, ExprKind, FuncDecl, FuncDef, FuncParam, Ident,
-    Stmt, StmtKind, UnaryOp, VarDecl, VarDef,
+    InitVal, Stmt, StmtKind, UnaryOp, VarDecl, VarDef,
 };
 use crate::frontend::token::{Span, Token, TokenKind};
 
@@ -187,6 +187,9 @@ struct VarDeclParser;
 struct VarDefParser;
 
 #[derive(Debug, Clone, Copy, Default)]
+struct InitValParser;
+
+#[derive(Debug, Clone, Copy, Default)]
 struct DeclaratorParser;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -366,8 +369,8 @@ impl Parser for ConstDefParser {
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
         let declarator = DeclaratorParser.parse(state)?;
         TokenParser::new(|kind| matches!(kind, TokenKind::Assign), "`=`").parse(state)?;
-        let init = BinaryExpressionParser::new(BinaryOp::Assign.precedence()).parse(state)?;
-        let end = init.span.end;
+        let init = InitValParser.parse(state)?;
+        let end = init.span().end;
 
         Ok(ConstDef {
             init,
@@ -414,13 +417,13 @@ impl Parser for VarDefParser {
         let declarator = DeclaratorParser.parse(state)?;
         let init = if state.peek_matches(|kind| matches!(kind, TokenKind::Assign)) {
             state.next_token();
-            Some(BinaryExpressionParser::new(BinaryOp::Assign.precedence()).parse(state)?)
+            Some(InitValParser.parse(state)?)
         } else {
             None
         };
 
         let end = if let Some(expr) = &init {
-            expr.span.end
+            expr.span().end
         } else {
             declarator.span().end
         };
@@ -433,6 +436,54 @@ impl Parser for VarDefParser {
             },
             declarator: declarator,
         })
+    }
+}
+
+impl Parser for InitValParser {
+    type Output = InitVal;
+
+    fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
+        if state.peek_matches(|kind| matches!(kind, TokenKind::LBrace)) {
+            let open =
+                TokenParser::new(|kind| matches!(kind, TokenKind::LBrace), "`{`").parse(state)?;
+            let mut items = Vec::new();
+            let close = if let Some(close) = try_parse(
+                TokenParser::new(|kind| matches!(kind, TokenKind::RBrace), "`}`"),
+                state,
+            ) {
+                close
+            } else {
+                loop {
+                    items.push(InitValParser.parse(state)?);
+                    let token = TokenParser::new(
+                        |kind| matches!(kind, TokenKind::Comma | TokenKind::RBrace),
+                        "`,` or `}`",
+                    )
+                    .parse(state)?;
+                    if matches!(token.kind, TokenKind::RBrace) {
+                        break token;
+                    }
+                    if let Some(close) = try_parse(
+                        TokenParser::new(|kind| matches!(kind, TokenKind::RBrace), "`}`"),
+                        state,
+                    ) {
+                        break close;
+                    }
+                }
+            };
+
+            Ok(InitVal::List {
+                items,
+                span: Span {
+                    start: open.span.start,
+                    end: close.span.end,
+                },
+            })
+        } else {
+            BinaryExpressionParser::new(BinaryOp::Assign.precedence())
+                .parse(state)
+                .map(InitVal::Expr)
+        }
     }
 }
 

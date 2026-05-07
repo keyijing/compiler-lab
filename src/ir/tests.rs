@@ -114,6 +114,20 @@ fn lower_global_and_array_access() {
 }
 
 #[test]
+fn lower_array_initializers() {
+    let ir = lower(
+        "int g[4] = {1, 2}; int main() { int values[2][2] = {1, 2, {3}}; return values[1][0] + g[1]; }",
+    );
+
+    assert!(ir.contains("global @g .data"));
+    assert!(ir.contains(".word 1"));
+    assert!(ir.contains(".word 2"));
+    assert!(ir.contains(".zero 8"));
+    assert!(ir.contains("store 3"));
+    assert!(ir.contains("store 0"));
+}
+
+#[test]
 fn lower_pointer_dereference() {
     let ir = lower("int first(int values[]) { *values = 2; return *values; }");
 

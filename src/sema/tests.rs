@@ -2,7 +2,7 @@ use crate::frontend::ast::{BTypeKind, BinaryOp, UnaryOp};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
-    Analyzer, ArrayLength, BlockItem, CompUnitItem, ExprKind, FunctionType, ScopeKind,
+    Analyzer, ArrayLength, BlockItem, CompUnitItem, ExprKind, FunctionType, InitVal, ScopeKind,
     SemanticError, SemanticErrorKind, StmtKind, StorageClass, SymbolKind, SymbolTable, Type,
     analyze_normalized_comp_unit, normalize_comp_unit,
 };
@@ -67,10 +67,13 @@ fn build_scopes_symbols_and_analyze_results() {
         panic!("expected normalized declaration");
     };
     let init = decl.init.as_ref().expect("expected identifier initializer");
-    assert!(matches!(init.kind, ExprKind::Identifier(_)));
+    assert!(matches!(init, InitVal::Expr(expr) if matches!(expr.kind, ExprKind::Identifier(_))));
 
     let mut analyzer = Analyzer::new();
     analyzer.analyze(&ast).unwrap();
+    let InitVal::Expr(init) = init else {
+        panic!("expected expression initializer");
+    };
     let value = analyzer.analyze_expr(init).unwrap();
 
     assert_eq!(value.ty, Type::int().with_const(true));
@@ -132,6 +135,9 @@ fn assign_stable_distinct_node_ids_during_normalization() {
     assert_ne!(func.decl.id, func.decl.params[0].id);
     assert_ne!(func.decl.id, func.body.id);
     assert_ne!(local_decl.id, local_decl.var.id);
+    let InitVal::Expr(init) = init else {
+        panic!("expected expression initializer");
+    };
     assert_ne!(local_decl.id, init.id);
     assert_ne!(ret_stmt.id, init.id);
 }
@@ -147,6 +153,9 @@ fn store_constant_expression_values_in_analysis() {
         panic!("expected global initializer declaration");
     };
     let init = global_init.init.as_ref().unwrap();
+    let InitVal::Expr(init) = init else {
+        panic!("expected expression initializer");
+    };
     let init_attr = analysis.expr_attributes(init).unwrap();
     assert_eq!(init_attr.value, Some(3));
 
@@ -562,6 +571,62 @@ fn allow_const_symbols_in_array_lengths() {
 }
 
 #[test]
+fn analyze_array_initializers_with_c_brace_rules() {
+    let analysis = analyze_normalized_comp_unit(&normalize_comp_unit(
+        &parse_comp_unit(
+            Lexer::tokenize("int flat[3] = {1, 2, 3}; int matrix[2][2] = {1, 2, {3}};").unwrap(),
+        )
+        .unwrap(),
+    ))
+    .unwrap();
+
+    let flat = analysis
+        .symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "flat")
+        .unwrap();
+    assert_eq!(
+        flat.ty,
+        Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Const(3),
+        }
+    );
+
+    let matrix = analysis
+        .symbols
+        .symbols
+        .iter()
+        .find(|symbol| symbol.name == "matrix")
+        .unwrap();
+    assert_eq!(
+        matrix.ty,
+        Type::Array {
+            element: Box::new(Type::Array {
+                element: Box::new(Type::int()),
+                length: ArrayLength::Const(2),
+            }),
+            length: ArrayLength::Const(2),
+        }
+    );
+}
+
+#[test]
+fn reject_excess_array_initializer_elements() {
+    let error = analyze_err("int values[2] = {1, 2, 3};");
+
+    assert_eq!(error.kind, SemanticErrorKind::ExcessInitializerElements);
+}
+
+#[test]
+fn reject_braced_scalar_initializers() {
+    let error = analyze_err("int value = {1};");
+
+    assert_eq!(error.kind, SemanticErrorKind::InvalidScalarInitializer);
+}
+
+#[test]
 fn reject_negative_array_lengths() {
     let error = analyze_err("int values[-1];");
 
@@ -578,6 +643,13 @@ fn reject_unsized_non_outer_param_dimensions() {
 #[test]
 fn reject_unsized_arrays_outside_params() {
     let error = analyze_err("int values[];");
+
+    assert_eq!(error.kind, SemanticErrorKind::UnsizedArrayOutsideParam);
+}
+
+#[test]
+fn reject_unsized_array_definitions_even_with_initializers() {
+    let error = analyze_err("int values[] = {1, 2, 3};");
 
     assert_eq!(error.kind, SemanticErrorKind::UnsizedArrayOutsideParam);
 }

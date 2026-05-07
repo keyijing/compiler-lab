@@ -7,7 +7,7 @@ pub mod types;
 pub use analyze::{Analysis, Analyzer, Attributes, analyze_normalized_comp_unit};
 pub use ast::{
     BinaryExpr, Block, BlockItem, CallExpr, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl,
-    FuncDef, IfStmt, IndexExpr, NodeId, Stmt, StmtKind, UnaryExpr, Var, WhileStmt,
+    FuncDef, IfStmt, IndexExpr, InitVal, NodeId, Stmt, StmtKind, UnaryExpr, Var, WhileStmt,
     normalize_comp_unit,
 };
 pub use error::{SemanticError, SemanticErrorKind};

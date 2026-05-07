@@ -94,7 +94,7 @@ Important semantic node types:
 Normalized declaration shape:
 
 1. normalized semantic nodes carry a stable `NodeId` plus source `span`
-2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional normalized initializer
+2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional normalized `InitVal` initializer tree
 3. function signatures are stored in `FuncDecl`, and `FuncDef` stores `decl: FuncDecl` plus its body
 4. function parameters are stored as `Vec<Var>` inside `FuncDecl`
 5. normalization converts frontend `BType + Declarator` directly into semantic `Type`
@@ -129,7 +129,8 @@ Important details:
 5. normalization preserves omitted array lengths instead of deciding immediately whether they mean a pointer
 6. the analyzer is responsible for validating where `ArrayLength::Omitted` is legal
 7. the analyzer converts an outermost omitted array length in parameter position into pointer type decay
-8. all remaining array lengths are resolved to `u64` during analysis
+8. all remaining omitted array lengths are rejected, so array definitions must spell every dimension length
+9. all accepted array lengths are resolved to `u64` during analysis
 
 Representative helpers:
 
@@ -198,6 +199,17 @@ Responsibilities:
 10. validate pointer dereference
 11. validate `break`, `continue`, and `return`
 12. resolve array-length expressions into constant sizes before symbols are stored
+13. analyze declaration initializer values
+
+Initializer checking:
+
+1. array initializers must use braced initializer lists
+2. scalar initializers must be plain expressions, so `int x = {1};` is rejected
+3. arrays use C-style recursive initializer consumption for nested arrays
+4. omitted array elements are zero-initialized during IR lowering
+5. excess initializer elements are rejected during semantic analysis
+6. functions cannot have initializer values
+7. array definitions must provide every dimension length; omitted array lengths are valid only where parameter decay is explicitly permitted
 
 ### 7.1 Attributes
 
@@ -340,3 +352,4 @@ They currently cover:
 13. integer literal parsing for decimal, octal, and hexadecimal values
 14. out-of-range integer literal rejection
 15. array-length constant folding, const-symbol lengths, and negative-length rejection
+16. initializer-list checking for arrays, scalar initializer shape rejection, and excess initializer rejection
