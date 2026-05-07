@@ -2,23 +2,21 @@ use crate::frontend::ast::{BTypeKind, BinaryOp, UnaryOp};
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::sema::{
-    Analyzer, ArrayLength, BlockItem, CompUnitItem, ExprKind, FunctionType, InitVal, ScopeKind,
+    ArrayLength, BlockItem, CompUnitItem, ExprKind, FunctionType, InitItem, ScopeKind,
     SemanticError, SemanticErrorKind, StmtKind, StorageClass, SymbolKind, SymbolTable, Type,
-    analyze_normalized_comp_unit, normalize_comp_unit,
+    analyze_comp_unit,
 };
 
 fn analyze(source: &str) -> SymbolTable {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    analyze_normalized_comp_unit(&ast).unwrap().symbols
+    analyze_comp_unit(&unit).unwrap().1.symbols
 }
 
 fn analyze_err(source: &str) -> SemanticError {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    analyze_normalized_comp_unit(&ast).unwrap_err()
+    analyze_comp_unit(&unit).unwrap_err()
 }
 
 #[test]
@@ -30,8 +28,8 @@ fn build_scopes_symbols_and_analyze_results() {
     "#;
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let symbols = analyze_normalized_comp_unit(&ast).unwrap().symbols;
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
+    let symbols = analysis.symbols.clone();
 
     let global = &symbols.scopes[0];
     assert_eq!(global.kind, ScopeKind::Global);
@@ -67,14 +65,19 @@ fn build_scopes_symbols_and_analyze_results() {
         panic!("expected normalized declaration");
     };
     let init = decl.init.as_ref().expect("expected identifier initializer");
-    assert!(matches!(init, InitVal::Expr(expr) if matches!(expr.kind, ExprKind::Identifier(_))));
+    let init_attr = analysis.init_attributes(init).unwrap();
+    assert_eq!(init_attr.ty, Type::int().with_const(true));
+    assert!(!init_attr.is_lvalue);
+    assert_eq!(init_attr.value, Some(1));
+    assert!(matches!(
+        init.items.as_slice(),
+        [InitItem::Expr(expr)] if matches!(expr.kind, ExprKind::Identifier(_))
+    ));
 
-    let mut analyzer = Analyzer::new();
-    analyzer.analyze(&ast).unwrap();
-    let InitVal::Expr(init) = init else {
+    let [InitItem::Expr(init)] = init.items.as_slice() else {
         panic!("expected expression initializer");
     };
-    let value = analyzer.analyze_expr(init).unwrap();
+    let value = analysis.expr_attributes(init).unwrap();
 
     assert_eq!(value.ty, Type::int().with_const(true));
     assert!(value.is_lvalue);
@@ -84,8 +87,7 @@ fn build_scopes_symbols_and_analyze_results() {
 fn expose_normalized_semantic_ast() {
     let tokens = Lexer::tokenize("const int g = 1; int main() { int x = g; return x; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let _analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
     assert_eq!(ast.items.len(), 2);
     assert!(matches!(
@@ -114,11 +116,11 @@ fn expose_normalized_semantic_ast() {
 }
 
 #[test]
-fn assign_stable_distinct_node_ids_during_normalization() {
+fn assign_stable_distinct_node_ids_during_analysis() {
     let tokens =
         Lexer::tokenize("int sum(int values[]) { int local = values[0]; return local; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::FuncDef(func) = &ast.items[0] else {
         panic!("expected normalized function");
@@ -135,7 +137,8 @@ fn assign_stable_distinct_node_ids_during_normalization() {
     assert_ne!(func.decl.id, func.decl.params[0].id);
     assert_ne!(func.decl.id, func.body.id);
     assert_ne!(local_decl.id, local_decl.var.id);
-    let InitVal::Expr(init) = init else {
+    assert_ne!(local_decl.id, init.id);
+    let [InitItem::Expr(init)] = init.items.as_slice() else {
         panic!("expected expression initializer");
     };
     assert_ne!(local_decl.id, init.id);
@@ -146,14 +149,16 @@ fn assign_stable_distinct_node_ids_during_normalization() {
 fn store_constant_expression_values_in_analysis() {
     let tokens = Lexer::tokenize("const int g = 1; int h = g + 2; int values[1 + 2 * 3];").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::Decl(global_init) = &ast.items[1] else {
         panic!("expected global initializer declaration");
     };
     let init = global_init.init.as_ref().unwrap();
-    let InitVal::Expr(init) = init else {
+    let init_val_attr = analysis.init_attributes(init).unwrap();
+    assert_eq!(init_val_attr.ty, Type::int());
+    assert_eq!(init_val_attr.value, Some(3));
+    let [InitItem::Expr(init)] = init.items.as_slice() else {
         panic!("expected expression initializer");
     };
     let init_attr = analysis.expr_attributes(init).unwrap();
@@ -162,15 +167,13 @@ fn store_constant_expression_values_in_analysis() {
     let CompUnitItem::Decl(array_decl) = &ast.items[2] else {
         panic!("expected array declaration");
     };
-    let Type::Array {
-        length: ArrayLength::Expr(length),
-        ..
-    } = &array_decl.var.ty
-    else {
-        panic!("expected unresolved array length expression");
-    };
-    let length_attr = analysis.expr_attributes(length).unwrap();
-    assert_eq!(length_attr.value, Some(7));
+    assert_eq!(
+        array_decl.var.ty,
+        Type::Array {
+            element: Box::new(Type::int()),
+            length: ArrayLength::Const(7),
+        }
+    );
 }
 
 #[test]
@@ -179,8 +182,7 @@ fn expose_resolved_decl_param_and_function_types_in_analysis() {
         Lexer::tokenize("int sum(int values[], int n) { int local[1 + 2]; return values[n]; }")
             .unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::FuncDef(func) = &ast.items[0] else {
         panic!("expected normalized function");
@@ -221,10 +223,10 @@ fn expose_resolved_decl_param_and_function_types_in_analysis() {
 }
 
 #[test]
-fn normalize_decl_groups_into_individual_decls() {
+fn analyze_decl_groups_into_individual_decls() {
     let tokens = Lexer::tokenize("const int a = 1; int b = 2, c;").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
     assert_eq!(ast.items.len(), 3);
     assert!(matches!(
@@ -245,45 +247,31 @@ fn normalize_decl_groups_into_individual_decls() {
 }
 
 #[test]
-fn normalize_array_declarators_into_nested_types() {
-    let tokens = Lexer::tokenize("const int matrix[1 + 2][4] = seed;").unwrap();
+fn analyze_array_declarators_into_nested_types() {
+    let tokens =
+        Lexer::tokenize("const int seed = 1; const int matrix[1 + 2][4] = {seed};").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
-    let CompUnitItem::Decl(decl) = &ast.items[0] else {
+    let CompUnitItem::Decl(decl) = &ast.items[1] else {
         panic!("expected normalized declaration");
     };
     assert_eq!(decl.var.name, "matrix");
     let crate::sema::Type::Array { length, element } = &decl.var.ty else {
         panic!("expected outer array type");
     };
-    assert!(matches!(
-        length,
-        crate::sema::ArrayLength::Expr(length)
-            if matches!(
-                length.kind,
-                ExprKind::Binary(crate::sema::BinaryExpr {
-                    op: BinaryOp::Add,
-                    ..
-                })
-            )
-    ));
+    assert_eq!(length, &crate::sema::ArrayLength::Const(3));
     let crate::sema::Type::Array { length, .. } = element.as_ref() else {
         panic!("expected inner array type");
     };
-    assert!(matches!(
-        length,
-        crate::sema::ArrayLength::Expr(length)
-            if matches!(length.kind, ExprKind::IntLiteral(ref value) if value == "4")
-    ));
+    assert_eq!(length, &crate::sema::ArrayLength::Const(4));
 }
 
 #[test]
 fn analyze_integer_literals_to_values() {
     let tokens = Lexer::tokenize("int main() { return 0x133fAb + 01234; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::FuncDef(func) = &ast.items[0] else {
         panic!("expected normalized function");
@@ -322,10 +310,10 @@ fn reject_integer_literals_outside_i64_range() {
 }
 
 #[test]
-fn normalize_operators_into_dedicated_nodes() {
+fn analyze_operators_into_dedicated_nodes() {
     let tokens = Lexer::tokenize("int main() { return 1 + 2; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::FuncDef(func) = &ast.items[0] else {
         panic!("expected normalized function");
@@ -350,7 +338,7 @@ fn display_normalized_ast_pretty_prints_structure() {
     let tokens =
         Lexer::tokenize("const int low = 1, high = 4; int main() { return low + high; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
     let printed = ast.to_string();
 
     assert!(printed.contains("CompUnit"));
@@ -572,27 +560,9 @@ fn allow_const_symbols_in_array_lengths() {
 
 #[test]
 fn analyze_array_initializers_with_c_brace_rules() {
-    let analysis = analyze_normalized_comp_unit(&normalize_comp_unit(
-        &parse_comp_unit(
-            Lexer::tokenize("int flat[3] = {1, 2, 3}; int matrix[2][2] = {1, 2, {3}};").unwrap(),
-        )
-        .unwrap(),
-    ))
-    .unwrap();
-
-    let flat = analysis
-        .symbols
-        .symbols
-        .iter()
-        .find(|symbol| symbol.name == "flat")
-        .unwrap();
-    assert_eq!(
-        flat.ty,
-        Type::Array {
-            element: Box::new(Type::int()),
-            length: ArrayLength::Const(3),
-        }
-    );
+    let unit =
+        parse_comp_unit(Lexer::tokenize("int matrix[2][2] = {{1}, 2, 3};").unwrap()).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
 
     let matrix = analysis
         .symbols
@@ -610,6 +580,27 @@ fn analyze_array_initializers_with_c_brace_rules() {
             length: ArrayLength::Const(2),
         }
     );
+
+    let CompUnitItem::Decl(matrix_decl) = &ast.items[0] else {
+        panic!("expected matrix declaration");
+    };
+    let completed = matrix_decl
+        .init
+        .as_ref()
+        .expect("expected completed initializer");
+    let completed_attr = analysis.init_attributes(completed).unwrap();
+    assert_eq!(completed_attr.ty, matrix.ty);
+    assert!(!completed_attr.is_lvalue);
+    assert_eq!(completed_attr.value, None);
+    assert!(matches!(
+        completed.items.as_slice(),
+        [
+            InitItem::Expr(_),
+            InitItem::Zero(4),
+            InitItem::Expr(_),
+            InitItem::Expr(_),
+        ]
+    ));
 }
 
 #[test]
@@ -747,20 +738,40 @@ fn allow_passing_multidimensional_arrays_to_unsized_outer_params() {
 }
 
 #[test]
-fn normalize_unsized_array_params_into_omitted_array_lengths() {
+fn analyze_unsized_array_params_into_pointer_types() {
     let tokens = Lexer::tokenize("int first(int values[]) { return values[0]; }").unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
+    let (ast, _analysis) = analyze_comp_unit(&unit).unwrap();
 
     let CompUnitItem::FuncDef(func) = &ast.items[0] else {
         panic!("expected normalized function");
     };
 
+    assert_eq!(func.decl.params[0].ty, Type::Pointer(Box::new(Type::int())));
+}
+
+#[test]
+fn compute_type_sizes_in_bytes() {
+    assert_eq!(Type::int().size(), Some(4));
+    assert_eq!(Type::bool().size(), Some(4));
+    assert_eq!(Type::void().size(), Some(0));
     assert_eq!(
-        func.decl.params[0].ty,
+        Type::Array {
+            element: Box::new(Type::Array {
+                element: Box::new(Type::int()),
+                length: ArrayLength::Const(2),
+            }),
+            length: ArrayLength::Const(3),
+        }
+        .size(),
+        Some(24)
+    );
+    assert_eq!(
         Type::Array {
             element: Box::new(Type::int()),
             length: ArrayLength::Omitted,
         }
+        .size(),
+        None
     );
 }

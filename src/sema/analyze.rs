@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 
-use crate::frontend::ast::{BinaryOp, UnaryOp};
+use crate::frontend::ast::{self as syntax, BType, BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::sema::ast::{
-    Block, BlockItem, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl, FuncDef, InitVal,
-    NodeId, Stmt, StmtKind, Var,
+    BinaryExpr, Block, BlockItem, CallExpr, CompUnit, CompUnitItem, Decl, Expr, ExprKind, FuncDecl,
+    FuncDef, IfStmt, IndexExpr, InitItem, InitVal, NodeId, Stmt, StmtKind, UnaryExpr, Var,
+    WhileStmt,
 };
 use crate::sema::{
     ArrayLength, FunctionType, SemanticError, SemanticErrorKind, SymbolId, SymbolKind, SymbolTable,
@@ -29,6 +30,10 @@ impl Analysis {
         self.attributes.get(&expr.id)
     }
 
+    pub fn init_attributes(&self, init: &InitVal) -> Option<&Attributes> {
+        self.attributes.get(&init.id)
+    }
+
     pub fn resolved_decl_type(&self, decl: &Decl) -> Option<&Type> {
         self.attributes
             .get(&decl.id)
@@ -49,10 +54,10 @@ impl Analysis {
     }
 }
 
-pub fn analyze_normalized_comp_unit(ast: &CompUnit) -> Result<Analysis, SemanticError> {
+pub fn analyze_comp_unit(unit: &syntax::CompUnit) -> Result<(CompUnit, Analysis), SemanticError> {
     let mut analyzer = Analyzer::new();
-    analyzer.analyze(ast)?;
-    Ok(analyzer.into_analysis())
+    let ast = analyzer.analyze(unit)?;
+    Ok((ast, analyzer.into_analysis()))
 }
 
 pub struct Analyzer {
@@ -60,6 +65,7 @@ pub struct Analyzer {
     attributes: HashMap<NodeId, Attributes>,
     const_symbols: HashMap<SymbolId, i64>,
     loop_depth: usize,
+    next_node_id: u32,
 }
 
 impl Analyzer {
@@ -69,14 +75,30 @@ impl Analyzer {
             attributes: HashMap::new(),
             const_symbols: HashMap::new(),
             loop_depth: 0,
+            next_node_id: 0,
         }
     }
 
-    pub fn analyze(&mut self, unit: &CompUnit) -> Result<(), SemanticError> {
+    pub fn analyze(&mut self, unit: &syntax::CompUnit) -> Result<CompUnit, SemanticError> {
+        let mut items = Vec::new();
         for item in &unit.items {
-            self.analyze_item(item)?;
+            match item {
+                syntax::CompUnitItem::Decl(decl) => {
+                    items.extend(self.analyze_decl(decl)?.into_iter().map(CompUnitItem::Decl));
+                }
+                syntax::CompUnitItem::FuncDecl(func) => {
+                    items.push(CompUnitItem::FuncDecl(self.analyze_func_decl(func)?));
+                }
+                syntax::CompUnitItem::FuncDef(func) => {
+                    items.push(CompUnitItem::FuncDef(self.analyze_func_def(func)?));
+                }
+            }
         }
-        Ok(())
+        Ok(CompUnit {
+            id: self.alloc_id(),
+            items,
+            span: unit.span,
+        })
     }
 
     pub fn into_analysis(self) -> Analysis {
@@ -86,316 +108,67 @@ impl Analyzer {
         }
     }
 
-    pub fn analyze_expr(&mut self, expr: &Expr) -> Result<Attributes, SemanticError> {
-        let attr = match &expr.kind {
-            ExprKind::Identifier(name) => {
-                let resolved = self.symbols.resolve_symbol(name, expr.span)?;
-                Ok(Attributes {
-                    ty: resolved.symbol.ty,
-                    is_lvalue: !matches!(resolved.symbol.kind, SymbolKind::Function),
-                    value: if matches!(resolved.symbol.kind, SymbolKind::Constant) {
-                        self.const_symbols.get(&resolved.id).copied()
-                    } else {
-                        None
-                    },
-                })
-            }
-            ExprKind::IntLiteral(value) => Ok(Attributes {
-                ty: Type::int(),
-                is_lvalue: false,
-                value: Some(parse_int_literal(value, expr.span)?),
-            }),
-            ExprKind::BoolLiteral(value) => Ok(Attributes {
-                ty: Type::bool(),
-                is_lvalue: false,
-                value: Some(i64::from(*value)),
-            }),
-            ExprKind::Unary(unary) => {
-                let operand_attr = self.analyze_expr(&unary.operand)?;
-                let (ty, is_lvalue) = match unary.op {
-                    UnaryOp::Positive | UnaryOp::Negative => {
-                        if !operand_attr.ty.is_scalar() {
-                            return Err(SemanticError {
-                                kind: SemanticErrorKind::InvalidUnaryOperand {
-                                    op: unary.op,
-                                    found: operand_attr.ty,
-                                },
-                                span: unary.operand.span,
-                            });
-                        }
-                        (Type::int(), false)
-                    }
-                    UnaryOp::Not => {
-                        self.expect_condition_type(&operand_attr.ty, unary.operand.span)?;
-                        (Type::bool(), false)
-                    }
-                    UnaryOp::Deref => match operand_attr.ty {
-                        Type::Pointer(pointee) => (*pointee, true),
-                        found => {
-                            return Err(SemanticError {
-                                kind: SemanticErrorKind::InvalidUnaryOperand {
-                                    op: unary.op,
-                                    found,
-                                },
-                                span: unary.operand.span,
-                            });
-                        }
-                    },
-                };
-                let value = match unary.op {
-                    UnaryOp::Positive => operand_attr.value,
-                    UnaryOp::Negative => operand_attr.value.and_then(|value| value.checked_neg()),
-                    UnaryOp::Not => operand_attr.value.map(|value| i64::from(value == 0)),
-                    UnaryOp::Deref => None,
-                };
-                Ok(Attributes {
-                    ty,
-                    is_lvalue,
-                    value,
-                })
-            }
-            ExprKind::Binary(binary) => match binary.op {
-                BinaryOp::Comma => {
-                    self.analyze_expr(&binary.lhs)?;
-                    self.analyze_expr(&binary.rhs)
-                }
-                BinaryOp::Assign => {
-                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
-                    if !lhs_attr.is_lvalue {
-                        return Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidAssignmentTarget,
-                            span: binary.lhs.span,
-                        });
-                    }
-                    if lhs_attr.ty.is_const() {
-                        return Err(SemanticError {
-                            kind: SemanticErrorKind::AssignToImmutable {
-                                name: match &binary.lhs.kind {
-                                    ExprKind::Identifier(name) => name.clone(),
-                                    _ => "<temporary>".into(),
-                                },
-                            },
-                            span: binary.lhs.span,
-                        });
-                    }
-                    let rhs_ty = self.analyze_expr(&binary.rhs)?.ty;
-                    self.expect_assignable(&lhs_attr.ty, &rhs_ty, binary.rhs.span, "assignment")?;
-                    Ok(Attributes {
-                        ty: lhs_attr.ty,
-                        is_lvalue: true,
-                        value: None,
-                    })
-                }
-                BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::Add | BinaryOp::Sub => {
-                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
-                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
-                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
-                        let value =
-                            lhs_attr.value.zip(rhs_attr.value).and_then(
-                                |(lhs, rhs)| match binary.op {
-                                    BinaryOp::Mul => lhs.checked_mul(rhs),
-                                    BinaryOp::Div => lhs.checked_div(rhs),
-                                    BinaryOp::Rem => lhs.checked_rem(rhs),
-                                    BinaryOp::Add => lhs.checked_add(rhs),
-                                    BinaryOp::Sub => lhs.checked_sub(rhs),
-                                    _ => unreachable!(),
-                                },
-                            );
-                        Ok(Attributes {
-                            ty: Type::int(),
-                            is_lvalue: false,
-                            value,
-                        })
-                    } else {
-                        Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidBinaryOperands {
-                                op: binary.op,
-                                lhs: lhs_attr.ty,
-                                rhs: rhs_attr.ty,
-                            },
-                            span: expr.span,
-                        })
-                    }
-                }
-                BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
-                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
-                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
-                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
-                            i64::from(match binary.op {
-                                BinaryOp::Less => lhs < rhs,
-                                BinaryOp::LessEq => lhs <= rhs,
-                                BinaryOp::Greater => lhs > rhs,
-                                BinaryOp::GreaterEq => lhs >= rhs,
-                                _ => unreachable!(),
-                            })
-                        });
-                        Ok(Attributes {
-                            ty: Type::bool(),
-                            is_lvalue: false,
-                            value,
-                        })
-                    } else {
-                        Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidBinaryOperands {
-                                op: binary.op,
-                                lhs: lhs_attr.ty,
-                                rhs: rhs_attr.ty,
-                            },
-                            span: expr.span,
-                        })
-                    }
-                }
-                BinaryOp::Equal | BinaryOp::NotEqual => {
-                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
-                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
-                    if lhs_attr.ty.can_implicitly_convert_to(&rhs_attr.ty)
-                        || rhs_attr.ty.can_implicitly_convert_to(&lhs_attr.ty)
-                    {
-                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
-                            i64::from(match binary.op {
-                                BinaryOp::Equal => lhs == rhs,
-                                BinaryOp::NotEqual => lhs != rhs,
-                                _ => unreachable!(),
-                            })
-                        });
-                        Ok(Attributes {
-                            ty: Type::bool(),
-                            is_lvalue: false,
-                            value,
-                        })
-                    } else {
-                        Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidBinaryOperands {
-                                op: binary.op,
-                                lhs: lhs_attr.ty,
-                                rhs: rhs_attr.ty,
-                            },
-                            span: expr.span,
-                        })
-                    }
-                }
-                BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
-                    let lhs_attr = self.analyze_expr(&binary.lhs)?;
-                    let rhs_attr = self.analyze_expr(&binary.rhs)?;
-                    if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
-                        let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
-                            i64::from(match binary.op {
-                                BinaryOp::LogicalAnd => lhs != 0 && rhs != 0,
-                                BinaryOp::LogicalOr => lhs != 0 || rhs != 0,
-                                _ => unreachable!(),
-                            })
-                        });
-                        Ok(Attributes {
-                            ty: Type::bool(),
-                            is_lvalue: false,
-                            value,
-                        })
-                    } else {
-                        Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidBinaryOperands {
-                                op: binary.op,
-                                lhs: lhs_attr.ty,
-                                rhs: rhs_attr.ty,
-                            },
-                            span: expr.span,
-                        })
-                    }
-                }
-            },
-            ExprKind::Call(call) => {
-                let callee_ty = self.analyze_expr(&call.callee)?.ty;
-                match callee_ty {
-                    Type::Function(signature) => {
-                        if signature.params.len() != call.args.len() {
-                            return Err(SemanticError {
-                                kind: SemanticErrorKind::ArgumentCountMismatch {
-                                    expected: signature.params.len(),
-                                    found: call.args.len(),
-                                },
-                                span: expr.span,
-                            });
-                        }
-                        for (arg, expected_ty) in call.args.iter().zip(signature.params.iter()) {
-                            let arg_ty = self.analyze_expr(arg)?.ty;
-                            self.expect_assignable(expected_ty, &arg_ty, arg.span, "argument")?;
-                        }
-                        Ok(Attributes {
-                            ty: *signature.return_type,
-                            is_lvalue: false,
-                            value: None,
-                        })
-                    }
-                    found => Err(SemanticError {
-                        kind: SemanticErrorKind::NotCallable { found },
-                        span: call.callee.span,
-                    }),
-                }
-            }
-            ExprKind::Index(index) => {
-                let base_ty = self.analyze_expr(&index.base)?.ty;
-                let index_attr = self.analyze_expr(&index.index)?;
-                if !index_attr.ty.is_scalar() {
-                    return Err(SemanticError {
-                        kind: SemanticErrorKind::TypeMismatch {
-                            expected: Type::int(),
-                            found: index_attr.ty,
-                            context: "array index",
-                        },
-                        span: index.index.span,
-                    });
-                }
-                let ty = match base_ty {
-                    Type::Array { element, .. } | Type::Pointer(element) => *element,
-                    found => {
-                        return Err(SemanticError {
-                            kind: SemanticErrorKind::InvalidIndexBase { found },
-                            span: index.base.span,
-                        });
-                    }
-                };
-                Ok(Attributes {
-                    ty,
-                    is_lvalue: true,
-                    value: None,
-                })
-            }
-        }?;
-        self.attributes.insert(expr.id, attr.clone());
-        Ok(attr)
+    fn alloc_id(&mut self) -> NodeId {
+        let id = NodeId(self.next_node_id);
+        self.next_node_id += 1;
+        id
     }
 
-    fn analyze_item(&mut self, item: &CompUnitItem) -> Result<(), SemanticError> {
-        match item {
-            CompUnitItem::Decl(decl) => self.analyze_decl(decl),
-            CompUnitItem::FuncDecl(func) => self.analyze_func_decl(func),
-            CompUnitItem::FuncDef(func) => self.analyze_func_def(func),
-        }
+    fn expr_attributes(&self, expr: &Expr) -> Attributes {
+        self.attributes
+            .get(&expr.id)
+            .cloned()
+            .expect("expression attributes must be recorded during analysis")
     }
 
-    fn analyze_func_decl(&mut self, func: &FuncDecl) -> Result<(), SemanticError> {
-        let resolved_func = self.resolve_func_signature(func)?;
+    fn analyze_func_decl(&mut self, func: &syntax::FuncDecl) -> Result<FuncDecl, SemanticError> {
+        let func = FuncDecl {
+            id: self.alloc_id(),
+            return_type: func.return_type,
+            name: func.name.clone(),
+            params: func
+                .params
+                .iter()
+                .map(|param| self.analyze_param(param))
+                .collect::<Result<Vec<_>, _>>()?,
+            span: func.span,
+        };
+        let resolved_func = self.resolve_func_signature(&func)?;
         self.symbols.declare_function(&resolved_func, false)?;
-        Ok(())
+        Ok(func)
     }
 
-    fn analyze_func_def(&mut self, func: &FuncDef) -> Result<(), SemanticError> {
-        let resolved_decl = self.resolve_func_signature(&func.decl)?;
+    fn analyze_func_def(&mut self, func: &syntax::FuncDef) -> Result<FuncDef, SemanticError> {
+        let func_decl = FuncDecl {
+            id: self.alloc_id(),
+            return_type: func.decl.return_type,
+            name: func.decl.name.clone(),
+            params: func
+                .decl
+                .params
+                .iter()
+                .map(|param| self.analyze_param(param))
+                .collect::<Result<Vec<_>, _>>()?,
+            span: func.decl.span,
+        };
+        let resolved_decl = self.resolve_func_signature(&func_decl)?;
 
         self.symbols.declare_function(&resolved_decl, true)?;
         self.symbols.enter_function_scope(&resolved_decl);
         for param in &resolved_decl.params {
             self.symbols.declare_param(param)?;
         }
-        let result = self.analyze_block(&func.body);
+        let body = self.analyze_block(&func.body);
         self.symbols.leave_function_scope();
-        result
+        Ok(FuncDef {
+            decl: func_decl,
+            body: body?,
+        })
     }
 
     fn resolve_func_signature(&mut self, func: &FuncDecl) -> Result<FuncDecl, SemanticError> {
         let mut resolved_func = func.clone();
         for param in &mut resolved_func.params {
-            param.ty = self.resolve_param_type(&param.ty, param.span)?;
             self.attributes.insert(
                 param.id,
                 Attributes {
@@ -423,131 +196,216 @@ impl Analyzer {
         Ok(resolved_func)
     }
 
-    fn analyze_decl(&mut self, decl: &Decl) -> Result<(), SemanticError> {
-        let resolved_ty = self.resolve_decl_type(&decl.var.ty, decl.var.span)?;
-        self.attributes.insert(
-            decl.id,
-            Attributes {
-                ty: resolved_ty.clone(),
-                is_lvalue: false,
-                value: None,
-            },
-        );
-        self.attributes.insert(
-            decl.var.id,
-            Attributes {
-                ty: resolved_ty.clone(),
-                is_lvalue: false,
-                value: None,
-            },
-        );
-        let symbol_id = self.symbols.declare_decl(decl, resolved_ty.clone())?;
-        if let Some(init) = decl.init.as_ref() {
-            let value = self.analyze_initval(&resolved_ty, init)?;
+    fn analyze_decl(&mut self, decl: &syntax::Decl) -> Result<Vec<Decl>, SemanticError> {
+        match decl {
+            syntax::Decl::Const(decl) => decl
+                .defs
+                .iter()
+                .map(|def| {
+                    self.analyze_single_decl(
+                        decl.btype,
+                        &def.declarator,
+                        true,
+                        Some(&def.init),
+                        def.span,
+                    )
+                })
+                .collect(),
+            syntax::Decl::Var(decl) => decl
+                .defs
+                .iter()
+                .map(|def| {
+                    self.analyze_single_decl(
+                        decl.btype,
+                        &def.declarator,
+                        false,
+                        def.init.as_ref(),
+                        def.span,
+                    )
+                })
+                .collect(),
+        }
+    }
 
-            if resolved_ty.is_scalar() && resolved_ty.is_const() {
-                if let Some(value) = value {
+    fn analyze_single_decl(
+        &mut self,
+        btype: BType,
+        declarator: &syntax::Declarator,
+        is_const: bool,
+        init: Option<&syntax::InitVal>,
+        span: Span,
+    ) -> Result<Decl, SemanticError> {
+        let id = self.alloc_id();
+        let var = self.analyze_var(btype, declarator, is_const)?;
+        let ty = var.ty.clone();
+        self.attributes.insert(
+            id,
+            Attributes {
+                ty: ty.clone(),
+                is_lvalue: false,
+                value: None,
+            },
+        );
+        self.attributes.insert(
+            var.id,
+            Attributes {
+                ty: ty.clone(),
+                is_lvalue: false,
+                value: None,
+            },
+        );
+
+        let mut decl = Decl {
+            id,
+            var,
+            init: None,
+            span,
+        };
+        let symbol_id = self.symbols.declare_decl(&decl, ty.clone())?;
+        if let Some(init) = init {
+            let init = self.analyze_initval(&ty, init)?;
+
+            if ty.is_scalar() && ty.is_const() {
+                if let Some(value) = self
+                    .attributes
+                    .get(&init.id)
+                    .and_then(|attributes| attributes.value)
+                {
                     self.const_symbols.insert(symbol_id, value);
                 }
             }
+            decl.init = Some(init);
         }
-        Ok(())
+        Ok(decl)
     }
 
-    fn analyze_block(&mut self, block: &Block) -> Result<(), SemanticError> {
+    fn analyze_block(&mut self, block: &syntax::Block) -> Result<Block, SemanticError> {
         self.symbols.enter_block_scope();
         let result = (|| {
+            let mut items = Vec::new();
             for item in &block.items {
-                self.analyze_block_item(item)?;
+                match item {
+                    syntax::BlockItem::Decl(decl) => {
+                        items.extend(self.analyze_decl(decl)?.into_iter().map(BlockItem::Decl));
+                    }
+                    syntax::BlockItem::Stmt(stmt) => {
+                        items.push(BlockItem::Stmt(self.analyze_stmt(stmt)?));
+                    }
+                }
             }
-            Ok(())
+            Ok(Block {
+                id: self.alloc_id(),
+                items,
+                span: block.span,
+            })
         })();
         self.symbols.leave_block_scope();
         result
     }
 
-    fn analyze_block_item(&mut self, item: &BlockItem) -> Result<(), SemanticError> {
-        match item {
-            BlockItem::Decl(decl) => self.analyze_decl(decl),
-            BlockItem::Stmt(stmt) => self.analyze_stmt(stmt),
-        }
-    }
-
-    fn analyze_stmt(&mut self, stmt: &Stmt) -> Result<(), SemanticError> {
-        match &stmt.kind {
-            StmtKind::Nop => Ok(()),
-            StmtKind::Expr(expr) => self.analyze_expr(expr).map(|_| ()),
-            StmtKind::Block(block) => self.analyze_block(block),
-            StmtKind::If(branch) => {
-                let condition_ty = self.analyze_expr(&branch.condition)?.ty;
-                self.expect_condition_type(&condition_ty, branch.condition.span)?;
-                self.analyze_stmt(&branch.then_branch)?;
-                self.analyze_stmt(&branch.else_branch)?;
-                Ok(())
+    fn analyze_stmt(&mut self, stmt: &syntax::Stmt) -> Result<Stmt, SemanticError> {
+        let kind = match &stmt.kind {
+            syntax::StmtKind::Expr(expr) => {
+                if let Some(expr) = expr {
+                    let expr = self.analyze_expr(expr)?;
+                    StmtKind::Expr(expr)
+                } else {
+                    StmtKind::Nop
+                }
             }
-            StmtKind::While(loop_stmt) => {
-                let condition_ty = self.analyze_expr(&loop_stmt.condition)?.ty;
-                self.expect_condition_type(&condition_ty, loop_stmt.condition.span)?;
+            syntax::StmtKind::Block(block) => StmtKind::Block(self.analyze_block(block)?),
+            syntax::StmtKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let condition = self.analyze_expr(condition)?;
+                let attr = self.expr_attributes(&condition);
+                self.expect_condition_type(&attr.ty, condition.span)?;
+                let then_branch = Box::new(self.analyze_stmt(then_branch)?);
+                let else_branch = Box::new(
+                    else_branch
+                        .as_deref()
+                        .map(|stmt| self.analyze_stmt(stmt))
+                        .transpose()?
+                        .unwrap_or(Stmt {
+                            id: self.alloc_id(),
+                            kind: StmtKind::Nop,
+                            span: stmt.span,
+                        }),
+                );
+                StmtKind::If(IfStmt {
+                    condition,
+                    then_branch,
+                    else_branch,
+                })
+            }
+            syntax::StmtKind::While { condition, body } => {
+                let condition = self.analyze_expr(condition)?;
+                let attr = self.expr_attributes(&condition);
+                self.expect_condition_type(&attr.ty, condition.span)?;
                 self.loop_depth += 1;
-                let result = self.analyze_stmt(&loop_stmt.body);
+                let body = self.analyze_stmt(body);
                 self.loop_depth -= 1;
-                result
+                StmtKind::While(WhileStmt {
+                    condition,
+                    body: Box::new(body?),
+                })
             }
-            StmtKind::Break => {
+            syntax::StmtKind::Break => {
                 if self.loop_depth == 0 {
-                    Err(SemanticError {
+                    return Err(SemanticError {
                         kind: SemanticErrorKind::BreakOutsideLoop,
                         span: stmt.span,
-                    })
-                } else {
-                    Ok(())
+                    });
                 }
+                StmtKind::Break
             }
-            StmtKind::Continue => {
+            syntax::StmtKind::Continue => {
                 if self.loop_depth == 0 {
-                    Err(SemanticError {
+                    return Err(SemanticError {
                         kind: SemanticErrorKind::ContinueOutsideLoop,
                         span: stmt.span,
-                    })
-                } else {
-                    Ok(())
+                    });
                 }
+                StmtKind::Continue
             }
-            StmtKind::Return => {
+            syntax::StmtKind::Return(expr) => {
                 let return_type = self
                     .symbols
                     .current_function_return_type()
                     .expect("return must be inside a function")
                     .clone();
-                if return_type.is_void() {
-                    Ok(())
+                if let Some(expr) = expr {
+                    if return_type.is_void() {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::UnexpectedReturnValue,
+                            span: stmt.span,
+                        });
+                    }
+                    let expr = self.analyze_expr(expr)?;
+                    let attr = self.expr_attributes(&expr);
+                    self.expect_assignable(&return_type, &attr.ty, expr.span, "return value")?;
+                    StmtKind::ReturnValue(expr)
                 } else {
-                    Err(SemanticError {
-                        kind: SemanticErrorKind::MissingReturnValue {
-                            expected: return_type,
-                        },
-                        span: stmt.span,
-                    })
+                    if !return_type.is_void() {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::MissingReturnValue {
+                                expected: return_type,
+                            },
+                            span: stmt.span,
+                        });
+                    }
+                    StmtKind::Return
                 }
             }
-            StmtKind::ReturnValue(expr) => {
-                let return_type = self
-                    .symbols
-                    .current_function_return_type()
-                    .expect("return must be inside a function")
-                    .clone();
-                if return_type.is_void() {
-                    Err(SemanticError {
-                        kind: SemanticErrorKind::UnexpectedReturnValue,
-                        span: stmt.span,
-                    })
-                } else {
-                    let found = self.analyze_expr(expr)?.ty;
-                    self.expect_assignable(&return_type, &found, expr.span, "return value")?;
-                    Ok(())
-                }
-            }
-        }
+        };
+
+        Ok(Stmt {
+            id: self.alloc_id(),
+            kind,
+            span: stmt.span,
+        })
     }
 
     fn expect_assignable(
@@ -589,18 +447,19 @@ impl Analyzer {
     fn analyze_initval(
         &mut self,
         target: &Type,
-        init: &InitVal,
-    ) -> Result<Option<i64>, SemanticError> {
-        match target {
+        init: &syntax::InitVal,
+    ) -> Result<InitVal, SemanticError> {
+        let (items, attr) = match target {
             Type::Array { element, length } => {
                 let items = match init {
-                    InitVal::List { items, .. } => items,
-                    InitVal::Expr(expr) => {
-                        let found = self.analyze_expr(expr)?.ty;
+                    syntax::InitVal::List { items, .. } => items,
+                    syntax::InitVal::Expr(expr) => {
+                        let expr = self.analyze_expr(expr)?;
+                        let attr = self.expr_attributes(&expr);
                         return Err(SemanticError {
                             kind: SemanticErrorKind::TypeMismatch {
                                 expected: target.clone(),
-                                found,
+                                found: attr.ty,
                                 context: "initializer",
                             },
                             span: init.span(),
@@ -614,11 +473,13 @@ impl Analyzer {
                     });
                 };
                 let mut index = 0;
+                let mut out = Vec::new();
                 for _ in 0..*length {
                     if index >= items.len() {
-                        break;
+                        push_zero_init_item(&mut out, expect_type_size(element, init.span())?);
+                    } else {
+                        self.consume_initval(element, items, &mut index, &mut out)?;
                     }
-                    self.consume_initval(element, items, &mut index)?;
                 }
                 if let Some(extra) = items.get(index) {
                     return Err(SemanticError {
@@ -626,39 +487,69 @@ impl Analyzer {
                         span: extra.span(),
                     });
                 }
-                Ok(None)
+                (
+                    out,
+                    Attributes {
+                        ty: target.clone(),
+                        is_lvalue: false,
+                        value: None,
+                    },
+                )
             }
-            Type::Function(_) => Err(SemanticError {
-                kind: SemanticErrorKind::FunctionInitializer,
-                span: init.span(),
-            }),
+            Type::Function(_) => {
+                return Err(SemanticError {
+                    kind: SemanticErrorKind::FunctionInitializer,
+                    span: init.span(),
+                });
+            }
             _ => match init {
-                InitVal::Expr(expr) => {
-                    let attr = self.analyze_expr(expr)?;
+                syntax::InitVal::Expr(expr) => {
+                    let expr = self.analyze_expr(expr)?;
+                    let attr = self.expr_attributes(&expr);
                     self.expect_assignable(target, &attr.ty, expr.span, "initializer")?;
-                    Ok(attr.value)
+                    (
+                        vec![InitItem::Expr(expr)],
+                        Attributes {
+                            ty: target.clone(),
+                            is_lvalue: false,
+                            value: attr.value,
+                        },
+                    )
                 }
-                InitVal::List { span, .. } => Err(SemanticError {
-                    kind: SemanticErrorKind::InvalidScalarInitializer,
-                    span: *span,
-                }),
+                syntax::InitVal::List { span, .. } => {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::InvalidScalarInitializer,
+                        span: *span,
+                    });
+                }
             },
-        }
+        };
+
+        let analyzed = InitVal {
+            id: self.alloc_id(),
+            items,
+            span: init.span(),
+        };
+        self.attributes.insert(analyzed.id, attr);
+        Ok(analyzed)
     }
 
     fn consume_initval(
         &mut self,
         target: &Type,
-        items: &[InitVal],
+        items: &[syntax::InitVal],
         index: &mut usize,
+        out: &mut Vec<InitItem>,
     ) -> Result<(), SemanticError> {
         if *index >= items.len() {
+            push_zero_init_item(out, expect_type_size(target, Span::default())?);
             return Ok(());
         }
         match target {
             Type::Array { element, length } => {
-                if matches!(items[*index], InitVal::List { .. }) {
-                    self.analyze_initval(target, &items[*index])?;
+                if matches!(items[*index], syntax::InitVal::List { .. }) {
+                    let init = self.analyze_initval(target, &items[*index])?;
+                    out.extend(init.items);
                     *index += 1;
                     return Ok(());
                 }
@@ -668,20 +559,432 @@ impl Analyzer {
                         span: items[*index].span(),
                     });
                 };
+                let span = items[*index].span();
                 for _ in 0..*length {
                     if *index >= items.len() {
-                        break;
+                        push_zero_init_item(out, expect_type_size(element, span)?);
+                    } else {
+                        self.consume_initval(element, items, index, out)?;
                     }
-                    self.consume_initval(element, items, index)?;
                 }
                 Ok(())
             }
             _ => {
-                self.analyze_initval(target, &items[*index])?;
+                let syntax::InitVal::Expr(expr) = &items[*index] else {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::InvalidScalarInitializer,
+                        span: items[*index].span(),
+                    });
+                };
+                let expr = self.analyze_expr(expr)?;
+                let attr = self.expr_attributes(&expr);
+                self.expect_assignable(target, &attr.ty, expr.span, "initializer")?;
+                out.push(InitItem::Expr(expr));
                 *index += 1;
                 Ok(())
             }
         }
+    }
+
+    fn analyze_param(&mut self, param: &syntax::FuncParam) -> Result<Var, SemanticError> {
+        Ok(Var {
+            id: self.alloc_id(),
+            ty: self.analyze_type(param.btype, &param.declarator, false, true, true)?,
+            name: param.declarator.ident.name.clone(),
+            span: param.span,
+        })
+    }
+
+    fn analyze_var(
+        &mut self,
+        btype: BType,
+        declarator: &syntax::Declarator,
+        is_const: bool,
+    ) -> Result<Var, SemanticError> {
+        Ok(Var {
+            id: self.alloc_id(),
+            ty: self.analyze_type(btype, declarator, is_const, false, false)?,
+            name: declarator.ident.name.clone(),
+            span: declarator.span(),
+        })
+    }
+
+    fn analyze_type(
+        &mut self,
+        btype: BType,
+        declarator: &syntax::Declarator,
+        is_const: bool,
+        allow_outer_unsized_array: bool,
+        in_param_context: bool,
+    ) -> Result<Type, SemanticError> {
+        let mut ty = Type::from_btype(btype).with_const(is_const);
+        for (index, op) in declarator.ops.iter().enumerate().rev() {
+            let is_outermost = index == 0;
+            ty = match op {
+                syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
+                syntax::DeclaratorOp::Array {
+                    length: Some(length),
+                    ..
+                } => {
+                    let length = self.analyze_expr(length)?;
+                    let length = u64::try_from(self.eval_const_expr(&length, "array length")?)
+                        .map_err(|_| SemanticError {
+                            kind: SemanticErrorKind::InvalidArrayLength,
+                            span: length.span,
+                        })?;
+                    Type::Array {
+                        element: Box::new(ty),
+                        length: ArrayLength::Const(length),
+                    }
+                }
+                syntax::DeclaratorOp::Array { length: None, .. } => {
+                    if allow_outer_unsized_array && is_outermost {
+                        Type::Pointer(Box::new(ty))
+                    } else {
+                        return Err(SemanticError {
+                            kind: if in_param_context {
+                                SemanticErrorKind::InvalidArrayLengthOmission
+                            } else {
+                                SemanticErrorKind::UnsizedArrayOutsideParam
+                            },
+                            span: declarator.span(),
+                        });
+                    }
+                }
+            };
+        }
+        Ok(ty)
+    }
+
+    fn analyze_expr(&mut self, expr: &syntax::Expr) -> Result<Expr, SemanticError> {
+        let (kind, attr) = match &expr.kind {
+            syntax::ExprKind::Identifier(name) => {
+                let resolved = self.symbols.resolve_symbol(name, expr.span)?;
+                (
+                    ExprKind::Identifier(name.clone()),
+                    Attributes {
+                        ty: resolved.symbol.ty,
+                        is_lvalue: !matches!(resolved.symbol.kind, SymbolKind::Function),
+                        value: if matches!(resolved.symbol.kind, SymbolKind::Constant) {
+                            self.const_symbols.get(&resolved.id).copied()
+                        } else {
+                            None
+                        },
+                    },
+                )
+            }
+            syntax::ExprKind::IntLiteral(value) => (
+                ExprKind::IntLiteral(value.clone()),
+                Attributes {
+                    ty: Type::int(),
+                    is_lvalue: false,
+                    value: Some(parse_int_literal(value, expr.span)?),
+                },
+            ),
+            syntax::ExprKind::BoolLiteral(value) => (
+                ExprKind::BoolLiteral(*value),
+                Attributes {
+                    ty: Type::bool(),
+                    is_lvalue: false,
+                    value: Some(i64::from(*value)),
+                },
+            ),
+            syntax::ExprKind::Unary { op, operand } => {
+                let operand = self.analyze_expr(operand)?;
+                let operand_attr = self.expr_attributes(&operand);
+                let (ty, is_lvalue) = match op {
+                    UnaryOp::Positive | UnaryOp::Negative => {
+                        if !operand_attr.ty.is_scalar() {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidUnaryOperand {
+                                    op: *op,
+                                    found: operand_attr.ty,
+                                },
+                                span: operand.span,
+                            });
+                        }
+                        (Type::int(), false)
+                    }
+                    UnaryOp::Not => {
+                        self.expect_condition_type(&operand_attr.ty, operand.span)?;
+                        (Type::bool(), false)
+                    }
+                    UnaryOp::Deref => match operand_attr.ty {
+                        Type::Pointer(pointee) => (*pointee, true),
+                        found => {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidUnaryOperand { op: *op, found },
+                                span: operand.span,
+                            });
+                        }
+                    },
+                };
+                let value = match op {
+                    UnaryOp::Positive => operand_attr.value,
+                    UnaryOp::Negative => operand_attr.value.and_then(|value| value.checked_neg()),
+                    UnaryOp::Not => operand_attr.value.map(|value| i64::from(value == 0)),
+                    UnaryOp::Deref => None,
+                };
+                (
+                    ExprKind::Unary(UnaryExpr {
+                        op: *op,
+                        operand: Box::new(operand),
+                    }),
+                    Attributes {
+                        ty,
+                        is_lvalue,
+                        value,
+                    },
+                )
+            }
+            syntax::ExprKind::Binary { op, lhs, rhs } => {
+                let lhs = self.analyze_expr(lhs)?;
+                let lhs_attr = self.expr_attributes(&lhs);
+                let rhs = self.analyze_expr(rhs)?;
+                let rhs_attr = self.expr_attributes(&rhs);
+                let attr = match op {
+                    BinaryOp::Comma => rhs_attr.clone(),
+                    BinaryOp::Assign => {
+                        if !lhs_attr.is_lvalue {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidAssignmentTarget,
+                                span: lhs.span,
+                            });
+                        }
+                        if lhs_attr.ty.is_const() {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::AssignToImmutable {
+                                    name: match &lhs.kind {
+                                        ExprKind::Identifier(name) => name.clone(),
+                                        _ => "<temporary>".into(),
+                                    },
+                                },
+                                span: lhs.span,
+                            });
+                        }
+                        self.expect_assignable(&lhs_attr.ty, &rhs_attr.ty, rhs.span, "assignment")?;
+                        Attributes {
+                            ty: lhs_attr.ty.clone(),
+                            is_lvalue: true,
+                            value: None,
+                        }
+                    }
+                    BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::Add
+                    | BinaryOp::Sub => {
+                        if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                            let value = lhs_attr.value.zip(rhs_attr.value).and_then(
+                                |(lhs, rhs)| match op {
+                                    BinaryOp::Mul => lhs.checked_mul(rhs),
+                                    BinaryOp::Div => lhs.checked_div(rhs),
+                                    BinaryOp::Rem => lhs.checked_rem(rhs),
+                                    BinaryOp::Add => lhs.checked_add(rhs),
+                                    BinaryOp::Sub => lhs.checked_sub(rhs),
+                                    _ => unreachable!(),
+                                },
+                            );
+                            Attributes {
+                                ty: Type::int(),
+                                is_lvalue: false,
+                                value,
+                            }
+                        } else {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidBinaryOperands {
+                                    op: *op,
+                                    lhs: lhs_attr.ty,
+                                    rhs: rhs_attr.ty,
+                                },
+                                span: expr.span,
+                            });
+                        }
+                    }
+                    BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
+                        if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                            let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
+                                i64::from(match op {
+                                    BinaryOp::Less => lhs < rhs,
+                                    BinaryOp::LessEq => lhs <= rhs,
+                                    BinaryOp::Greater => lhs > rhs,
+                                    BinaryOp::GreaterEq => lhs >= rhs,
+                                    _ => unreachable!(),
+                                })
+                            });
+                            Attributes {
+                                ty: Type::bool(),
+                                is_lvalue: false,
+                                value,
+                            }
+                        } else {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidBinaryOperands {
+                                    op: *op,
+                                    lhs: lhs_attr.ty,
+                                    rhs: rhs_attr.ty,
+                                },
+                                span: expr.span,
+                            });
+                        }
+                    }
+                    BinaryOp::Equal | BinaryOp::NotEqual => {
+                        if lhs_attr.ty.can_implicitly_convert_to(&rhs_attr.ty)
+                            || rhs_attr.ty.can_implicitly_convert_to(&lhs_attr.ty)
+                        {
+                            let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
+                                i64::from(match op {
+                                    BinaryOp::Equal => lhs == rhs,
+                                    BinaryOp::NotEqual => lhs != rhs,
+                                    _ => unreachable!(),
+                                })
+                            });
+                            Attributes {
+                                ty: Type::bool(),
+                                is_lvalue: false,
+                                value,
+                            }
+                        } else {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidBinaryOperands {
+                                    op: *op,
+                                    lhs: lhs_attr.ty,
+                                    rhs: rhs_attr.ty,
+                                },
+                                span: expr.span,
+                            });
+                        }
+                    }
+                    BinaryOp::LogicalAnd | BinaryOp::LogicalOr => {
+                        if lhs_attr.ty.is_scalar() && rhs_attr.ty.is_scalar() {
+                            let value = lhs_attr.value.zip(rhs_attr.value).map(|(lhs, rhs)| {
+                                i64::from(match op {
+                                    BinaryOp::LogicalAnd => lhs != 0 && rhs != 0,
+                                    BinaryOp::LogicalOr => lhs != 0 || rhs != 0,
+                                    _ => unreachable!(),
+                                })
+                            });
+                            Attributes {
+                                ty: Type::bool(),
+                                is_lvalue: false,
+                                value,
+                            }
+                        } else {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidBinaryOperands {
+                                    op: *op,
+                                    lhs: lhs_attr.ty,
+                                    rhs: rhs_attr.ty,
+                                },
+                                span: expr.span,
+                            });
+                        }
+                    }
+                };
+                (
+                    ExprKind::Binary(BinaryExpr {
+                        op: *op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    }),
+                    attr,
+                )
+            }
+            syntax::ExprKind::Call { callee, args } => {
+                let callee = self.analyze_expr(callee)?;
+                let callee_attr = self.expr_attributes(&callee);
+                let mut analyzed_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    let arg = self.analyze_expr(arg)?;
+                    analyzed_args.push(arg);
+                }
+                let attr = match callee_attr.ty {
+                    Type::Function(signature) => {
+                        if signature.params.len() != analyzed_args.len() {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::ArgumentCountMismatch {
+                                    expected: signature.params.len(),
+                                    found: analyzed_args.len(),
+                                },
+                                span: expr.span,
+                            });
+                        }
+                        for (arg, expected_ty) in analyzed_args.iter().zip(signature.params.iter())
+                        {
+                            let arg_attr = self.expr_attributes(arg);
+                            self.expect_assignable(
+                                expected_ty,
+                                &arg_attr.ty,
+                                arg.span,
+                                "argument",
+                            )?;
+                        }
+                        Attributes {
+                            ty: *signature.return_type,
+                            is_lvalue: false,
+                            value: None,
+                        }
+                    }
+                    found => {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::NotCallable { found },
+                            span: callee.span,
+                        });
+                    }
+                };
+                (
+                    ExprKind::Call(CallExpr {
+                        callee: Box::new(callee),
+                        args: analyzed_args,
+                    }),
+                    attr,
+                )
+            }
+            syntax::ExprKind::Index { base, index } => {
+                let base = self.analyze_expr(base)?;
+                let base_attr = self.expr_attributes(&base);
+                let index = self.analyze_expr(index)?;
+                let index_attr = self.expr_attributes(&index);
+                if !index_attr.ty.is_scalar() {
+                    return Err(SemanticError {
+                        kind: SemanticErrorKind::TypeMismatch {
+                            expected: Type::int(),
+                            found: index_attr.ty,
+                            context: "array index",
+                        },
+                        span: index.span,
+                    });
+                }
+                let ty = match base_attr.ty {
+                    Type::Array { element, .. } | Type::Pointer(element) => *element,
+                    found => {
+                        return Err(SemanticError {
+                            kind: SemanticErrorKind::InvalidIndexBase { found },
+                            span: base.span,
+                        });
+                    }
+                };
+                (
+                    ExprKind::Index(IndexExpr {
+                        base: Box::new(base),
+                        index: Box::new(index),
+                    }),
+                    Attributes {
+                        ty,
+                        is_lvalue: true,
+                        value: None,
+                    },
+                )
+            }
+        };
+
+        let analyzed = Expr {
+            id: self.alloc_id(),
+            kind,
+            span: expr.span,
+        };
+        self.attributes.insert(analyzed.id, attr);
+        Ok(analyzed)
     }
 
     fn eval_const_expr(
@@ -689,7 +992,7 @@ impl Analyzer {
         expr: &Expr,
         context: &'static str,
     ) -> Result<i64, SemanticError> {
-        let attr = self.analyze_expr(expr)?;
+        let attr = self.expr_attributes(expr);
         if !attr.ty.is_scalar() {
             return Err(SemanticError {
                 kind: SemanticErrorKind::TypeMismatch {
@@ -709,76 +1012,28 @@ impl Analyzer {
             })
         }
     }
-
-    fn resolve_decl_type(&mut self, ty: &Type, span: Span) -> Result<Type, SemanticError> {
-        self.resolve_type(ty, span, false, false)
-    }
-
-    fn resolve_param_type(&mut self, ty: &Type, span: Span) -> Result<Type, SemanticError> {
-        self.resolve_type(ty, span, true, true)
-    }
-
-    fn resolve_type(
-        &mut self,
-        ty: &Type,
-        span: Span,
-        allow_outer_unsized_array: bool,
-        in_param_context: bool,
-    ) -> Result<Type, SemanticError> {
-        match ty {
-            Type::Pointer(pointee) => Ok(Type::Pointer(Box::new(self.resolve_type(
-                pointee,
-                span,
-                false,
-                in_param_context,
-            )?))),
-            Type::Array { element, length } => {
-                let element =
-                    Box::new(self.resolve_type(element, span, false, in_param_context)?);
-                match length {
-                    ArrayLength::Omitted => {
-                        if allow_outer_unsized_array {
-                            Ok(Type::Pointer(element))
-                        } else {
-                            Err(SemanticError {
-                                kind: if in_param_context {
-                                    SemanticErrorKind::InvalidArrayLengthOmission
-                                } else {
-                                    SemanticErrorKind::UnsizedArrayOutsideParam
-                                },
-                                span,
-                            })
-                        }
-                    }
-                    ArrayLength::Expr(length) => Ok(Type::Array {
-                        element,
-                        length: ArrayLength::Const(
-                            u64::try_from(self.eval_const_expr(length, "array length")?).map_err(
-                                |_| SemanticError {
-                                    kind: SemanticErrorKind::InvalidArrayLength,
-                                    span: length.span,
-                                },
-                            )?,
-                        ),
-                    }),
-                    ArrayLength::Const(length) => Ok(Type::Array {
-                        element,
-                        length: ArrayLength::Const(*length),
-                    }),
-                }
-            }
-            Type::BType { kind, is_const } => Ok(Type::BType {
-                kind: *kind,
-                is_const: *is_const,
-            }),
-            Type::Function(function) => Ok(Type::Function(function.clone())),
-        }
-    }
 }
 
 impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn expect_type_size(ty: &Type, span: Span) -> Result<usize, SemanticError> {
+    ty.size().ok_or(SemanticError {
+        kind: SemanticErrorKind::UnsizedArrayOutsideParam,
+        span,
+    })
+}
+
+fn push_zero_init_item(items: &mut Vec<InitItem>, size: usize) {
+    if size == 0 {
+        return;
+    }
+    match items.last_mut() {
+        Some(InitItem::Zero(previous)) => *previous += size,
+        _ => items.push(InitItem::Zero(size)),
     }
 }
 

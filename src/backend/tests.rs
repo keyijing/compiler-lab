@@ -11,13 +11,12 @@ use crate::ir::{
     Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, Program, VirtualReg,
     generate_program_with_analysis,
 };
-use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
+use crate::sema::analyze_comp_unit;
 
 fn lower(source: &str) -> String {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
     let program = generate_program_with_analysis(&ast, analysis).unwrap();
     generate_riscv_text(&program).unwrap()
 }
@@ -25,8 +24,7 @@ fn lower(source: &str) -> String {
 fn lower_ir(source: &str) -> crate::ir::Program {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
     generate_program_with_analysis(&ast, analysis).unwrap()
 }
 
@@ -80,6 +78,16 @@ fn lower_global_and_indexing_to_riscv() {
             .any(|line| line.trim_start().starts_with("la ") && line.trim_end().ends_with(", g"))
     );
     assert!(asm.contains("mul"));
+}
+
+#[test]
+fn lower_array_zero_initializers_to_loop() {
+    let asm = lower("int main() { int values[100] = {1}; return values[0]; }");
+
+    assert!(asm.contains("_zero_"));
+    assert!(asm.contains("sw zero, 0(t0)"));
+    assert!(asm.contains("bnez t2, .Lmain_entry_zero_"));
+    assert!(asm.matches("sw zero").count() < 10);
 }
 
 #[test]

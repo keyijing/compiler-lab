@@ -1,9 +1,8 @@
 use std::fmt;
 
-use crate::frontend::ast as syntax;
 use crate::frontend::ast::{BType, BinaryOp, UnaryOp};
 use crate::frontend::token::Span;
-use crate::sema::types::{ArrayLength, Type};
+use crate::sema::types::Type;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -70,6 +69,19 @@ pub struct Var {
     pub ty: Type,
     pub name: String,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitVal {
+    pub id: NodeId,
+    pub items: Vec<InitItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InitItem {
+    Expr(Expr),
+    Zero(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,284 +182,10 @@ pub struct IndexExpr {
     pub index: Box<Expr>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InitVal {
-    Expr(Expr),
-    List { items: Vec<InitVal>, span: Span },
-}
-
-impl InitVal {
-    pub fn span(&self) -> Span {
-        match self {
-            Self::Expr(expr) => expr.span,
-            Self::List { span, .. } => *span,
-        }
-    }
-}
-
 impl fmt::Display for CompUnit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut printer = AstPrinter::new(f);
         printer.comp_unit(self)
-    }
-}
-
-pub fn normalize_comp_unit(unit: &syntax::CompUnit) -> CompUnit {
-    Normalizer::new().normalize_comp_unit(unit)
-}
-
-struct Normalizer {
-    next_node_id: u32,
-}
-
-impl Normalizer {
-    fn new() -> Self {
-        Self { next_node_id: 0 }
-    }
-
-    fn alloc_id(&mut self) -> NodeId {
-        let id = NodeId(self.next_node_id);
-        self.next_node_id += 1;
-        id
-    }
-
-    fn normalize_comp_unit(&mut self, unit: &syntax::CompUnit) -> CompUnit {
-        CompUnit {
-            id: self.alloc_id(),
-            items: unit
-                .items
-                .iter()
-                .flat_map(|item| self.normalize_comp_unit_item(item))
-                .collect(),
-            span: unit.span,
-        }
-    }
-
-    fn normalize_comp_unit_item(&mut self, item: &syntax::CompUnitItem) -> Vec<CompUnitItem> {
-        match item {
-            syntax::CompUnitItem::Decl(decl) => self
-                .normalize_decl(decl)
-                .into_iter()
-                .map(CompUnitItem::Decl)
-                .collect(),
-            syntax::CompUnitItem::FuncDef(func) => {
-                vec![CompUnitItem::FuncDef(self.normalize_func_def(func))]
-            }
-            syntax::CompUnitItem::FuncDecl(func) => {
-                vec![CompUnitItem::FuncDecl(self.normalize_func_decl(func))]
-            }
-        }
-    }
-
-    fn normalize_decl(&mut self, decl: &syntax::Decl) -> Vec<Decl> {
-        match decl {
-            syntax::Decl::Const(decl) => decl
-                .defs
-                .iter()
-                .map(|def| Decl {
-                    id: self.alloc_id(),
-                    var: self.normalize_var(decl.btype, &def.declarator, true),
-                    init: Some(self.normalize_init_val(&def.init)),
-                    span: def.span,
-                })
-                .collect(),
-            syntax::Decl::Var(decl) => decl
-                .defs
-                .iter()
-                .map(|def| Decl {
-                    id: self.alloc_id(),
-                    var: self.normalize_var(decl.btype, &def.declarator, false),
-                    init: def.init.as_ref().map(|init| self.normalize_init_val(init)),
-                    span: def.span,
-                })
-                .collect(),
-        }
-    }
-
-    fn normalize_func_def(&mut self, func: &syntax::FuncDef) -> FuncDef {
-        FuncDef {
-            decl: self.normalize_func_decl(&func.decl),
-            body: self.normalize_block(&func.body),
-        }
-    }
-
-    fn normalize_func_decl(&mut self, func: &syntax::FuncDecl) -> FuncDecl {
-        FuncDecl {
-            id: self.alloc_id(),
-            return_type: func.return_type,
-            name: func.name.clone(),
-            params: func
-                .params
-                .iter()
-                .map(|param| self.normalize_param(param))
-                .collect(),
-            span: func.span,
-        }
-    }
-
-    fn normalize_param(&mut self, param: &syntax::FuncParam) -> Var {
-        Var {
-            id: self.alloc_id(),
-            ty: self.normalize_type(param.btype, &param.declarator, false),
-            name: param.declarator.ident.name.clone(),
-            span: param.span,
-        }
-    }
-
-    fn normalize_var(
-        &mut self,
-        btype: BType,
-        declarator: &syntax::Declarator,
-        is_const: bool,
-    ) -> Var {
-        Var {
-            id: self.alloc_id(),
-            ty: self.normalize_type(btype, declarator, is_const),
-            name: declarator.ident.name.clone(),
-            span: declarator.span(),
-        }
-    }
-
-    fn normalize_type(
-        &mut self,
-        btype: BType,
-        declarator: &syntax::Declarator,
-        is_const: bool,
-    ) -> Type {
-        declarator
-            .ops
-            .iter()
-            .rev()
-            .fold(
-                Type::from_btype(btype).with_const(is_const),
-                |ty, op| match op {
-                    syntax::DeclaratorOp::Pointer { .. } => Type::Pointer(Box::new(ty)),
-                    syntax::DeclaratorOp::Array {
-                        length: Some(length),
-                        ..
-                    } => Type::Array {
-                        element: Box::new(ty),
-                        length: ArrayLength::Expr(Box::new(self.normalize_expr(length))),
-                    },
-                    syntax::DeclaratorOp::Array { length: None, .. } => Type::Array {
-                        element: Box::new(ty),
-                        length: ArrayLength::Omitted,
-                    },
-                },
-            )
-    }
-
-    fn normalize_block(&mut self, block: &syntax::Block) -> Block {
-        Block {
-            id: self.alloc_id(),
-            items: block
-                .items
-                .iter()
-                .flat_map(|item| self.normalize_block_item(item))
-                .collect(),
-            span: block.span,
-        }
-    }
-
-    fn normalize_block_item(&mut self, item: &syntax::BlockItem) -> Vec<BlockItem> {
-        match item {
-            syntax::BlockItem::Decl(decl) => self
-                .normalize_decl(decl)
-                .into_iter()
-                .map(BlockItem::Decl)
-                .collect(),
-            syntax::BlockItem::Stmt(stmt) => vec![BlockItem::Stmt(self.normalize_stmt(stmt))],
-        }
-    }
-
-    fn normalize_stmt(&mut self, stmt: &syntax::Stmt) -> Stmt {
-        let kind = match &stmt.kind {
-            syntax::StmtKind::Expr(expr) => expr
-                .as_ref()
-                .map(|expr| self.normalize_expr(expr))
-                .map(StmtKind::Expr)
-                .unwrap_or(StmtKind::Nop),
-            syntax::StmtKind::Block(block) => StmtKind::Block(self.normalize_block(block)),
-            syntax::StmtKind::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => StmtKind::If(IfStmt {
-                condition: self.normalize_expr(condition),
-                then_branch: Box::new(self.normalize_stmt(then_branch)),
-                else_branch: Box::new(
-                    else_branch
-                        .as_deref()
-                        .map(|stmt| self.normalize_stmt(stmt))
-                        .unwrap_or(Stmt {
-                            id: self.alloc_id(),
-                            kind: StmtKind::Nop,
-                            span: stmt.span,
-                        }),
-                ),
-            }),
-            syntax::StmtKind::While { condition, body } => StmtKind::While(WhileStmt {
-                condition: self.normalize_expr(condition),
-                body: Box::new(self.normalize_stmt(body)),
-            }),
-            syntax::StmtKind::Break => StmtKind::Break,
-            syntax::StmtKind::Continue => StmtKind::Continue,
-            syntax::StmtKind::Return(expr) => expr
-                .as_ref()
-                .map(|expr| self.normalize_expr(expr))
-                .map(StmtKind::ReturnValue)
-                .unwrap_or(StmtKind::Return),
-        };
-
-        Stmt {
-            id: self.alloc_id(),
-            kind,
-            span: stmt.span,
-        }
-    }
-
-    fn normalize_expr(&mut self, expr: &syntax::Expr) -> Expr {
-        let kind = match &expr.kind {
-            syntax::ExprKind::Identifier(name) => ExprKind::Identifier(name.clone()),
-            syntax::ExprKind::IntLiteral(value) => ExprKind::IntLiteral(value.clone()),
-            syntax::ExprKind::BoolLiteral(value) => ExprKind::BoolLiteral(*value),
-            syntax::ExprKind::Unary { op, operand } => ExprKind::Unary(UnaryExpr {
-                op: *op,
-                operand: Box::new(self.normalize_expr(operand)),
-            }),
-            syntax::ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary(BinaryExpr {
-                op: *op,
-                lhs: Box::new(self.normalize_expr(lhs)),
-                rhs: Box::new(self.normalize_expr(rhs)),
-            }),
-            syntax::ExprKind::Call { callee, args } => ExprKind::Call(CallExpr {
-                callee: Box::new(self.normalize_expr(callee)),
-                args: args.iter().map(|arg| self.normalize_expr(arg)).collect(),
-            }),
-            syntax::ExprKind::Index { base, index } => ExprKind::Index(IndexExpr {
-                base: Box::new(self.normalize_expr(base)),
-                index: Box::new(self.normalize_expr(index)),
-            }),
-        };
-
-        Expr {
-            id: self.alloc_id(),
-            kind,
-            span: expr.span,
-        }
-    }
-
-    fn normalize_init_val(&mut self, init: &syntax::InitVal) -> InitVal {
-        match init {
-            syntax::InitVal::Expr(expr) => InitVal::Expr(self.normalize_expr(expr)),
-            syntax::InitVal::List { items, span } => InitVal::List {
-                items: items
-                    .iter()
-                    .map(|item| self.normalize_init_val(item))
-                    .collect(),
-                span: *span,
-            },
-        }
     }
 }
 
@@ -496,16 +234,16 @@ impl<'a, 'b> AstPrinter<'a, 'b> {
     }
 
     fn init_val(&mut self, init: &InitVal, indent: usize) -> fmt::Result {
-        match init {
-            InitVal::Expr(expr) => self.expr(expr, indent),
-            InitVal::List { items, .. } => {
-                self.line(indent, "InitList")?;
-                for item in items {
-                    self.init_val(item, indent + 1)?;
+        self.line(indent, "InitList")?;
+        for item in &init.items {
+            match item {
+                InitItem::Expr(expr) => self.expr(expr, indent + 1)?,
+                InitItem::Zero(size) => {
+                    self.line(indent + 1, format_args!("Zero {size}"))?;
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 
     fn func_def(&mut self, func: &FuncDef, indent: usize) -> fmt::Result {

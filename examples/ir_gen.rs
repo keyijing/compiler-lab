@@ -1,7 +1,7 @@
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
 use lab::ir::{generate_ir_text, generate_program_with_analysis};
-use lab::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
+use lab::sema::analyze_comp_unit;
 
 fn main() {
     let source = r#"
@@ -43,9 +43,8 @@ int main() {
         }
     };
 
-    let ast = normalize_comp_unit(&unit);
-    let analysis = match analyze_normalized_comp_unit(&ast) {
-        Ok(analysis) => analysis,
+    let (ast, analysis) = match analyze_comp_unit(&unit) {
+        Ok(result) => result,
         Err(error) => {
             eprintln!("semantic error: {error}");
             std::process::exit(1);

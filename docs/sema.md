@@ -6,7 +6,7 @@ This document describes the current semantic-analysis implementation under `src/
 
 Covered here:
 
-1. AST normalization
+1. semantic AST construction
 2. semantic node structure
 3. semantic type system
 4. symbol-table design
@@ -18,21 +18,18 @@ Current semantic-analysis flow:
 
 ```text
 frontend::ast::CompUnit
--> sema::ast::normalize_comp_unit
--> sema::ast::CompUnit
--> sema::analyze::analyze_normalized_comp_unit
--> Analysis or SemanticError
+-> sema::analyze::analyze_comp_unit
+-> (sema::ast::CompUnit, Analysis) or SemanticError
 ```
 
 Public analysis entry:
 
 ```rust
-let root = normalize_comp_unit(&unit);
-let analysis = analyze_normalized_comp_unit(&root)?;
+let (root, analysis) = analyze_comp_unit(&unit)?;
 let symbols = &analysis.symbols;
 ```
 
-Callers normalize the frontend AST explicitly, then run `Analyzer` over the normalized semantic tree. The result keeps the resolved symbol table plus per-expression attributes that later passes can reuse.
+`Analyzer` receives the frontend AST directly. It constructs the semantic tree while analyzing declarations, expressions, types, and initializers. The result keeps the semantic tree plus the resolved symbol table and `NodeId`-keyed attributes that later passes can reuse.
 
 ## 3. Source Layout
 
@@ -49,21 +46,21 @@ src/sema/
 
 Responsibilities:
 
-1. `ast.rs`: normalized semantic tree and normalization entry
+1. `ast.rs`: semantic tree node definitions
 2. `types.rs`: semantic type system
 3. `symbol.rs`: symbol and scope management
 4. `analyze.rs`: main analyzer
 5. `error.rs`: semantic diagnostics
 
-## 4. AST Normalization
+## 4. Semantic AST Construction
 
 File:
 
 `src/sema/ast.rs`
 
-Normalization converts `frontend::ast::CompUnit` into a semantic `CompUnit`.
+Analysis converts `frontend::ast::CompUnit` into a semantic `CompUnit`.
 
-Why the normalized tree exists:
+Why the semantic tree exists:
 
 1. declarations become one node per declared symbol
 2. blocks and translation units become plain `Vec` containers instead of declaration-group syntax nodes
@@ -72,7 +69,7 @@ Why the normalized tree exists:
 Entry point:
 
 ```rust
-let root: CompUnit = normalize_comp_unit(&unit);
+let (root, analysis) = analyze_comp_unit(&unit)?;
 ```
 
 Important semantic node types:
@@ -90,16 +87,18 @@ Important semantic node types:
 11. `BinaryExpr`
 12. `CallExpr`
 13. `IndexExpr`
+14. `InitVal` and `InitItem`
 
-Normalized declaration shape:
+Semantic declaration shape:
 
-1. normalized semantic nodes carry a stable `NodeId` plus source `span`
-2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional normalized `InitVal` initializer tree
+1. semantic nodes carry a stable `NodeId` plus source `span`
+2. `Decl` stores a semantic `Var { id, ty, name, span }` plus an optional analyzed `InitVal`
 3. function signatures are stored in `FuncDecl`, and `FuncDef` stores `decl: FuncDecl` plus its body
 4. function parameters are stored as `Vec<Var>` inside `FuncDecl`
-5. normalization converts frontend `BType + Declarator` directly into semantic `Type`
+5. analysis converts frontend `BType + Declarator` directly into resolved semantic `Type`
 6. empty statements normalize to `StmtKind::Nop`
 7. missing `else` branches normalize to `StmtKind::Nop` wrapped in a `Stmt`, so `IfStmt` always has both branches structurally present
+8. `InitVal` is a flat list of `InitItem::Expr(expr)` and `InitItem::Zero(byte_count)` entries after shape completion
 
 ## 5. Semantic Types
 
@@ -117,8 +116,7 @@ Current semantic type forms:
 Current array-length states:
 
 1. `ArrayLength::Omitted` for syntax like `[]` that has not yet been validated semantically
-2. `ArrayLength::Expr(Box<Expr>)` during normalized semantic AST construction
-3. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
+2. `ArrayLength::Const(u64)` after semantic checking resolves the declaration type
 
 Important details:
 
@@ -126,11 +124,11 @@ Important details:
 2. arrays are treated as inherently non-assignable containers
 3. array element const-ness is represented by the element type
 4. implicit-conversion checks ignore const qualification where appropriate
-5. normalization preserves omitted array lengths instead of deciding immediately whether they mean a pointer
-6. the analyzer is responsible for validating where `ArrayLength::Omitted` is legal
-7. the analyzer converts an outermost omitted array length in parameter position into pointer type decay
-8. all remaining omitted array lengths are rejected, so array definitions must spell every dimension length
-9. all accepted array lengths are resolved to `u64` during analysis
+5. the analyzer validates where an omitted array length is legal
+6. the analyzer converts an outermost omitted array length in parameter position into pointer type decay
+7. all remaining omitted array lengths are rejected, so array definitions must spell every dimension length
+8. all accepted array lengths are resolved to `u64` during analysis
+9. `Type::size()` returns the byte size for fully sized types and `None` for unsized array forms
 
 Representative helpers:
 
@@ -142,6 +140,7 @@ Representative helpers:
 6. `Type::is_void`
 7. `Type::is_const`
 8. `Type::can_implicitly_convert_to`
+9. `Type::size`
 
 ## 6. Symbol Table
 
@@ -175,7 +174,7 @@ Current scope kinds:
 
 Design choice:
 
-There is no separate collect-then-analyze pipeline right now. `Analyzer` declares symbols while walking the normalized tree.
+There is no separate collect-then-analyze pipeline right now. `Analyzer` declares symbols while constructing and walking the semantic tree.
 
 ## 7. Analyzer
 
@@ -206,10 +205,11 @@ Initializer checking:
 1. array initializers must use braced initializer lists
 2. scalar initializers must be plain expressions, so `int x = {1};` is rejected
 3. arrays use C-style recursive initializer consumption for nested arrays
-4. omitted array elements are zero-initialized during IR lowering
+4. omitted array elements are completed during semantic analysis as `InitItem::Zero(byte_count)`
 5. excess initializer elements are rejected during semantic analysis
 6. functions cannot have initializer values
 7. array definitions must provide every dimension length; omitted array lengths are valid only where parameter decay is explicitly permitted
+8. all semantic initializer values are represented as a flat list of `InitItem::Expr` and `InitItem::Zero`
 
 ### 7.1 Attributes
 
@@ -223,12 +223,12 @@ Attributes {
 }
 ```
 
-`Analyzer::analyze_expr` returns `Attributes` for expressions, while statement and item traversal use explicit recursive helper methods such as `analyze_stmt`, `analyze_block`, and `analyze_item`.
+`Analyzer::analyze_expr` returns the semantic `Expr` node and records its `Attributes` immediately in the analyzer's `NodeId` table. Statement and item traversal use explicit recursive helper methods such as `analyze_stmt` and `analyze_block`.
 
 `value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded.
-Integer literal values are parsed here from the original normalized `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
+Integer literal values are parsed here from the semantic `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
 
-Each normalized semantic node now carries a stable `NodeId` assigned during normalization. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
+Each semantic node carries a stable `NodeId` assigned during analysis. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
 
 `Analysis` stores synthesized semantic results in one map keyed by `NodeId`:
 
@@ -239,7 +239,7 @@ Analysis {
 }
 ```
 
-Later passes can call `analysis.expr_attributes(expr)` to retrieve the attributes produced during semantic analysis instead of recalculating facts such as constant values.
+Later passes can call `analysis.expr_attributes(expr)` and `analysis.init_attributes(init)` to retrieve the attributes produced during semantic analysis instead of recalculating facts such as constant values.
 
 For declaration and function type reuse, `Analysis` also exposes:
 
@@ -278,14 +278,14 @@ Unary `*` is checked as pointer dereference:
 
 ### 7.4 Array Length Resolution
 
-Array lengths are checked during declaration processing:
+Array lengths are analyzed during type construction:
 
-1. normalized types may still contain `ArrayLength::Expr`
+1. the analyzer builds and attributes each length expression while constructing the semantic `Type`
 2. the analyzer requires each length expression to be scalar and foldable
 3. folded `const` symbols may be used in length expressions
 4. negative results are rejected
-5. successful lengths are rewritten to `ArrayLength::Const(u64)`
-6. the symbol table stores the resolved type, so later passes no longer need to deal with length expressions
+5. successful lengths are stored as `ArrayLength::Const(u64)`
+6. the semantic tree and symbol table both store the resolved type, so later passes no longer deal with length expressions
 
 ## 8. Traversal Style
 
@@ -293,7 +293,7 @@ The semantic layer no longer uses a shared visitor abstraction.
 
 Instead:
 
-1. normalization builds a typed semantic tree with explicit `CompUnit`, `Stmt`, and `Expr` nodes
+1. `Analyzer` builds a typed semantic tree with explicit `CompUnit`, `Stmt`, `Expr`, and `InitVal` nodes
 2. `Analyzer` performs hand-written recursive traversal in `analyze.rs`
 3. the IR generator mirrors that style with its own explicit recursive lowering helpers
 
@@ -338,7 +338,7 @@ Primary semantic tests live in:
 They currently cover:
 
 1. symbol-table construction
-2. normalized semantic tree shape
+2. semantic tree shape
 3. duplicate declarations
 4. shadowing
 5. undefined names

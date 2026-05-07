@@ -2,7 +2,7 @@ use lab::backend::generate_riscv_text;
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
 use lab::ir::generate_program_with_analysis;
-use lab::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
+use lab::sema::analyze_comp_unit;
 
 fn main() {
     let source = r#"
@@ -40,9 +40,8 @@ int main() {
 fn compile_to_riscv(source: &str) -> Result<String, String> {
     let tokens = Lexer::tokenize(source).map_err(|error| format!("lex error: {error}"))?;
     let unit = parse_comp_unit(tokens).map_err(|error| format!("parse error: {error}"))?;
-    let ast = normalize_comp_unit(&unit);
-    let analysis =
-        analyze_normalized_comp_unit(&ast).map_err(|error| format!("semantic error: {error}"))?;
+    let (ast, analysis) =
+        analyze_comp_unit(&unit).map_err(|error| format!("semantic error: {error}"))?;
     let program = generate_program_with_analysis(&ast, analysis)
         .map_err(|error| format!("ir error: {error}"))?;
     generate_riscv_text(&program).map_err(|error| format!("backend error: {error}"))

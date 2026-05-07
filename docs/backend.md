@@ -109,8 +109,18 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 4. global loads and stores materialize the label address before `lw` / `sw`
 5. calls marshal arguments into `a0-a7` or the outgoing argument area
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
+7. `Inst::Zero` emits a small loop that stores `zero` across the requested byte range instead of expanding into one store per word in IR or assembly
 
 Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
+
+Zero-fill emission materializes the start and end addresses, then loops word by word:
+
+1. compute the first address from the IR `Address`
+2. compute the end address by adding `size`
+3. repeatedly emit `sw zero, 0(ptr)` and increment `ptr` by 4
+4. branch until the pointer reaches the end address
+
+The semantic initializer pass only produces byte counts that correspond to whole scalar or aggregate object sizes, so the backend currently assumes word-sized zero stores for these ranges.
 
 Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 
@@ -120,6 +130,7 @@ Scratch registers are chosen from `t0`, `t1`, and `t2`. They are used for:
 4. materializing stack or memory addresses when an offset cannot fit in a RISC-V signed 12-bit load/store immediate
 5. materializing global addresses for stores when the source value must be preserved
 6. temporary values needed by call argument moves, stack arguments, and phi-edge copies
+7. loop pointers and bounds for `Inst::Zero`
 
 Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap an allocated source operand. Scratch selection therefore only needs to avoid other scratch registers currently in use, plus any explicitly preserved scratch/source registers passed to an address helper. For example, storing a value while materializing a large stack offset passes the value register as preserved so the address helper cannot reuse and clobber it.
 

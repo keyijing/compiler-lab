@@ -100,7 +100,10 @@ impl AsmFunction {
         for block in &self.blocks {
             writeln!(out, "{}:", block.label)?;
             for inst in &block.insts {
-                writeln!(out, "  {inst}")?;
+                match inst {
+                    AsmInst::Label(label) => writeln!(out, "{label}:")?,
+                    _ => writeln!(out, "  {inst}")?,
+                }
             }
         }
         writeln!(out, "{}:", self.epilogue_label)?;
@@ -211,6 +214,7 @@ pub enum AsmInst {
     Snez { rd: Reg, rs: Reg },
     Lw { rd: Reg, offset: i32, base: Reg },
     Sw { rs: Reg, offset: i32, base: Reg },
+    Label(String),
     Bnez { rs: Reg, label: String },
     J { label: String },
     Call { label: String },
@@ -241,6 +245,7 @@ impl fmt::Display for AsmInst {
             Self::Snez { rd, rs } => write!(f, "snez {rd}, {rs}"),
             Self::Lw { rd, offset, base } => write!(f, "lw {rd}, {offset}({base})"),
             Self::Sw { rs, offset, base } => write!(f, "sw {rs}, {offset}({base})"),
+            Self::Label(label) => write!(f, "{label}:"),
             Self::Bnez { rs, label } => write!(f, "bnez {rs}, {label}"),
             Self::J { label } => write!(f, "j {label}"),
             Self::Call { label } => write!(f, "call {label}"),

@@ -10,8 +10,7 @@ The old split between a high-level external IR and a backend-only IR has been re
 
 ```text
 frontend::ast::CompUnit
--> sema::ast::normalize_comp_unit
--> sema::analyze::analyze_normalized_comp_unit
+-> sema::analyze::analyze_comp_unit
 -> ir::generate_program_with_analysis
 -> ir::Program
 -> backend::generate_allocated_program
@@ -21,8 +20,7 @@ frontend::ast::CompUnit
 Public entries:
 
 ```rust
-let root = lab::sema::normalize_comp_unit(&unit);
-let analysis = lab::sema::analyze_normalized_comp_unit(&root)?;
+let (root, analysis) = lab::sema::analyze_comp_unit(&unit)?;
 let program = lab::ir::generate_program_with_analysis(&root, analysis)?;
 let text = lab::ir::generate_ir_text(&program)?;
 ```
@@ -57,7 +55,7 @@ Core entities:
 1. `Program`: globals plus functions
 2. `Function`: parameters, source storage objects, and CFG blocks
 3. `Block`: label plus ordered instructions
-4. `Inst`: phi, load, address materialization, store, binary operation, branch, jump, call, return
+4. `Inst`: phi, load, address materialization, store, zero-fill, binary operation, branch, jump, call, return
 5. `VirtualReg`: value-producing temporary
 6. `Object`: source-level storage object
 
@@ -109,7 +107,7 @@ For register allocation, `Phi` needs special treatment because it is lowered as 
 
 ## 6. Lowering Strategy
 
-`src/ir/gen.rs` lowers directly from the normalized semantic tree into this IR.
+`src/ir/gen.rs` lowers directly from the semantic tree into this IR.
 
 High-level phases:
 
@@ -132,9 +130,12 @@ externally linked functions in the IR as `call @name(...)` without adding a
 4. short-circuit `&&` and `||` lower through control flow
 5. calls keep argument operands ordered for the backend ABI pass
 6. integer literal immediates come from semantic `Analysis` constant values instead of reparsing literal text during IR generation
+7. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
 
 Short-circuit expressions used as values always merge through `Phi`.
 The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`.
-Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers recursively store each initialized element and zero-fill omitted elements; global array initializers lower to `.word` and `.zero` data items.
+Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers are already shape-completed by semantic analysis: expression items lower to stores or `.word` data, and zero items lower to `Inst::Zero` for locals or `.zero` data for globals.
 
-The IR remains typed only where lowering needs semantic type facts. Type checking and integer-literal parsing stay in `src/sema`, while sizes, pointer scaling, and final `i64` to IR-immediate range checks are resolved during IR generation.
+`Inst::Zero { dst, size }` means zero-fill `size` bytes starting at `dst`. It keeps large zero-initialized ranges compact in IR and avoids generating one store per word before backend emission.
+
+The IR remains typed only where lowering needs semantic type facts. Type checking and integer-literal parsing stay in `src/sema`, while sizes use `Type::size()`, pointer scaling, and final `i64` to IR-immediate range checks are resolved during IR generation.

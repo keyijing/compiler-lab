@@ -6,13 +6,12 @@ use crate::ir::{
     BinaryOp, Block, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming, Program,
     VirtualReg, analyze_liveness, generate_ir_text, generate_program_with_analysis,
 };
-use crate::sema::{analyze_normalized_comp_unit, normalize_comp_unit};
+use crate::sema::analyze_comp_unit;
 
 fn lower_program(source: &str) -> Program {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
     generate_program_with_analysis(&ast, analysis).unwrap()
 }
 
@@ -102,8 +101,7 @@ fn lower_global_and_array_access() {
     )
     .unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
-    let ast = normalize_comp_unit(&unit);
-    let analysis = analyze_normalized_comp_unit(&ast).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
     let program = generate_program_with_analysis(&ast, analysis).unwrap();
     let text = generate_ir_text(&program).unwrap();
 
@@ -124,7 +122,7 @@ fn lower_array_initializers() {
     assert!(ir.contains(".word 2"));
     assert!(ir.contains(".zero 8"));
     assert!(ir.contains("store 3"));
-    assert!(ir.contains("store 0"));
+    assert!(ir.contains("zero 4"));
 }
 
 #[test]

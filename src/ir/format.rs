@@ -75,6 +75,7 @@ impl fmt::Display for FormatInst<'_> {
             Inst::Load { dst, src } => write!(f, "{dst} = load {src}"),
             Inst::AddrOf { dst, src } => write!(f, "{dst} = addr {src}"),
             Inst::Store { dst, src } => write!(f, "store {src}, {dst}"),
+            Inst::Zero { dst, size } => write!(f, "zero {size}, {dst}"),
             Inst::Binary { op, dst, lhs, rhs } => write!(f, "{dst} = {op} {lhs}, {rhs}"),
             Inst::Branch {
                 cond,

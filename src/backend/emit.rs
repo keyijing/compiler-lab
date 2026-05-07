@@ -174,8 +174,8 @@ impl FunctionEmitter<'_> {
 
     fn emit_block(&self, block: &Block) -> Result<AsmBlock, BackendError> {
         let mut insts = Vec::new();
-        for inst in &block.insts {
-            self.emit_inst(&block.label, inst, &mut insts)?;
+        for (index, inst) in block.insts.iter().enumerate() {
+            self.emit_inst(&block.label, index, inst, &mut insts)?;
         }
         Ok(AsmBlock {
             label: block.label.clone(),
@@ -186,6 +186,7 @@ impl FunctionEmitter<'_> {
     fn emit_inst(
         &self,
         block_label: &str,
+        inst_index: usize,
         inst: &Inst,
         out: &mut Vec<AsmInst>,
     ) -> Result<(), BackendError> {
@@ -235,6 +236,9 @@ impl FunctionEmitter<'_> {
                     base: addr.base,
                 });
                 Ok(())
+            }
+            Inst::Zero { dst, size } => {
+                self.emit_zero_memory(out, block_label, inst_index, dst, *size)
             }
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
             Inst::Branch {
@@ -351,6 +355,51 @@ impl FunctionEmitter<'_> {
         self.load_operand(out, rhs, rhs_reg)?;
         emit_binary(op, out, dst_reg, lhs_reg, rhs_reg);
         self.store_vreg(out, dst_reg, dst)
+    }
+
+    fn emit_zero_memory(
+        &self,
+        out: &mut Vec<AsmInst>,
+        block_label: &str,
+        inst_index: usize,
+        dst: &Address,
+        size: usize,
+    ) -> Result<(), BackendError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if size % 4 != 0 {
+            return Err(BackendError::lowering(
+                "zero memory size must be a multiple of 4 bytes",
+            ));
+        }
+        let size = i32::try_from(size)
+            .map_err(|_| BackendError::lowering("zero memory size is too large"))?;
+        let addr = self.lower_address(out, dst, &[])?;
+        emit_add_imm(out, Reg::T0, addr.base, addr.imm);
+        emit_add_imm(out, Reg::T1, Reg::T0, size);
+        let loop_label = format!("{}_zero_{}", block_label, inst_index);
+        out.push(AsmInst::Label(loop_label.clone()));
+        out.push(AsmInst::Sw {
+            rs: Reg::Zero,
+            offset: 0,
+            base: Reg::T0,
+        });
+        out.push(AsmInst::Addi {
+            rd: Reg::T0,
+            rs: Reg::T0,
+            imm: 4,
+        });
+        out.push(AsmInst::Sub {
+            rd: Reg::T2,
+            rs1: Reg::T1,
+            rs2: Reg::T0,
+        });
+        out.push(AsmInst::Bnez {
+            rs: Reg::T2,
+            label: loop_label,
+        });
+        Ok(())
     }
 
     fn load_operand(

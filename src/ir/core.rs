@@ -137,6 +137,10 @@ pub enum Inst {
         dst: StoreDest,
         src: Operand,
     },
+    Zero {
+        dst: Address,
+        size: usize,
+    },
     Binary {
         op: BinaryOp,
         dst: VirtualReg,
@@ -175,9 +179,11 @@ impl Inst {
             | Self::AddrOf { dst, .. }
             | Self::Binary { dst, .. } => vec![*dst],
             Self::Call { dst, .. } => dst.iter().copied().collect(),
-            Self::Store { .. } | Self::Branch { .. } | Self::Jump { .. } | Self::Ret { .. } => {
-                Vec::new()
-            }
+            Self::Store { .. }
+            | Self::Zero { .. }
+            | Self::Branch { .. }
+            | Self::Jump { .. }
+            | Self::Ret { .. } => Vec::new(),
         }
     }
 
@@ -195,6 +201,7 @@ impl Inst {
                 collect_address_regs(dst, &mut regs);
                 collect_operand_regs(src, &mut regs);
             }
+            Self::Zero { dst, .. } => collect_address_regs(dst, &mut regs),
             Self::Binary { lhs, rhs, .. } => {
                 collect_operand_regs(lhs, &mut regs);
                 collect_operand_regs(rhs, &mut regs);

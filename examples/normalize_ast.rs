@@ -1,6 +1,6 @@
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
-use lab::sema::normalize_comp_unit;
+use lab::sema::analyze_comp_unit;
 
 fn main() {
     let source = r#"
@@ -38,7 +38,13 @@ int clamp(int value) {
         }
     };
 
-    let normalized = normalize_comp_unit(&unit);
+    let normalized = match analyze_comp_unit(&unit) {
+        Ok((ast, _)) => ast,
+        Err(error) => {
+            eprintln!("semantic error: {error}");
+            std::process::exit(1);
+        }
+    };
 
     println!("Source:\n{source}");
     println!("Frontend AST:\n{unit}");

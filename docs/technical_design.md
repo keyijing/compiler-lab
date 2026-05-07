@@ -9,7 +9,7 @@ Implemented:
 1. lexical analysis
 2. parsing
 3. frontend AST construction
-4. semantic AST normalization
+4. semantic AST construction during analysis
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. repository-owned IR generation from the semantic tree
@@ -46,10 +46,8 @@ Source
 -> Vec<Token>
 -> Parser
 -> frontend::ast::CompUnit
--> sema::ast::normalize_comp_unit
--> sema::ast::CompUnit
--> sema::analyze::analyze_normalized_comp_unit
--> Analysis or SemanticError
+-> sema::analyze::analyze_comp_unit
+-> (sema::ast::CompUnit, Analysis) or SemanticError
 -> ir::generate_program_with_analysis / ir::generate_ir_text
 -> backend::generate_allocated_program
 -> backend::generate_riscv_program / backend::generate_riscv_text
@@ -65,7 +63,7 @@ compiler -ir <input-file> [-o <output-file>]
 
 `-riscv` emits RISC-V assembly text. `-perf` currently emits the same RISC-V assembly text as `-riscv`, but is reserved for optimization-enabled code generation. `-ir` emits the human-readable repository IR. If `-o` is omitted, the selected output is written to stdout.
 
-The analyzer does not mutate the frontend AST. Instead, it works on a normalized semantic tree and returns an `Analysis` containing the resolved symbol table plus per-expression attributes.
+The analyzer does not mutate the frontend AST. Instead, it builds a semantic tree and returns an `Analysis` containing the resolved symbol table plus per-node attributes for expressions and initializer values.
 
 The CLI compile path prepends declarations for the supported runtime library
 functions before lexing:
@@ -185,11 +183,12 @@ The semantic layer lives under `src/sema`.
 
 It is split into:
 
-1. semantic AST normalization
+1. semantic AST construction
 2. semantic types
 3. symbol-table construction
 4. expression attribute synthesis
-5. type checking and control-flow checking
+5. initializer attribute synthesis and zero-completion
+6. type checking and control-flow checking
 
 Detailed design:
 
@@ -266,4 +265,4 @@ The important separation to keep is:
 3. semantic `Type` stays distinct from syntax `BType`
 4. IR lowering consumes semantic `Analysis` facts but does not mutate the semantic tree
 5. backend allocation consumes the unified IR and keeps an explicit separation between values (`VirtualReg`) and source objects (`Object`)
-6. declaration sizes can stay syntax-shaped during normalization and become concrete during semantic analysis
+6. declaration sizes become concrete during semantic analysis before IR lowering

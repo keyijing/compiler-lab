@@ -1,12 +1,10 @@
 use std::fmt;
 
 use crate::frontend::ast::{BType, BTypeKind};
-use crate::sema::ast::{Expr, ExprKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayLength {
     Omitted,
-    Expr(Box<Expr>),
     Const(u64),
 }
 
@@ -121,6 +119,22 @@ impl Type {
             )
             || (self.is_scalar() && target.is_scalar())
     }
+
+    pub fn size(&self) -> Option<usize> {
+        match self {
+            Self::BType { kind, .. } => Some(match kind {
+                BTypeKind::Int | BTypeKind::Bool => 4,
+                BTypeKind::Void => 0,
+            }),
+            Self::Pointer(_) | Self::Function(_) => Some(4),
+            Self::Array { element, length } => {
+                let ArrayLength::Const(length) = length else {
+                    return None;
+                };
+                element.size()?.checked_mul(usize::try_from(*length).ok()?)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,58 +170,12 @@ impl fmt::Display for Type {
                 f.write_str("[")?;
                 match length {
                     ArrayLength::Omitted => {}
-                    ArrayLength::Expr(length) => fmt_type_expr(length, f)?,
                     ArrayLength::Const(length) => write!(f, "{length}")?,
                 }
                 write!(f, "]{element}")
             }
             Self::Function(function) => function.fmt(f),
         }
-    }
-}
-
-fn fmt_type_expr(expr: &Expr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match &expr.kind {
-        ExprKind::Identifier(name) => f.write_str(name),
-        ExprKind::IntLiteral(value) => f.write_str(value),
-        ExprKind::BoolLiteral(value) => write!(f, "{value}"),
-        ExprKind::Unary(unary) => {
-            write!(f, "{}", unary.op)?;
-            fmt_wrapped_expr(&unary.operand, f)
-        }
-        ExprKind::Binary(binary) => {
-            fmt_wrapped_expr(&binary.lhs, f)?;
-            write!(f, " {} ", binary.op)?;
-            fmt_wrapped_expr(&binary.rhs, f)
-        }
-        ExprKind::Call(call) => {
-            fmt_type_expr(&call.callee, f)?;
-            f.write_str("(")?;
-            for (index, arg) in call.args.iter().enumerate() {
-                if index > 0 {
-                    f.write_str(", ")?;
-                }
-                fmt_type_expr(arg, f)?;
-            }
-            f.write_str(")")
-        }
-        ExprKind::Index(index) => {
-            fmt_type_expr(&index.base, f)?;
-            f.write_str("[")?;
-            fmt_type_expr(&index.index, f)?;
-            f.write_str("]")
-        }
-    }
-}
-
-fn fmt_wrapped_expr(expr: &Expr, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match expr.kind {
-        ExprKind::Binary(_) => {
-            f.write_str("(")?;
-            fmt_type_expr(expr, f)?;
-            f.write_str(")")
-        }
-        _ => fmt_type_expr(expr, f),
     }
 }
 
