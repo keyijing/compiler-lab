@@ -113,12 +113,19 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 
 Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
 
-Zero-fill emission materializes the start and end addresses, then loops word by word:
+Zero-fill emission lowers the destination address once, keeps the lowered
+`imm(base)` offset on the store instruction, and advances a scratch copy of the
+base register word by word:
 
-1. compute the first address from the IR `Address`
-2. compute the end address by adding `size`
-3. repeatedly emit `sw zero, 0(ptr)` and increment `ptr` by 4
-4. branch until the pointer reaches the end address
+1. lower the IR `Address` through `lower_address`
+2. copy the lowered base register into a scratch cursor
+3. compute the end cursor by adding `size`
+4. repeatedly emit `sw zero, imm(cursor)` and increment `cursor` by 4
+5. branch until the cursor reaches the end cursor
+
+Each zero-fill loop gets a function-local label of the form
+`{block_label}_zero.{index}`. The index comes from `FunctionEmitter`, so label
+generation does not depend on the instruction's position within a block.
 
 The semantic initializer pass only produces byte counts that correspond to whole scalar or aggregate object sizes, so the backend currently assumes word-sized zero stores for these ranges.
 

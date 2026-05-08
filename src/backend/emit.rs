@@ -86,6 +86,7 @@ fn emit_function(
         frame: layout_frame(function, allocation)?,
         phi_copies,
         exit_label: format!(".L{}_exit", function.label),
+        zero_memory_counter: 0,
     }
     .emit()
 }
@@ -96,17 +97,16 @@ struct FunctionEmitter<'a> {
     frame: FrameInfo,
     phi_copies: PhiCopies,
     exit_label: String,
+    zero_memory_counter: usize,
 }
 
 impl FunctionEmitter<'_> {
-    fn emit(self) -> Result<AsmFunction, BackendError> {
+    fn emit(mut self) -> Result<AsmFunction, BackendError> {
         let prologue = self.emit_prologue()?;
-        let blocks = self
-            .function
-            .blocks
-            .iter()
-            .map(|block| self.emit_block(block))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut blocks = Vec::new();
+        for block in &self.function.blocks {
+            blocks.push(self.emit_block(block)?);
+        }
         let epilogue = self.emit_epilogue()?;
 
         Ok(AsmFunction {
@@ -172,10 +172,10 @@ impl FunctionEmitter<'_> {
         Ok(epilogue)
     }
 
-    fn emit_block(&self, block: &Block) -> Result<AsmBlock, BackendError> {
+    fn emit_block(&mut self, block: &Block) -> Result<AsmBlock, BackendError> {
         let mut insts = Vec::new();
-        for (index, inst) in block.insts.iter().enumerate() {
-            self.emit_inst(&block.label, index, inst, &mut insts)?;
+        for inst in &block.insts {
+            self.emit_inst(&block.label, inst, &mut insts)?;
         }
         Ok(AsmBlock {
             label: block.label.clone(),
@@ -184,9 +184,8 @@ impl FunctionEmitter<'_> {
     }
 
     fn emit_inst(
-        &self,
+        &mut self,
         block_label: &str,
-        inst_index: usize,
         inst: &Inst,
         out: &mut Vec<AsmInst>,
     ) -> Result<(), BackendError> {
@@ -237,9 +236,7 @@ impl FunctionEmitter<'_> {
                 });
                 Ok(())
             }
-            Inst::Zero { dst, size } => {
-                self.emit_zero_memory(out, block_label, inst_index, dst, *size)
-            }
+            Inst::Zero { dst, size } => self.emit_zero_memory(out, block_label, dst, *size),
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
             Inst::Branch {
                 cond,
@@ -358,10 +355,9 @@ impl FunctionEmitter<'_> {
     }
 
     fn emit_zero_memory(
-        &self,
+        &mut self,
         out: &mut Vec<AsmInst>,
         block_label: &str,
-        inst_index: usize,
         dst: &Address,
         size: usize,
     ) -> Result<(), BackendError> {
@@ -375,28 +371,37 @@ impl FunctionEmitter<'_> {
         }
         let size = i32::try_from(size)
             .map_err(|_| BackendError::lowering("zero memory size is too large"))?;
+        let cursor = choose_scratch(&[]);
+        let end = choose_scratch(&[cursor]);
+        let remaining = choose_scratch(&[cursor, end]);
         let addr = self.lower_address(out, dst, &[])?;
-        emit_add_imm(out, Reg::T0, addr.base, addr.imm);
-        emit_add_imm(out, Reg::T1, Reg::T0, size);
-        let loop_label = format!("{}_zero_{}", block_label, inst_index);
+        if cursor != addr.base {
+            out.push(AsmInst::Mv {
+                rd: cursor,
+                rs: addr.base,
+            });
+        }
+        emit_add_imm(out, end, cursor, size);
+        let loop_label = format!("{block_label}_zero.{}", self.zero_memory_counter);
+        self.zero_memory_counter += 1;
         out.push(AsmInst::Label(loop_label.clone()));
         out.push(AsmInst::Sw {
             rs: Reg::Zero,
-            offset: 0,
-            base: Reg::T0,
+            offset: addr.imm,
+            base: cursor,
         });
         out.push(AsmInst::Addi {
-            rd: Reg::T0,
-            rs: Reg::T0,
+            rd: cursor,
+            rs: cursor,
             imm: 4,
         });
         out.push(AsmInst::Sub {
-            rd: Reg::T2,
-            rs1: Reg::T1,
-            rs2: Reg::T0,
+            rd: remaining,
+            rs1: end,
+            rs2: cursor,
         });
         out.push(AsmInst::Bnez {
-            rs: Reg::T2,
+            rs: remaining,
             label: loop_label,
         });
         Ok(())

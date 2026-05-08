@@ -84,9 +84,15 @@ fn lower_global_and_indexing_to_riscv() {
 fn lower_array_zero_initializers_to_loop() {
     let asm = lower("int main() { int values[100] = {1}; return values[0]; }");
 
-    assert!(asm.contains("_zero_"));
-    assert!(asm.contains("sw zero, 0(t0)"));
-    assert!(asm.contains("bnez t2, .Lmain_entry_zero_"));
+    assert!(asm.contains("_zero."));
+    assert!(
+        asm.lines()
+            .any(|line| line.trim_start().starts_with("sw zero, 4("))
+    );
+    assert!(asm.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("bnez ") && line.contains(".Lmain_entry_zero.")
+    }));
     assert!(asm.matches("sw zero").count() < 10);
 }
 
