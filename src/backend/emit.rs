@@ -87,6 +87,7 @@ fn emit_function(
         phi_copies,
         exit_label: format!(".L{}_exit", function.label),
         zero_memory_counter: 0,
+        branch_counter: 0,
     }
     .emit()
 }
@@ -98,6 +99,7 @@ struct FunctionEmitter<'a> {
     phi_copies: PhiCopies,
     exit_label: String,
     zero_memory_counter: usize,
+    branch_counter: usize,
 }
 
 impl FunctionEmitter<'_> {
@@ -258,12 +260,18 @@ impl FunctionEmitter<'_> {
                 }
                 let cond_reg = self.select_reg_for_operand(cond, None)?;
                 self.load_operand(out, cond, cond_reg)?;
+                let taken_label = format!("{block_label}_branch.{}", self.branch_counter);
+                self.branch_counter += 1;
                 out.push(AsmInst::Bnez {
                     rs: cond_reg,
-                    label: then_bb.clone(),
+                    label: taken_label.clone(),
                 });
                 out.push(AsmInst::J {
                     label: else_bb.clone(),
+                });
+                out.push(AsmInst::Label(taken_label));
+                out.push(AsmInst::J {
+                    label: then_bb.clone(),
                 });
                 Ok(())
             }

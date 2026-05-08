@@ -389,6 +389,60 @@ fn emitter_preserves_stack_argument_when_outgoing_offset_needs_scratch() {
 }
 
 #[test]
+fn emitter_keeps_conditional_branch_target_nearby() {
+    let cond = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "select".to_string(),
+            params: vec![cond],
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: ".Lselect_entry".to_string(),
+                    insts: vec![Inst::Branch {
+                        cond: Operand::Reg(cond),
+                        then_bb: ".Lselect_then".to_string(),
+                        else_bb: ".Lselect_else".to_string(),
+                    }],
+                },
+                Block {
+                    label: ".Lselect_then".to_string(),
+                    insts: vec![Inst::Ret {
+                        value: Some(Operand::Imm(1)),
+                    }],
+                },
+                Block {
+                    label: ".Lselect_else".to_string(),
+                    insts: vec![Inst::Ret {
+                        value: Some(Operand::Imm(0)),
+                    }],
+                },
+            ],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "select".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([(cond, RegLocation::Phys(Reg::A0))]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains(
+        "bnez a0, .Lselect_entry_branch.0\n  j .Lselect_else\n.Lselect_entry_branch.0:\n  j .Lselect_then"
+    ));
+    assert!(!asm.contains("bnez a0, .Lselect_then"));
+}
+
+#[test]
 fn backend_prefers_caller_saved_registers_first() {
     let value = VirtualReg(0);
     let ir = Program {

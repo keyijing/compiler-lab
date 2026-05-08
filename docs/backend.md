@@ -111,6 +111,13 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
 7. `Inst::Zero` emits a small loop that stores `zero` across the requested byte range instead of expanding into one store per word in IR or assembly
 
+Conditional branches use a nearby trampoline label instead of branching
+directly to the true successor. The emitter prints `bnez` to a fresh
+`{block_label}_branch.{index}` label, falls through to `j else`, and places
+`j then` at the trampoline label. This keeps the concrete RISC-V conditional
+branch within its short displacement range even when the true successor is far
+away in a long function.
+
 Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
 
 Zero-fill emission lowers the destination address once, keeps the lowered
