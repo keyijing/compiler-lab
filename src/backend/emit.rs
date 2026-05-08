@@ -20,6 +20,9 @@ const ARG_REGS: [Reg; 8] = [
     Reg::A7,
 ];
 
+const BRANCH_RANGE_BYTES: i32 = 4096;
+const JUMP_RANGE_BYTES: i32 = 1_048_576;
+
 type PhiCopies = HashMap<(String, String), Vec<(VirtualReg, Operand)>>;
 
 pub fn emit_asm_program(
@@ -87,7 +90,6 @@ fn emit_function(
         phi_copies,
         exit_label: format!(".L{}_exit", function.label),
         zero_memory_counter: 0,
-        branch_counter: 0,
     }
     .emit()
 }
@@ -99,7 +101,6 @@ struct FunctionEmitter<'a> {
     phi_copies: PhiCopies,
     exit_label: String,
     zero_memory_counter: usize,
-    branch_counter: usize,
 }
 
 impl FunctionEmitter<'_> {
@@ -110,13 +111,17 @@ impl FunctionEmitter<'_> {
             blocks.push(self.emit_block(block)?);
         }
         let epilogue = self.emit_epilogue()?;
+        let body = layout_function_body(
+            &self.function.label,
+            blocks,
+            self.exit_label.clone(),
+            epilogue,
+        )?;
 
         Ok(AsmFunction {
             label: self.function.label.clone(),
             prologue,
-            blocks,
-            epilogue_label: self.exit_label.clone(),
-            epilogue,
+            body,
         })
     }
 
@@ -260,18 +265,12 @@ impl FunctionEmitter<'_> {
                 }
                 let cond_reg = self.select_reg_for_operand(cond, None)?;
                 self.load_operand(out, cond, cond_reg)?;
-                let taken_label = format!("{block_label}_branch.{}", self.branch_counter);
-                self.branch_counter += 1;
                 out.push(AsmInst::Bnez {
                     rs: cond_reg,
-                    label: taken_label.clone(),
+                    label: then_bb.clone(),
                 });
                 out.push(AsmInst::J {
                     label: else_bb.clone(),
-                });
-                out.push(AsmInst::Label(taken_label));
-                out.push(AsmInst::J {
-                    label: then_bb.clone(),
                 });
                 Ok(())
             }
@@ -608,6 +607,195 @@ impl FunctionEmitter<'_> {
                 Ok(())
             }
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LayoutSegment {
+    label: String,
+    insts: Vec<AsmInst>,
+}
+
+fn layout_function_body(
+    function_label: &str,
+    blocks: Vec<AsmBlock>,
+    epilogue_label: String,
+    epilogue: Vec<AsmInst>,
+) -> Result<Vec<AsmInst>, BackendError> {
+    let mut segments = blocks
+        .into_iter()
+        .map(|block| LayoutSegment {
+            label: block.label,
+            insts: block.insts,
+        })
+        .collect::<Vec<_>>();
+    segments.push(LayoutSegment {
+        label: epilogue_label,
+        insts: epilogue,
+    });
+
+    rewrite_fallthroughs(&mut segments);
+
+    let mut body = Vec::new();
+    for segment in segments {
+        body.push(AsmInst::Label(segment.label));
+        body.extend(segment.insts);
+    }
+    relax_long_jumps(function_label, &mut body)?;
+    Ok(body)
+}
+
+fn rewrite_fallthroughs(segments: &mut Vec<LayoutSegment>) {
+    if segments.len() < 2 {
+        return;
+    }
+
+    loop {
+        let mut changed = rewrite_empty_blocks(segments);
+
+        for index in 0..segments.len().saturating_sub(1) {
+            let next_label = segments[index + 1].label.clone();
+            let insts = &mut segments[index].insts;
+
+            if matches!(insts.last(), Some(AsmInst::J { label }) if *label == next_label) {
+                insts.pop();
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn rewrite_empty_blocks(segments: &mut Vec<LayoutSegment>) -> bool {
+    let mut replacements = HashMap::new();
+    let mut next_live_label = None;
+
+    for segment in segments.iter().rev() {
+        if segment.insts.is_empty() {
+            if let Some(target) = next_live_label.clone() {
+                replacements.insert(segment.label.clone(), target);
+            }
+        } else {
+            next_live_label = Some(segment.label.clone());
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+
+    for segment in segments.iter_mut() {
+        for inst in &mut segment.insts {
+            match inst {
+                AsmInst::Bnez { label, .. }
+                | AsmInst::Beqz { label, .. }
+                | AsmInst::J { label } => {
+                    if let Some(target) = replacements.get(label) {
+                        *label = target.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    segments
+        .retain(|segment| !segment.insts.is_empty() || !replacements.contains_key(&segment.label));
+    true
+}
+
+fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(), BackendError> {
+    let mut next_label_index = 0usize;
+    loop {
+        let mut label_offsets = HashMap::new();
+        let mut inst_offsets = Vec::with_capacity(body.len());
+        let mut offset = 0i32;
+        for inst in body.iter() {
+            inst_offsets.push(offset);
+            match inst {
+                AsmInst::Label(label) => {
+                    label_offsets.insert(label.clone(), offset);
+                }
+                _ => offset += estimated_inst_size(inst),
+            }
+        }
+
+        let mut changed = false;
+        let mut index = 0usize;
+
+        while index < body.len() {
+            match body[index].clone() {
+                AsmInst::Bnez { rs, label } | AsmInst::Beqz { rs, label } => {
+                    let target = label_offsets.get(&label).copied().ok_or_else(|| {
+                        BackendError::lowering(format!("unknown jump target `{label}`"))
+                    })?;
+                    let distance = target
+                        .checked_sub(inst_offsets[index])
+                        .ok_or_else(|| BackendError::lowering("jump target distance overflow"))?;
+                    if !(-BRANCH_RANGE_BYTES..BRANCH_RANGE_BYTES).contains(&distance) {
+                        let skip = format!(".L{function_label}_long_branch.{next_label_index}");
+                        next_label_index += 1;
+                        let inverted = match &body[index] {
+                            AsmInst::Bnez { .. } => AsmInst::Beqz {
+                                rs,
+                                label: skip.clone(),
+                            },
+                            AsmInst::Beqz { .. } => AsmInst::Bnez {
+                                rs,
+                                label: skip.clone(),
+                            },
+                            _ => unreachable!("matched conditional branch above"),
+                        };
+                        body.splice(
+                            index..=index,
+                            [inverted, AsmInst::J { label }, AsmInst::Label(skip)],
+                        );
+                        changed = true;
+                        index += 3;
+                    } else {
+                        index += 1;
+                    }
+                }
+                AsmInst::J { label } => {
+                    let target = label_offsets.get(&label).copied().ok_or_else(|| {
+                        BackendError::lowering(format!("unknown jump target `{label}`"))
+                    })?;
+                    let distance = target
+                        .checked_sub(inst_offsets[index])
+                        .ok_or_else(|| BackendError::lowering("jump target distance overflow"))?;
+                    if !(-JUMP_RANGE_BYTES..JUMP_RANGE_BYTES).contains(&distance) {
+                        body.splice(
+                            index..=index,
+                            [
+                                AsmInst::La { rd: Reg::T0, label },
+                                AsmInst::Jr { rs: Reg::T0 },
+                            ],
+                        );
+                        changed = true;
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn estimated_inst_size(inst: &AsmInst) -> i32 {
+    match inst {
+        AsmInst::Label(_) => 0,
+        AsmInst::Li { .. } | AsmInst::La { .. } | AsmInst::Call { .. } => 8,
+        _ => 4,
     }
 }
 

@@ -111,18 +111,13 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
 7. `Inst::Zero` emits a small loop that stores `zero` across the requested byte range instead of expanding into one store per word in IR or assembly
 
-Conditional branches use a nearby trampoline label instead of branching
-directly to the true successor. The emitter prints `bnez` to a fresh
-`{block_label}_branch.{index}` label, falls through to `j else`, and places
-`j then` at the trampoline label. This keeps the concrete RISC-V conditional
-branch within its short displacement range even when the true successor is far
-away in a long function.
+Function emission is split into two steps. First, `emit_block` lowers each IR basic block into an `AsmBlock` without knowing the final fallthrough context. Then `layout_function_body` appends the blocks and the epilogue in order, redirects targets of empty blocks to the next non-empty block, inserts labels into a flat instruction stream, and removes unconditional `j` instructions whose target is the immediately following block. Empty-block rewriting and fallthrough-jump removal run to a fixed point, because deleting a jump can make another block empty. Empty trailing labels that cannot be redirected remain in the final stream as labels only.
+
+After layout, the backend relaxes jumps that exceed the concrete RISC-V displacement range. Far conditional branches are inverted to skip over a `j target`, so the remaining conditional branch only reaches a nearby label. Far unconditional jumps expand to `la t0, target` followed by `jr t0`.
 
 Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
 
-Zero-fill emission lowers the destination address once, keeps the lowered
-`imm(base)` offset on the store instruction, and advances a scratch copy of the
-base register word by word:
+Zero-fill emission lowers the destination address once, keeps the lowered `imm(base)` offset on the store instruction, and advances a scratch copy of the base register word by word:
 
 1. lower the IR `Address` through `lower_address`
 2. copy the lowered base register into a scratch cursor
@@ -130,9 +125,7 @@ base register word by word:
 4. repeatedly emit `sw zero, imm(cursor)` and increment `cursor` by 4
 5. branch until the cursor reaches the end cursor
 
-Each zero-fill loop gets a function-local label of the form
-`{block_label}_zero.{index}`. The index comes from `FunctionEmitter`, so label
-generation does not depend on the instruction's position within a block.
+Each zero-fill loop gets a function-local label of the form `{block_label}_zero.{index}`. The index comes from `FunctionEmitter`, so label generation does not depend on the instruction's position within a block.
 
 The semantic initializer pass only produces byte counts that correspond to whole scalar or aggregate object sizes, so the backend currently assumes word-sized zero stores for these ranges.
 

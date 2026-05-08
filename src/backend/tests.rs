@@ -53,7 +53,7 @@ fn lower_phi_short_circuit_value_to_riscv() {
     let asm = lower("int main() { int x = 1; return x && 1; }");
 
     assert!(asm.contains("li"));
-    assert!(asm.contains("bnez"));
+    assert!(asm.contains("bnez") || asm.contains("beqz"));
     assert!(asm.contains("ret"));
 }
 
@@ -389,7 +389,7 @@ fn emitter_preserves_stack_argument_when_outgoing_offset_needs_scratch() {
 }
 
 #[test]
-fn emitter_keeps_conditional_branch_target_nearby() {
+fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
     let cond = VirtualReg(0);
     let ir = Program {
         globals: Vec::new(),
@@ -436,10 +436,167 @@ fn emitter_keeps_conditional_branch_target_nearby() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains(
-        "bnez a0, .Lselect_entry_branch.0\n  j .Lselect_else\n.Lselect_entry_branch.0:\n  j .Lselect_then"
-    ));
-    assert!(!asm.contains("bnez a0, .Lselect_then"));
+    assert!(asm.contains("bnez a0, .Lselect_then\n  j .Lselect_else"));
+    assert!(!asm.contains("beqz a0, .Lselect_else"));
+    assert!(!asm.contains("_branch."));
+}
+
+#[test]
+fn emitter_removes_jump_to_next_block() {
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "fall".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: ".Lfall_entry".to_string(),
+                    insts: vec![Inst::Jump {
+                        target: ".Lfall_next".to_string(),
+                    }],
+                },
+                Block {
+                    label: ".Lfall_next".to_string(),
+                    insts: vec![Inst::Ret {
+                        value: Some(Operand::Imm(0)),
+                    }],
+                },
+            ],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "fall".to_string(),
+            FunctionAllocation {
+                locations: HashMap::new(),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains(".Lfall_next:"));
+    assert!(!asm.contains(".Lfall_entry:"));
+    assert!(!asm.contains("j .Lfall_next"));
+}
+
+#[test]
+fn emitter_redirects_empty_block_targets_to_next_block() {
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "fall".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: ".Lfall_entry".to_string(),
+                    insts: vec![Inst::Jump {
+                        target: ".Lfall_empty".to_string(),
+                    }],
+                },
+                Block {
+                    label: ".Lfall_empty".to_string(),
+                    insts: Vec::new(),
+                },
+                Block {
+                    label: ".Lfall_next".to_string(),
+                    insts: vec![Inst::Ret {
+                        value: Some(Operand::Imm(0)),
+                    }],
+                },
+            ],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "fall".to_string(),
+            FunctionAllocation {
+                locations: HashMap::new(),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains(".Lfall_next:"));
+    assert!(!asm.contains(".Lfall_entry:"));
+    assert!(!asm.contains(".Lfall_empty:"));
+    assert!(!asm.contains("j .Lfall_empty"));
+    assert!(!asm.contains("j .Lfall_next"));
+}
+
+#[test]
+fn emitter_expands_far_conditional_branch_after_layout() {
+    let cond = VirtualReg(0);
+    let mut blocks = vec![
+        Block {
+            label: ".Lselect_entry".to_string(),
+            insts: vec![Inst::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: ".Lselect_then".to_string(),
+                else_bb: ".Lselect_else".to_string(),
+            }],
+        },
+        Block {
+            label: ".Lselect_else".to_string(),
+            insts: vec![Inst::Ret {
+                value: Some(Operand::Imm(0)),
+            }],
+        },
+    ];
+    for index in 0..900 {
+        blocks.push(Block {
+            label: format!(".Lselect_pad_{index}"),
+            insts: vec![Inst::Ret {
+                value: Some(Operand::Imm(index)),
+            }],
+        });
+    }
+    blocks.push(Block {
+        label: ".Lselect_then".to_string(),
+        insts: vec![Inst::Ret {
+            value: Some(Operand::Imm(1)),
+        }],
+    });
+
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "select".to_string(),
+            params: vec![cond],
+            objects: Vec::new(),
+            blocks,
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "select".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([(cond, RegLocation::Phys(Reg::A0))]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(
+        asm.contains("beqz a0, .Lselect_long_branch.0\n  j .Lselect_then\n.Lselect_long_branch.0:")
+    );
+    assert!(!asm.contains("bnez a0, .Lselect_then\n.Lselect_else:"));
 }
 
 #[test]

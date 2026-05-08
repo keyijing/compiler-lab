@@ -85,9 +85,7 @@ pub enum AsmData {
 pub struct AsmFunction {
     pub label: String,
     pub prologue: Vec<AsmInst>,
-    pub blocks: Vec<AsmBlock>,
-    pub epilogue_label: String,
-    pub epilogue: Vec<AsmInst>,
+    pub body: Vec<AsmInst>,
 }
 
 impl AsmFunction {
@@ -97,18 +95,11 @@ impl AsmFunction {
         for inst in &self.prologue {
             writeln!(out, "  {inst}")?;
         }
-        for block in &self.blocks {
-            writeln!(out, "{}:", block.label)?;
-            for inst in &block.insts {
-                match inst {
-                    AsmInst::Label(label) => writeln!(out, "{label}:")?,
-                    _ => writeln!(out, "  {inst}")?,
-                }
+        for inst in &self.body {
+            match inst {
+                AsmInst::Label(label) => writeln!(out, "{label}:")?,
+                _ => writeln!(out, "  {inst}")?,
             }
-        }
-        writeln!(out, "{}:", self.epilogue_label)?;
-        for inst in &self.epilogue {
-            writeln!(out, "  {inst}")?;
         }
         Ok(())
     }
@@ -216,7 +207,9 @@ pub enum AsmInst {
     Sw { rs: Reg, offset: i32, base: Reg },
     Label(String),
     Bnez { rs: Reg, label: String },
+    Beqz { rs: Reg, label: String },
     J { label: String },
+    Jr { rs: Reg },
     Call { label: String },
     Ret,
 }
@@ -247,7 +240,9 @@ impl fmt::Display for AsmInst {
             Self::Sw { rs, offset, base } => write!(f, "sw {rs}, {offset}({base})"),
             Self::Label(label) => write!(f, "{label}:"),
             Self::Bnez { rs, label } => write!(f, "bnez {rs}, {label}"),
+            Self::Beqz { rs, label } => write!(f, "beqz {rs}, {label}"),
             Self::J { label } => write!(f, "j {label}"),
+            Self::Jr { rs } => write!(f, "jr {rs}"),
             Self::Call { label } => write!(f, "call {label}"),
             Self::Ret => f.write_str("ret"),
         }
