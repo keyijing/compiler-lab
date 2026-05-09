@@ -477,8 +477,8 @@ fn emitter_removes_jump_to_next_block() {
         .to_text()
         .unwrap();
 
+    assert!(asm.contains(".Lfall_entry:"));
     assert!(asm.contains(".Lfall_next:"));
-    assert!(!asm.contains(".Lfall_entry:"));
     assert!(!asm.contains("j .Lfall_next"));
 }
 
@@ -528,9 +528,9 @@ fn emitter_redirects_empty_block_targets_to_next_block() {
         .to_text()
         .unwrap();
 
+    assert!(asm.contains(".Lfall_entry:"));
+    assert!(asm.contains(".Lfall_empty:"));
     assert!(asm.contains(".Lfall_next:"));
-    assert!(!asm.contains(".Lfall_entry:"));
-    assert!(!asm.contains(".Lfall_empty:"));
     assert!(!asm.contains("j .Lfall_empty"));
     assert!(!asm.contains("j .Lfall_next"));
 }

@@ -647,7 +647,11 @@ fn layout_function_body(
         insts: epilogue,
     });
 
-    rewrite_fallthroughs(&mut segments);
+    for index in (0..segments.len()).rev() {
+        if jumps_to_fallthrough_label(&segments, index) {
+            segments[index].insts.pop();
+        }
+    }
 
     let mut body = Vec::new();
     for segment in segments {
@@ -658,96 +662,34 @@ fn layout_function_body(
     Ok(body)
 }
 
-fn rewrite_fallthroughs(segments: &mut Vec<LayoutSegment>) {
-    if segments.len() < 2 {
-        return;
-    }
+fn jumps_to_fallthrough_label(segments: &[LayoutSegment], index: usize) -> bool {
+    let Some(AsmInst::J { label }) = segments[index].insts.last() else {
+        return false;
+    };
 
-    loop {
-        let mut changed = rewrite_empty_blocks(segments);
-
-        for index in 0..segments.len().saturating_sub(1) {
-            let next_label = segments[index + 1].label.clone();
-            let insts = &mut segments[index].insts;
-
-            if matches!(insts.last(), Some(AsmInst::J { label }) if *label == next_label) {
-                insts.pop();
-                changed = true;
-            }
+    for segment in segments.iter().skip(index + 1) {
+        if segment.label == *label {
+            return true;
         }
-
-        if !changed {
+        if !segment.insts.is_empty() {
             break;
         }
     }
-}
-
-fn rewrite_empty_blocks(segments: &mut Vec<LayoutSegment>) -> bool {
-    let mut replacements = HashMap::new();
-    let mut next_live_label = None;
-
-    for segment in segments.iter().rev() {
-        if segment.insts.is_empty() {
-            if let Some(target) = next_live_label.clone() {
-                replacements.insert(segment.label.clone(), target);
-            }
-        } else {
-            next_live_label = Some(segment.label.clone());
-        }
-    }
-
-    if replacements.is_empty() {
-        return false;
-    }
-
-    for segment in segments.iter_mut() {
-        for inst in &mut segment.insts {
-            match inst {
-                AsmInst::Bnez { label, .. }
-                | AsmInst::Beqz { label, .. }
-                | AsmInst::J { label } => {
-                    if let Some(target) = replacements.get(label) {
-                        *label = target.clone();
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    segments
-        .retain(|segment| !segment.insts.is_empty() || !replacements.contains_key(&segment.label));
-    true
+    false
 }
 
 fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(), BackendError> {
     let mut next_label_index = 0usize;
     loop {
-        let mut label_offsets = HashMap::new();
-        let mut inst_offsets = Vec::with_capacity(body.len());
-        let mut offset = 0i32;
-        for inst in body.iter() {
-            inst_offsets.push(offset);
-            match inst {
-                AsmInst::Label(label) => {
-                    label_offsets.insert(label.clone(), offset);
-                }
-                _ => offset += estimated_inst_size(inst),
-            }
-        }
-
+        let inst_offsets = inst_offsets(body);
+        let label_offsets = label_offsets(body, &inst_offsets);
         let mut changed = false;
         let mut index = 0usize;
 
         while index < body.len() {
             match body[index].clone() {
                 AsmInst::Bnez { rs, label } | AsmInst::Beqz { rs, label } => {
-                    let target = label_offsets.get(&label).copied().ok_or_else(|| {
-                        BackendError::lowering(format!("unknown jump target `{label}`"))
-                    })?;
-                    let distance = target
-                        .checked_sub(inst_offsets[index])
-                        .ok_or_else(|| BackendError::lowering("jump target distance overflow"))?;
+                    let distance = jump_distance(inst_offsets[index], &label, &label_offsets)?;
                     if !(-BRANCH_RANGE_BYTES..BRANCH_RANGE_BYTES).contains(&distance) {
                         let skip = format!(".L{function_label}_long_branch.{next_label_index}");
                         next_label_index += 1;
@@ -773,18 +715,14 @@ fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(),
                     }
                 }
                 AsmInst::J { label } => {
-                    let target = label_offsets.get(&label).copied().ok_or_else(|| {
-                        BackendError::lowering(format!("unknown jump target `{label}`"))
-                    })?;
-                    let distance = target
-                        .checked_sub(inst_offsets[index])
-                        .ok_or_else(|| BackendError::lowering("jump target distance overflow"))?;
+                    let distance = jump_distance(inst_offsets[index], &label, &label_offsets)?;
                     if !(-JUMP_RANGE_BYTES..JUMP_RANGE_BYTES).contains(&distance) {
+                        let scratch = choose_scratch(&[]);
                         body.splice(
                             index..=index,
                             [
-                                AsmInst::La { rd: Reg::T0, label },
-                                AsmInst::Jr { rs: Reg::T0 },
+                                AsmInst::La { rd: scratch, label },
+                                AsmInst::Jr { rs: scratch },
                             ],
                         );
                         changed = true;
@@ -802,6 +740,41 @@ fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(),
         }
     }
     Ok(())
+}
+
+fn inst_offsets(body: &[AsmInst]) -> Vec<i32> {
+    let mut offset = 0i32;
+    body.iter()
+        .map(|inst| {
+            let inst_offset = offset;
+            offset += estimated_inst_size(inst);
+            inst_offset
+        })
+        .collect()
+}
+
+fn label_offsets(body: &[AsmInst], inst_offsets: &[i32]) -> HashMap<String, i32> {
+    body.iter()
+        .zip(inst_offsets)
+        .filter_map(|(inst, inst_offset)| match inst {
+            AsmInst::Label(label) => Some((label.clone(), *inst_offset)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn jump_distance(
+    inst_offset: i32,
+    label: &str,
+    label_offsets: &HashMap<String, i32>,
+) -> Result<i32, BackendError> {
+    let target = label_offsets
+        .get(label)
+        .copied()
+        .ok_or_else(|| BackendError::lowering(format!("unknown jump target `{label}`")))?;
+    target
+        .checked_sub(inst_offset)
+        .ok_or_else(|| BackendError::lowering("jump target distance overflow"))
 }
 
 fn estimated_inst_size(inst: &AsmInst) -> i32 {
