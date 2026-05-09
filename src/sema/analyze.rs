@@ -133,8 +133,8 @@ impl Analyzer {
                 .collect::<Result<Vec<_>, _>>()?,
             span: func.span,
         };
-        let resolved_func = self.resolve_func_signature(&func)?;
-        self.symbols.declare_function(&resolved_func, false)?;
+        self.record_function_attributes(&func);
+        self.symbols.declare_function(&func, false)?;
         Ok(func)
     }
 
@@ -151,11 +151,11 @@ impl Analyzer {
                 .collect::<Result<Vec<_>, _>>()?,
             span: func.decl.span,
         };
-        let resolved_decl = self.resolve_func_signature(&func_decl)?;
+        self.record_function_attributes(&func_decl);
 
-        self.symbols.declare_function(&resolved_decl, true)?;
-        self.symbols.enter_function_scope(&resolved_decl);
-        for param in &resolved_decl.params {
+        self.symbols.declare_function(&func_decl, true)?;
+        self.symbols.enter_function_scope(&func_decl);
+        for param in &func_decl.params {
             self.symbols.declare_param(param)?;
         }
         let body = self.analyze_block(&func.body);
@@ -166,9 +166,8 @@ impl Analyzer {
         })
     }
 
-    fn resolve_func_signature(&mut self, func: &FuncDecl) -> Result<FuncDecl, SemanticError> {
-        let mut resolved_func = func.clone();
-        for param in &mut resolved_func.params {
+    fn record_function_attributes(&mut self, func: &FuncDecl) {
+        for param in &func.params {
             self.attributes.insert(
                 param.id,
                 Attributes {
@@ -183,17 +182,12 @@ impl Analyzer {
             Attributes {
                 ty: Type::Function(FunctionType {
                     return_type: Box::new(Type::from_btype(func.return_type)),
-                    params: resolved_func
-                        .params
-                        .iter()
-                        .map(|param| param.ty.clone())
-                        .collect(),
+                    params: func.params.iter().map(|param| param.ty.clone()).collect(),
                 }),
                 is_lvalue: false,
                 value: None,
             },
         );
-        Ok(resolved_func)
     }
 
     fn analyze_decl(&mut self, decl: &syntax::Decl) -> Result<Vec<Decl>, SemanticError> {
