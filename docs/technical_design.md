@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This document describes the current implemented frontend, semantic-analysis, IR-generation, and backend design in this repository.
+This document describes the current implemented frontend, semantic-analysis, IR-generation, optimization, and backend design in this repository.
 
 Implemented:
 
@@ -13,11 +13,8 @@ Implemented:
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. repository-owned IR generation from the semantic tree
-8. physical register allocation and RISC-V assembly text emission
-
-Not implemented yet:
-
-1. optimization passes
+8. conservative IR cleanup optimization
+9. physical register allocation and RISC-V assembly text emission
 
 This document is the top-level design overview.
 
@@ -28,6 +25,12 @@ Detailed semantic-analysis design now lives in:
 Detailed IR-generation design now lives in:
 
 `docs/ir.md`
+
+Detailed optimization design now lives in:
+
+`docs/opt.md`
+
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`: unreachable block removal, unreachable `Phi` incoming removal, and empty jump-forwarding block removal when doing so is safe for `Phi` edges.
 
 Detailed backend design now lives in:
 
@@ -48,10 +51,14 @@ Source
 -> frontend::ast::CompUnit
 -> sema::analyze::analyze_comp_unit
 -> (sema::ast::CompUnit, Analysis) or SemanticError
--> ir::generate_program_with_analysis / ir::generate_ir_text
+-> ir::generate_program_with_analysis
+-> opt::optimize_program
+-> ir::generate_ir_text or backend input
 -> backend::generate_allocated_program
 -> backend::generate_riscv_program / backend::generate_riscv_text
 ```
+
+`ir::generate_program_with_analysis` returns raw IR. The CLI passes that raw `Program` through `opt::optimize_program(program) -> Program` before either `-ir` formatting or backend emission.
 
 The CLI accepts one output mode flag:
 
@@ -61,7 +68,7 @@ compiler -perf <input-file> [-o <output-file>]
 compiler -ir <input-file> [-o <output-file>]
 ```
 
-`-riscv` emits RISC-V assembly text. `-perf` currently emits the same RISC-V assembly text as `-riscv`, but is reserved for optimization-enabled code generation. `-ir` emits the human-readable repository IR. If `-o` is omitted, the selected output is written to stdout.
+`-riscv` emits RISC-V assembly text. `-perf` currently emits the same RISC-V assembly text as `-riscv`, but is reserved for more optimization-enabled code generation. `-ir` emits the human-readable optimized repository IR. If `-o` is omitted, the selected output is written to stdout.
 
 The analyzer does not mutate the frontend AST. Instead, it builds a semantic tree and returns an `Analysis` containing the resolved symbol table plus per-node attributes for expressions and initializer values.
 
@@ -111,6 +118,10 @@ src/
 │   ├── error.rs
 │   ├── format.rs
 │   ├── gen.rs
+│   ├── mod.rs
+│   └── tests.rs
+├── opt/
+│   ├── cleanup.rs
 │   ├── mod.rs
 │   └── tests.rs
 ├── backend/
@@ -251,7 +262,7 @@ The current design leaves clear next steps:
 
 1. extend frontend declarators beyond the current array form
 2. extend semantic `Type` with more scalar kinds
-3. add optimization passes on top of the unified IR
+3. add more optimization passes on top of the unified IR
 4. improve register allocation and instruction selection
 5. preserve additional semantic facts only when later passes need them
 

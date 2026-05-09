@@ -8,16 +8,17 @@ use crate::backend::{
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, Program, VirtualReg,
-    generate_program_with_analysis,
+    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, Program, Terminator,
+    VirtualReg, generate_program_with_analysis,
 };
+use crate::opt::optimize_program;
 use crate::sema::analyze_comp_unit;
 
 fn lower(source: &str) -> String {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
-    let program = generate_program_with_analysis(&ast, analysis).unwrap();
+    let program = optimize_program(generate_program_with_analysis(&ast, analysis).unwrap());
     generate_riscv_text(&program).unwrap()
 }
 
@@ -25,7 +26,7 @@ fn lower_ir(source: &str) -> crate::ir::Program {
     let tokens = Lexer::tokenize(source).unwrap();
     let unit = parse_comp_unit(tokens).unwrap();
     let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
-    generate_program_with_analysis(&ast, analysis).unwrap()
+    optimize_program(generate_program_with_analysis(&ast, analysis).unwrap())
 }
 
 #[test]
@@ -136,8 +137,7 @@ fn lowered_ir_tracks_objects_and_core_insts() {
     assert!(
         main.blocks
             .iter()
-            .flat_map(|block| block.insts.iter())
-            .any(|inst| matches!(inst, Inst::Ret { .. }))
+            .any(|block| matches!(block.terminator, Some(Terminator::Ret { .. })))
     );
 
     let add1 = lowered
@@ -212,17 +212,15 @@ fn emitter_uses_allocated_registers_for_binary_operands() {
             objects: Vec::new(),
             blocks: vec![Block {
                 label: ".Lsum_entry".to_string(),
-                insts: vec![
-                    Inst::Binary {
-                        op: BinaryOp::Add,
-                        dst,
-                        lhs: Operand::Reg(lhs),
-                        rhs: Operand::Reg(rhs),
-                    },
-                    Inst::Ret {
-                        value: Some(Operand::Reg(dst)),
-                    },
-                ],
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst,
+                    lhs: Operand::Reg(lhs),
+                    rhs: Operand::Reg(rhs),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(dst)),
+                }),
             }],
         }],
     };
@@ -261,17 +259,15 @@ fn emitter_preserves_rhs_when_dst_register_overlaps() {
             objects: Vec::new(),
             blocks: vec![Block {
                 label: ".Lnegate_entry".to_string(),
-                insts: vec![
-                    Inst::Binary {
-                        op: BinaryOp::Sub,
-                        dst,
-                        lhs: Operand::Imm(0),
-                        rhs: Operand::Reg(rhs),
-                    },
-                    Inst::Ret {
-                        value: Some(Operand::Reg(dst)),
-                    },
-                ],
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Sub,
+                    dst,
+                    lhs: Operand::Imm(0),
+                    rhs: Operand::Reg(rhs),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(dst)),
+                }),
             }],
         }],
     };
@@ -318,13 +314,11 @@ fn emitter_preserves_store_source_when_pointer_offset_needs_scratch() {
             objects: Vec::new(),
             blocks: vec![Block {
                 label: ".Lstore_far_entry".to_string(),
-                insts: vec![
-                    Inst::Store {
-                        dst: Address::Mem(Mem { base, offset: 4096 }),
-                        src: Operand::Imm(7),
-                    },
-                    Inst::Ret { value: None },
-                ],
+                insts: vec![Inst::Store {
+                    dst: Address::Mem(Mem { base, offset: 4096 }),
+                    src: Operand::Imm(7),
+                }],
+                terminator: Some(Terminator::Ret { value: None }),
             }],
         }],
     };
@@ -358,14 +352,12 @@ fn emitter_preserves_stack_argument_when_outgoing_offset_needs_scratch() {
             objects: Vec::new(),
             blocks: vec![Block {
                 label: ".Lcaller_entry".to_string(),
-                insts: vec![
-                    Inst::Call {
-                        dst: None,
-                        callee: "many".to_string(),
-                        args,
-                    },
-                    Inst::Ret { value: None },
-                ],
+                insts: vec![Inst::Call {
+                    dst: None,
+                    callee: "many".to_string(),
+                    args,
+                }],
+                terminator: Some(Terminator::Ret { value: None }),
             }],
         }],
     };
@@ -400,23 +392,26 @@ fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
             blocks: vec![
                 Block {
                     label: ".Lselect_entry".to_string(),
-                    insts: vec![Inst::Branch {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Branch {
                         cond: Operand::Reg(cond),
                         then_bb: ".Lselect_then".to_string(),
                         else_bb: ".Lselect_else".to_string(),
-                    }],
+                    }),
                 },
                 Block {
                     label: ".Lselect_then".to_string(),
-                    insts: vec![Inst::Ret {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
                         value: Some(Operand::Imm(1)),
-                    }],
+                    }),
                 },
                 Block {
                     label: ".Lselect_else".to_string(),
-                    insts: vec![Inst::Ret {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
                         value: Some(Operand::Imm(0)),
-                    }],
+                    }),
                 },
             ],
         }],
@@ -452,15 +447,17 @@ fn emitter_removes_jump_to_next_block() {
             blocks: vec![
                 Block {
                     label: ".Lfall_entry".to_string(),
-                    insts: vec![Inst::Jump {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Jump {
                         target: ".Lfall_next".to_string(),
-                    }],
+                    }),
                 },
                 Block {
                     label: ".Lfall_next".to_string(),
-                    insts: vec![Inst::Ret {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
                         value: Some(Operand::Imm(0)),
-                    }],
+                    }),
                 },
             ],
         }],
@@ -496,19 +493,22 @@ fn emitter_redirects_empty_block_targets_to_next_block() {
             blocks: vec![
                 Block {
                     label: ".Lfall_entry".to_string(),
-                    insts: vec![Inst::Jump {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Jump {
                         target: ".Lfall_empty".to_string(),
-                    }],
+                    }),
                 },
                 Block {
                     label: ".Lfall_empty".to_string(),
                     insts: Vec::new(),
+                    terminator: None,
                 },
                 Block {
                     label: ".Lfall_next".to_string(),
-                    insts: vec![Inst::Ret {
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
                         value: Some(Operand::Imm(0)),
-                    }],
+                    }),
                 },
             ],
         }],
@@ -541,32 +541,36 @@ fn emitter_expands_far_conditional_branch_after_layout() {
     let mut blocks = vec![
         Block {
             label: ".Lselect_entry".to_string(),
-            insts: vec![Inst::Branch {
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
                 cond: Operand::Reg(cond),
                 then_bb: ".Lselect_then".to_string(),
                 else_bb: ".Lselect_else".to_string(),
-            }],
+            }),
         },
         Block {
             label: ".Lselect_else".to_string(),
-            insts: vec![Inst::Ret {
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
                 value: Some(Operand::Imm(0)),
-            }],
+            }),
         },
     ];
     for index in 0..900 {
         blocks.push(Block {
             label: format!(".Lselect_pad_{index}"),
-            insts: vec![Inst::Ret {
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
                 value: Some(Operand::Imm(index)),
-            }],
+            }),
         });
     }
     blocks.push(Block {
         label: ".Lselect_then".to_string(),
-        insts: vec![Inst::Ret {
+        insts: Vec::new(),
+        terminator: Some(Terminator::Ret {
             value: Some(Operand::Imm(1)),
-        }],
+        }),
     });
 
     let ir = Program {
@@ -610,15 +614,13 @@ fn backend_prefers_caller_saved_registers_first() {
             objects: Vec::new(),
             blocks: vec![Block {
                 label: "entry".to_string(),
-                insts: vec![
-                    Inst::Load {
-                        dst: value,
-                        src: LoadSource::Imm(1),
-                    },
-                    Inst::Ret {
-                        value: Some(Operand::Reg(value)),
-                    },
-                ],
+                insts: vec![Inst::Load {
+                    dst: value,
+                    src: LoadSource::Imm(1),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(value)),
+                }),
             }],
         }],
     };
@@ -654,9 +656,6 @@ fn backend_can_allocate_all_temporary_registers() {
         });
         acc = dst;
     }
-    insts.push(Inst::Ret {
-        value: Some(Operand::Reg(acc)),
-    });
     let ir = Program {
         globals: Vec::new(),
         functions: vec![Function {
@@ -666,6 +665,9 @@ fn backend_can_allocate_all_temporary_registers() {
             blocks: vec![Block {
                 label: "entry".to_string(),
                 insts,
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(acc)),
+                }),
             }],
         }],
     };
@@ -718,10 +720,10 @@ fn backend_uses_callee_saved_registers_for_values_live_across_calls() {
                         callee: "touch".to_string(),
                         args: Vec::new(),
                     },
-                    Inst::Ret {
-                        value: Some(Operand::Reg(value)),
-                    },
                 ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(value)),
+                }),
             }],
         }],
     };

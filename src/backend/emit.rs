@@ -6,7 +6,7 @@ use crate::backend::frame::{FrameInfo, layout_frame};
 use crate::backend::regalloc::{AllocatedProgram, FunctionAllocation, RegLocation};
 use crate::ir::{
     Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Operand, Program, Section,
-    VirtualReg,
+    Terminator, VirtualReg,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -184,6 +184,9 @@ impl FunctionEmitter<'_> {
         for inst in &block.insts {
             self.emit_inst(&block.label, inst, &mut insts)?;
         }
+        if let Some(terminator) = &block.terminator {
+            self.emit_terminator(&block.label, terminator, &mut insts)?;
+        }
         Ok(AsmBlock {
             label: block.label.clone(),
             insts,
@@ -245,7 +248,34 @@ impl FunctionEmitter<'_> {
             }
             Inst::Zero { dst, size } => self.emit_zero_memory(out, block_label, dst, *size),
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
-            Inst::Branch {
+            Inst::Call { dst, callee, args } => {
+                for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
+                    self.load_operand(out, arg, ARG_REGS[index])?;
+                }
+                for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
+                    let arg_reg = self.select_reg_for_operand(arg, None)?;
+                    self.load_operand(out, arg, arg_reg)?;
+                    self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4)?;
+                }
+                out.push(AsmInst::Call {
+                    label: callee.clone(),
+                });
+                if let Some(dst) = dst {
+                    self.store_vreg(out, Reg::A0, *dst)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_terminator(
+        &mut self,
+        block_label: &str,
+        terminator: &Terminator,
+        out: &mut Vec<AsmInst>,
+    ) -> Result<(), BackendError> {
+        match terminator {
+            Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
@@ -274,31 +304,14 @@ impl FunctionEmitter<'_> {
                 });
                 Ok(())
             }
-            Inst::Jump { target: jump_dst } => {
+            Terminator::Jump { target: jump_dst } => {
                 self.emit_phi_copies(out, block_label, jump_dst)?;
                 out.push(AsmInst::J {
                     label: jump_dst.clone(),
                 });
                 Ok(())
             }
-            Inst::Call { dst, callee, args } => {
-                for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
-                    self.load_operand(out, arg, ARG_REGS[index])?;
-                }
-                for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
-                    let arg_reg = self.select_reg_for_operand(arg, None)?;
-                    self.load_operand(out, arg, arg_reg)?;
-                    self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4)?;
-                }
-                out.push(AsmInst::Call {
-                    label: callee.clone(),
-                });
-                if let Some(dst) = dst {
-                    self.store_vreg(out, Reg::A0, *dst)?;
-                }
-                Ok(())
-            }
-            Inst::Ret { value } => {
+            Terminator::Ret { value } => {
                 if let Some(value) = value.as_ref() {
                     self.load_operand(out, value, Reg::A0)?;
                 }

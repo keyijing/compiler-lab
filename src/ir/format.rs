@@ -1,6 +1,6 @@
 use std::fmt::{self, Write};
 
-use crate::ir::{Data, Global, Inst, Program, Section};
+use crate::ir::{Data, Global, Inst, Program, Section, Terminator};
 
 pub fn generate_ir_text(program: &Program) -> Result<String, fmt::Error> {
     program.to_text()
@@ -26,6 +26,9 @@ impl Program {
                 writeln!(out, "{}:", block.label)?;
                 for inst in &block.insts {
                     writeln!(out, "  {}", FormatInst(inst))?;
+                }
+                if let Some(terminator) = &block.terminator {
+                    writeln!(out, "  {}", FormatTerminator(terminator))?;
                 }
             }
             writeln!(out, "}}")?;
@@ -77,12 +80,6 @@ impl fmt::Display for FormatInst<'_> {
             Inst::Store { dst, src } => write!(f, "store {src}, {dst}"),
             Inst::Zero { dst, size } => write!(f, "zero {size}, {dst}"),
             Inst::Binary { op, dst, lhs, rhs } => write!(f, "{dst} = {op} {lhs}, {rhs}"),
-            Inst::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } => write!(f, "br {cond}, {then_bb}, {else_bb}"),
-            Inst::Jump { target } => write!(f, "jump {target}"),
             Inst::Call { dst, callee, args } => {
                 if let Some(dst) = dst {
                     write!(f, "{dst} = ")?;
@@ -96,7 +93,22 @@ impl fmt::Display for FormatInst<'_> {
                 }
                 f.write_str(")")
             }
-            Inst::Ret { value } => match value {
+        }
+    }
+}
+
+struct FormatTerminator<'a>(&'a Terminator);
+
+impl fmt::Display for FormatTerminator<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => write!(f, "br {cond}, {then_bb}, {else_bb}"),
+            Terminator::Jump { target } => write!(f, "jump {target}"),
+            Terminator::Ret { value } => match value {
                 Some(value) => write!(f, "ret {value}"),
                 None => f.write_str("ret"),
             },

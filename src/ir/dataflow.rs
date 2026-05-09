@@ -71,6 +71,13 @@ fn block_transfers(function: &Function) -> Vec<BlockTransfer> {
                 transfers[block_index].def_set.insert(reg);
             }
         }
+        if let Some(terminator) = &block.terminator {
+            for reg in terminator.uses() {
+                if !transfers[block_index].def_set.contains(&reg) {
+                    transfers[block_index].use_set.insert(reg);
+                }
+            }
+        }
     }
 
     transfers
@@ -160,6 +167,11 @@ fn inst_liveness(
 
     for (block_index, block) in function.blocks.iter().enumerate() {
         let mut live = block_live_out[block_index].clone();
+        if let Some(terminator) = &block.terminator {
+            for reg in terminator.uses() {
+                live.insert(reg);
+            }
+        }
         for (inst_index, inst) in block.insts.iter().enumerate().rev() {
             let position = InstPosition {
                 block: block_index,

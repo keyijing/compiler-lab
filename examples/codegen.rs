@@ -2,6 +2,7 @@ use lab::backend::generate_riscv_text;
 use lab::frontend::lexer::Lexer;
 use lab::frontend::parser::parse_comp_unit;
 use lab::ir::generate_program_with_analysis;
+use lab::opt::optimize_program;
 use lab::sema::analyze_comp_unit;
 
 fn main() {
@@ -44,5 +45,6 @@ fn compile_to_riscv(source: &str) -> Result<String, String> {
         analyze_comp_unit(&unit).map_err(|error| format!("semantic error: {error}"))?;
     let program = generate_program_with_analysis(&ast, analysis)
         .map_err(|error| format!("ir error: {error}"))?;
+    let program = optimize_program(program);
     generate_riscv_text(&program).map_err(|error| format!("backend error: {error}"))
 }

@@ -8,6 +8,8 @@ The backend consumes the unified `ir::Program`, allocates physical registers, la
 
 ```text
 ir::Program
+-> opt::optimize_program
+-> ir::Program
 -> backend::generate_allocated_program
 -> backend::AllocatedProgram
 -> backend::generate_riscv_program
@@ -19,10 +21,13 @@ Public entries:
 
 ```rust
 let program = lab::ir::generate_program_with_analysis(&root, analysis)?;
+let program = lab::opt::optimize_program(program);
 let allocation = lab::backend::generate_allocated_program(&program)?;
 let asm = lab::backend::generate_riscv_program(&program)?;
 let text = lab::backend::generate_riscv_text(&program)?;
 ```
+
+The backend expects an `ir::Program` whose CFG has been normalized by the optimization layer used by the compiler pipeline. Tests may still construct backend IR by hand, but source-lowered programs should pass through `opt::optimize_program` before register allocation or emission.
 
 ## 3. Source Layout
 
@@ -110,8 +115,9 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 5. calls marshal arguments into `a0-a7` or the outgoing argument area
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
 7. `Inst::Zero` emits a small loop that stores `zero` across the requested byte range instead of expanding into one store per word in IR or assembly
+8. block terminators (`Branch`, `Jump`, and `Ret`) are emitted after the ordinary instruction list for each block
 
-Function emission is split into two steps. First, `emit_block` lowers each IR basic block into an `AsmBlock` without knowing the final fallthrough context. Then `layout_function_body` appends the blocks and the epilogue in order, redirects targets of empty blocks to the next non-empty block, inserts labels into a flat instruction stream, and removes unconditional `j` instructions whose target is the immediately following block. Empty-block rewriting and fallthrough-jump removal run to a fixed point, because deleting a jump can make another block empty. Empty trailing labels that cannot be redirected remain in the final stream as labels only.
+Function emission is split into two steps. First, `emit_block` lowers each IR basic block into an `AsmBlock` without knowing the final fallthrough context, emitting ordinary instructions first and then the block terminator. Then `layout_function_body` appends the blocks and the epilogue in order, redirects targets of empty blocks to the next non-empty block, inserts labels into a flat instruction stream, and removes unconditional `j` instructions whose target is the immediately following block. Empty-block rewriting and fallthrough-jump removal run to a fixed point, because deleting a jump can make another block empty. Empty trailing labels that cannot be redirected remain in the final stream as labels only.
 
 After layout, the backend relaxes jumps that exceed the concrete RISC-V displacement range. Far conditional branches are inverted to skip over a `j target`, so the remaining conditional branch only reaches a nearby label. Far unconditional jumps expand to `la t0, target` followed by `jr t0`.
 

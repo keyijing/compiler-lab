@@ -237,16 +237,6 @@ fn add_fixed_register_interference(
             }
             add_call_arg_interference(args, graph);
         }
-        Inst::Ret { .. } => {
-            for live in live_after {
-                if !defs.contains(live) {
-                    graph.add_edge(
-                        InterferenceNode::Virtual(*live),
-                        InterferenceNode::Phys(Reg::A0),
-                    );
-                }
-            }
-        }
         _ => {}
     }
 }

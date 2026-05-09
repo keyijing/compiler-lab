@@ -4,7 +4,7 @@ use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
     BinaryOp, Block, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming, Program,
-    VirtualReg, analyze_liveness, generate_ir_text, generate_program_with_analysis,
+    Terminator, VirtualReg, analyze_liveness, generate_ir_text, generate_program_with_analysis,
 };
 use crate::sema::analyze_comp_unit;
 
@@ -70,6 +70,90 @@ fn lower_short_circuit_value_without_target_uses_phi() {
     assert!(ir.contains("logic.false"));
     assert!(ir.contains("phi"));
     assert!(!ir.contains("logic.result"));
+}
+
+#[test]
+fn lower_if_lays_out_then_else_before_end() {
+    let program =
+        lower_program("int main() { int x = 0; if (x) { x = 1; } else { x = 2; } return x; }");
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+    let labels = main
+        .blocks
+        .iter()
+        .map(|block| block.label.as_str())
+        .collect::<Vec<_>>();
+    let then_index = labels
+        .iter()
+        .position(|label| label.contains("if.then"))
+        .unwrap();
+    let else_index = labels
+        .iter()
+        .position(|label| label.contains("if.else"))
+        .unwrap();
+    let end_index = labels
+        .iter()
+        .position(|label| label.contains("if.end"))
+        .unwrap();
+
+    assert!(then_index < else_index);
+    assert!(else_index < end_index);
+}
+
+#[test]
+fn lower_if_with_terminal_branches_still_appends_end_block() {
+    let program =
+        lower_program("int main() { int x = 0; if (x) { return 1; } else { return 2; } }");
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+
+    assert!(
+        main.blocks
+            .iter()
+            .any(|block| block.label.contains("if.end"))
+    );
+}
+
+#[test]
+fn lower_while_lays_out_condition_rhs_body_end() {
+    let program =
+        lower_program("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+    let labels = main
+        .blocks
+        .iter()
+        .map(|block| block.label.as_str())
+        .collect::<Vec<_>>();
+    let cond_index = labels
+        .iter()
+        .position(|label| label.contains("while.cond"))
+        .unwrap();
+    let rhs_index = labels
+        .iter()
+        .position(|label| label.contains("land.rhs"))
+        .unwrap();
+    let body_index = labels
+        .iter()
+        .position(|label| label.contains("while.body"))
+        .unwrap();
+    let end_index = labels
+        .iter()
+        .position(|label| label.contains("while.end"))
+        .unwrap();
+
+    assert!(cond_index < rhs_index);
+    assert!(rhs_index < body_index);
+    assert!(body_index < end_index);
 }
 
 #[test]
@@ -212,17 +296,15 @@ fn liveness_tracks_instruction_boundaries() {
         objects: Vec::new(),
         blocks: vec![Block {
             label: "entry".into(),
-            insts: vec![
-                Inst::Binary {
-                    op: BinaryOp::Add,
-                    dst: sum,
-                    lhs: Operand::Reg(lhs),
-                    rhs: Operand::Reg(rhs),
-                },
-                Inst::Ret {
-                    value: Some(Operand::Reg(sum)),
-                },
-            ],
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(sum)),
+            }),
         }],
     };
 
@@ -240,18 +322,6 @@ fn liveness_tracks_instruction_boundaries() {
             .unwrap(),
         &HashSet::from([sum])
     );
-    assert_eq!(
-        liveness
-            .live_before(InstPosition { block: 0, inst: 1 })
-            .unwrap(),
-        &HashSet::from([sum])
-    );
-    assert!(
-        liveness
-            .live_after(InstPosition { block: 0, inst: 1 })
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
@@ -266,50 +336,48 @@ fn liveness_tracks_phi_uses_on_predecessor_edges() {
         blocks: vec![
             Block {
                 label: "entry".into(),
-                insts: vec![Inst::Branch {
+                insts: Vec::new(),
+                terminator: Some(Terminator::Branch {
                     cond: Operand::Reg(cond),
                     then_bb: "then".into(),
                     else_bb: "else".into(),
-                }],
+                }),
             },
             Block {
                 label: "then".into(),
-                insts: vec![
-                    Inst::Load {
-                        dst: incoming,
-                        src: LoadSource::Imm(1),
-                    },
-                    Inst::Jump {
-                        target: "merge".into(),
-                    },
-                ],
+                insts: vec![Inst::Load {
+                    dst: incoming,
+                    src: LoadSource::Imm(1),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "merge".into(),
+                }),
             },
             Block {
                 label: "else".into(),
-                insts: vec![Inst::Jump {
+                insts: Vec::new(),
+                terminator: Some(Terminator::Jump {
                     target: "merge".into(),
-                }],
+                }),
             },
             Block {
                 label: "merge".into(),
-                insts: vec![
-                    Inst::Phi {
-                        dst: merged,
-                        incoming: vec![
-                            PhiIncoming {
-                                pred: "then".into(),
-                                value: Operand::Reg(incoming),
-                            },
-                            PhiIncoming {
-                                pred: "else".into(),
-                                value: Operand::Imm(0),
-                            },
-                        ],
-                    },
-                    Inst::Ret {
-                        value: Some(Operand::Reg(merged)),
-                    },
-                ],
+                insts: vec![Inst::Phi {
+                    dst: merged,
+                    incoming: vec![
+                        PhiIncoming {
+                            pred: "then".into(),
+                            value: Operand::Reg(incoming),
+                        },
+                        PhiIncoming {
+                            pred: "else".into(),
+                            value: Operand::Imm(0),
+                        },
+                    ],
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(merged)),
+                }),
             },
         ],
     };
@@ -318,13 +386,7 @@ fn liveness_tracks_phi_uses_on_predecessor_edges() {
 
     assert!(
         liveness
-            .live_after(InstPosition { block: 1, inst: 1 })
-            .unwrap()
-            .contains(&incoming)
-    );
-    assert!(
-        !liveness
-            .live_after(InstPosition { block: 2, inst: 0 })
+            .live_after(InstPosition { block: 1, inst: 0 })
             .unwrap()
             .contains(&incoming)
     );

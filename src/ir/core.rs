@@ -52,6 +52,9 @@ impl Function {
                 regs.extend(inst.defs());
                 regs.extend(inst.uses());
             }
+            if let Some(terminator) = &block.terminator {
+                regs.extend(terminator.uses());
+            }
         }
         regs
     }
@@ -61,17 +64,14 @@ impl Function {
 pub struct Block {
     pub label: String,
     pub insts: Vec<Inst>,
+    pub terminator: Option<Terminator>,
 }
 
 impl Block {
     pub fn successor_labels(&self) -> Vec<&str> {
-        match self.insts.last() {
-            Some(Inst::Branch {
-                then_bb, else_bb, ..
-            }) => vec![then_bb.as_str(), else_bb.as_str()],
-            Some(Inst::Jump { target }) => vec![target.as_str()],
-            _ => Vec::new(),
-        }
+        self.terminator
+            .as_ref()
+            .map_or_else(Vec::new, Terminator::successor_labels)
     }
 }
 
@@ -147,6 +147,15 @@ pub enum Inst {
         lhs: Operand,
         rhs: Operand,
     },
+    Call {
+        dst: Option<VirtualReg>,
+        callee: String,
+        args: Vec<Operand>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Terminator {
     Branch {
         cond: Operand,
         then_bb: String,
@@ -154,11 +163,6 @@ pub enum Inst {
     },
     Jump {
         target: String,
-    },
-    Call {
-        dst: Option<VirtualReg>,
-        callee: String,
-        args: Vec<Operand>,
     },
     Ret {
         value: Option<Operand>,
@@ -179,11 +183,7 @@ impl Inst {
             | Self::AddrOf { dst, .. }
             | Self::Binary { dst, .. } => vec![*dst],
             Self::Call { dst, .. } => dst.iter().copied().collect(),
-            Self::Store { .. }
-            | Self::Zero { .. }
-            | Self::Branch { .. }
-            | Self::Jump { .. }
-            | Self::Ret { .. } => Vec::new(),
+            Self::Store { .. } | Self::Zero { .. } => Vec::new(),
         }
     }
 
@@ -206,13 +206,55 @@ impl Inst {
                 collect_operand_regs(lhs, &mut regs);
                 collect_operand_regs(rhs, &mut regs);
             }
-            Self::Branch { cond, .. } => collect_operand_regs(cond, &mut regs),
-            Self::Jump { .. } => {}
             Self::Call { args, .. } => {
                 for arg in args {
                     collect_operand_regs(arg, &mut regs);
                 }
             }
+        }
+        regs.sort();
+        regs.dedup();
+        regs
+    }
+}
+
+impl Terminator {
+    pub fn successor_labels(&self) -> Vec<&str> {
+        match self {
+            Self::Branch {
+                then_bb, else_bb, ..
+            } => vec![then_bb.as_str(), else_bb.as_str()],
+            Self::Jump { target } => vec![target.as_str()],
+            Self::Ret { .. } => Vec::new(),
+        }
+    }
+
+    pub fn replace_successor(&mut self, old: &str, new: &str) {
+        match self {
+            Self::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if then_bb == old {
+                    *then_bb = new.to_string();
+                }
+                if else_bb == old {
+                    *else_bb = new.to_string();
+                }
+            }
+            Self::Jump { target } => {
+                if target == old {
+                    *target = new.to_string();
+                }
+            }
+            Self::Ret { .. } => {}
+        }
+    }
+
+    pub fn uses(&self) -> Vec<VirtualReg> {
+        let mut regs = Vec::new();
+        match self {
+            Self::Branch { cond, .. } => collect_operand_regs(cond, &mut regs),
+            Self::Jump { .. } => {}
             Self::Ret { value } => {
                 if let Some(value) = value {
                     collect_operand_regs(value, &mut regs);

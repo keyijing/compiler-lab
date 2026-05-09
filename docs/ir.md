@@ -13,6 +13,8 @@ frontend::ast::CompUnit
 -> sema::analyze::analyze_comp_unit
 -> ir::generate_program_with_analysis
 -> ir::Program
+-> opt::optimize_program
+-> ir::Program
 -> backend::generate_allocated_program
 -> backend::generate_riscv_program / backend::generate_riscv_text
 ```
@@ -22,8 +24,11 @@ Public entries:
 ```rust
 let (root, analysis) = lab::sema::analyze_comp_unit(&unit)?;
 let program = lab::ir::generate_program_with_analysis(&root, analysis)?;
+let program = lab::opt::optimize_program(program);
 let text = lab::ir::generate_ir_text(&program)?;
 ```
+
+`ir::generate_program_with_analysis` produces raw IR. The `src/ir` module does not run optimization passes itself; callers that want the optimized compiler pipeline should pass the resulting `Program` through `opt::optimize_program`.
 
 ## 3. Source Layout
 
@@ -54,10 +59,11 @@ Core entities:
 
 1. `Program`: globals plus functions
 2. `Function`: parameters, source storage objects, and CFG blocks
-3. `Block`: label plus ordered instructions
-4. `Inst`: phi, load, address materialization, store, zero-fill, binary operation, branch, jump, call, return
-5. `VirtualReg`: value-producing temporary
-6. `Object`: source-level storage object
+3. `Block`: label plus ordered instructions and an optional terminator
+4. `Inst`: phi, load, address materialization, store, zero-fill, binary operation, call
+5. `Terminator`: branch, jump, or return
+6. `VirtualReg`: value-producing temporary
+7. `Object`: source-level storage object
 
 Variables are represented directly by their storage/value carrier:
 
@@ -86,9 +92,10 @@ The core IR exposes:
 
 1. `Inst::defs()`
 2. `Inst::uses()`
-3. `Block::successor_labels()`
-4. `Function::block_labels()`
-5. `Function::virtual_regs()`
+3. `Terminator::uses()`
+4. `Block::successor_labels()`
+5. `Function::block_labels()`
+6. `Function::virtual_regs()`
 
 These helpers are enough to build liveness, reaching definitions, available expressions, and interference graphs without reinterpreting instruction payloads in every pass.
 
@@ -99,7 +106,8 @@ These helpers are enough to build liveness, reaching definitions, available expr
 1. compute block-level `use` and `def` sets
 2. solve backward liveness to a fixed point over `Block::successor_labels()`
 3. add `Phi` incoming values to the predecessor block's live-out set for the matching CFG edge
-4. derive instruction-level `live_before` and `live_after` sets
+4. treat terminator operands as uses at the end of their block
+5. derive instruction-level `live_before` and `live_after` sets
 
 Instruction-level liveness is keyed by `InstPosition { block, inst }`, where `block` is the index in `Function::blocks` and `inst` is the index in that block's instruction list.
 
@@ -114,7 +122,7 @@ High-level phases:
 1. register function declarations and definitions so recursive and external calls can resolve
 2. lower global declarations into global data
 3. lower function parameters into incoming virtual registers and source objects
-4. lower statements and expressions into CFG blocks and RISC-V-shaped instructions
+4. lower statements and expressions into CFG blocks, RISC-V-shaped instructions, and explicit terminators
 
 Representative decisions:
 
@@ -129,6 +137,8 @@ Function declarations create callable global bindings but do not produce IR func
 7. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
 
 Short-circuit expressions used as values always merge through `Phi`. The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`. Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers are already shape-completed by semantic analysis: expression items lower to stores or `.word` data, and zero items lower to `Inst::Zero` for locals or `.zero` data for globals.
+
+Control-flow lowering keeps source-shaped block order where practical. For example, `if` lowering creates labels for the then, else, and end blocks up front, emits then before else before end, and leaves cleanup of unreachable end blocks to `src/opt`. `while` lowering lays out the condition, any short-circuit helper blocks, the body, and the end block in that order.
 
 `Inst::Zero { dst, size }` means zero-fill `size` bytes starting at `dst`. It keeps large zero-initialized ranges compact in IR and avoids generating one store per word before backend emission.
 

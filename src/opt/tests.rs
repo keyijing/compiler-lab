@@ -1,0 +1,216 @@
+use crate::ir::{Block, Function, Inst, Operand, PhiIncoming, Program, Terminator, VirtualReg};
+use crate::opt::optimize_program;
+
+fn program_with_blocks(blocks: Vec<Block>) -> Program {
+    Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".into(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks,
+        }],
+    }
+}
+
+fn empty_jump(label: &str, target: &str) -> Block {
+    Block {
+        label: label.into(),
+        insts: Vec::new(),
+        terminator: Some(Terminator::Jump {
+            target: target.into(),
+        }),
+    }
+}
+
+fn ret(label: &str, value: i32) -> Block {
+    Block {
+        label: label.into(),
+        insts: Vec::new(),
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Imm(value)),
+        }),
+    }
+}
+
+#[test]
+fn removes_empty_blocks() {
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "empty"),
+        empty_jump("empty", "next"),
+        ret("next", 0),
+    ]);
+
+    let program = optimize_program(program);
+
+    let blocks = &program.functions[0].blocks;
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "next"]
+    );
+    assert_eq!(
+        blocks[0].terminator,
+        Some(Terminator::Jump {
+            target: "next".into()
+        })
+    );
+}
+
+#[test]
+fn keeps_entry_block_even_when_empty_jump() {
+    let program = program_with_blocks(vec![empty_jump("entry", "next"), ret("next", 0)]);
+
+    let program = optimize_program(program);
+
+    assert_eq!(program.functions[0].blocks[0].label, "entry");
+}
+
+#[test]
+fn removes_unreachable_blocks() {
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "next"),
+        ret("next", 0),
+        ret("dead", 1),
+    ]);
+
+    let program = optimize_program(program);
+
+    assert_eq!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "next"]
+    );
+}
+
+#[test]
+fn removes_unreachable_phi_incoming_values() {
+    let live = VirtualReg(1);
+    let dead = VirtualReg(2);
+    let merged = VirtualReg(3);
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "merge"),
+        Block {
+            label: "dead".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![
+                    PhiIncoming {
+                        pred: "entry".into(),
+                        value: Operand::Reg(live),
+                    },
+                    PhiIncoming {
+                        pred: "dead".into(),
+                        value: Operand::Reg(dead),
+                    },
+                ],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+    let Inst::Phi { incoming, .. } = &merge.insts[0] else {
+        panic!("expected phi");
+    };
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].pred, "entry");
+}
+
+#[test]
+fn rewrites_phi_predecessor_for_single_pred_empty_jump() {
+    let merged = VirtualReg(1);
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "empty"),
+        empty_jump("empty", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![PhiIncoming {
+                    pred: "empty".into(),
+                    value: Operand::Imm(7),
+                }],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+
+    let blocks = &program.functions[0].blocks;
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "merge"]
+    );
+    let Inst::Phi { incoming, .. } = &blocks[1].insts[0] else {
+        panic!("expected phi");
+    };
+    assert_eq!(incoming[0].pred, "entry");
+}
+
+#[test]
+fn keeps_multi_pred_empty_jump_before_phi_target() {
+    let cond = VirtualReg(1);
+    let merged = VirtualReg(2);
+    let program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "empty".into(),
+                else_bb: "other".into(),
+            }),
+        },
+        empty_jump("other", "empty"),
+        empty_jump("empty", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![PhiIncoming {
+                    pred: "empty".into(),
+                    value: Operand::Imm(0),
+                }],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+
+    assert!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .any(|block| block.label == "empty")
+    );
+}

@@ -6,7 +6,7 @@ mod r#gen;
 
 pub use core::{
     Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Mem, Object, Operand,
-    PhiIncoming, Program, Section, StoreDest, VirtualReg,
+    PhiIncoming, Program, Section, StoreDest, Terminator, VirtualReg,
 };
 pub use dataflow::{InstPosition, Liveness, analyze_liveness};
 pub use error::IrError;
