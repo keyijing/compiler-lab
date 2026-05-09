@@ -1,4 +1,7 @@
-use crate::ir::{Block, Function, Inst, Operand, PhiIncoming, Program, Terminator, VirtualReg};
+use crate::ir::{
+    BinaryOp, Block, Function, Inst, LoadSource, Operand, PhiIncoming, Program, Terminator,
+    VirtualReg,
+};
 use crate::opt::optimize_program;
 
 fn program_with_blocks(blocks: Vec<Block>) -> Program {
@@ -213,4 +216,145 @@ fn keeps_multi_pred_empty_jump_before_phi_target() {
             .iter()
             .any(|block| block.label == "empty")
     );
+}
+
+#[test]
+fn removes_dead_pure_instruction_chains() {
+    let first = VirtualReg(1);
+    let second = VirtualReg(2);
+    let program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Load {
+                dst: first,
+                src: LoadSource::Imm(1),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(first),
+                rhs: Operand::Imm(2),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Imm(0)),
+        }),
+    }]);
+
+    let program = optimize_program(program);
+
+    assert!(program.functions[0].blocks[0].insts.is_empty());
+}
+
+#[test]
+fn loops_until_dce_exposes_empty_blocks() {
+    let dead = VirtualReg(1);
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "middle"),
+        Block {
+            label: "middle".into(),
+            insts: vec![Inst::Load {
+                dst: dead,
+                src: LoadSource::Imm(1),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "exit".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+
+    let program = optimize_program(program);
+
+    assert_eq!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "exit"]
+    );
+}
+
+#[test]
+fn keeps_dead_call_result_for_side_effects() {
+    let result = VirtualReg(1);
+    let program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![Inst::Call {
+            dst: Some(result),
+            callee: "side_effect".into(),
+            args: Vec::new(),
+        }],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Imm(0)),
+        }),
+    }]);
+
+    let program = optimize_program(program);
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [Inst::Call { callee, .. }] if callee == "side_effect"
+    ));
+}
+
+#[test]
+fn keeps_values_used_by_phi_on_successor_edges() {
+    let cond = VirtualReg(1);
+    let incoming = VirtualReg(2);
+    let merged = VirtualReg(3);
+    let program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        Block {
+            label: "then".into(),
+            insts: vec![Inst::Load {
+                dst: incoming,
+                src: LoadSource::Imm(1),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        empty_jump("else", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![
+                    PhiIncoming {
+                        pred: "then".into(),
+                        value: Operand::Reg(incoming),
+                    },
+                    PhiIncoming {
+                        pred: "else".into(),
+                        value: Operand::Imm(0),
+                    },
+                ],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+    let then_block = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "then")
+        .unwrap();
+
+    assert!(matches!(
+        then_block.insts.as_slice(),
+        [Inst::Load { dst, .. }] if *dst == incoming
+    ));
 }

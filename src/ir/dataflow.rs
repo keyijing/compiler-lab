@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::error::IrError;
 use crate::ir::{Function, Inst, Operand, VirtualReg};
@@ -53,6 +53,72 @@ pub fn analyze_liveness(function: &Function) -> Result<Liveness, IrError> {
         live_before,
         live_after,
     })
+}
+
+pub fn analyze_required_insts(function: &Function) -> HashSet<InstPosition> {
+    let mut defs = HashMap::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            let position = InstPosition {
+                block: block_index,
+                inst: inst_index,
+            };
+            for reg in inst.defs() {
+                defs.insert(reg, position);
+            }
+        }
+    }
+
+    let mut required = HashSet::new();
+    let mut used_regs = VecDeque::new();
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            if !inst_must_be_kept(inst) {
+                continue;
+            }
+            mark_inst_required(
+                InstPosition {
+                    block: block_index,
+                    inst: inst_index,
+                },
+                inst,
+                &mut required,
+                &mut used_regs,
+            );
+        }
+        if let Some(terminator) = &block.terminator {
+            used_regs.extend(terminator.uses());
+        }
+    }
+
+    while let Some(reg) = used_regs.pop_front() {
+        let Some(position) = defs.get(&reg).copied() else {
+            continue;
+        };
+        let inst = &function.blocks[position.block].insts[position.inst];
+        mark_inst_required(position, inst, &mut required, &mut used_regs);
+    }
+
+    required
+}
+
+fn mark_inst_required(
+    position: InstPosition,
+    inst: &Inst,
+    required: &mut HashSet<InstPosition>,
+    used_regs: &mut VecDeque<VirtualReg>,
+) {
+    if required.insert(position) {
+        used_regs.extend(inst.uses());
+    }
+}
+
+fn inst_must_be_kept(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. }
+    )
 }
 
 fn block_transfers(function: &Function) -> Vec<BlockTransfer> {

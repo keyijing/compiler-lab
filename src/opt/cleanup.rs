@@ -2,14 +2,8 @@ use std::collections::HashSet;
 
 use crate::ir::{Function, Inst, Program, Terminator};
 
-pub fn optimize_program(mut program: Program) -> Program {
-    remove_unreachable_blocks(&mut program);
-    remove_empty_blocks(&mut program);
-    remove_unreachable_blocks(&mut program);
-    program
-}
-
-fn remove_unreachable_blocks(program: &mut Program) {
+pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
+    let mut changed = false;
     for function in &mut program.functions {
         if function.blocks.is_empty() {
             continue;
@@ -20,6 +14,7 @@ fn remove_unreachable_blocks(program: &mut Program) {
             continue;
         }
 
+        changed = true;
         function
             .blocks
             .retain(|block| reachable.contains(&block.label));
@@ -32,6 +27,7 @@ fn remove_unreachable_blocks(program: &mut Program) {
             }
         }
     }
+    changed
 }
 
 fn reachable_block_labels(function: &Function) -> HashSet<String> {
@@ -56,7 +52,8 @@ fn reachable_block_labels(function: &Function) -> HashSet<String> {
     reachable
 }
 
-fn remove_empty_blocks(program: &mut Program) {
+pub(super) fn remove_empty_blocks(program: &mut Program) -> bool {
+    let mut changed = false;
     for function in &mut program.functions {
         loop {
             let Some(candidate_index) =
@@ -83,8 +80,10 @@ fn remove_empty_blocks(program: &mut Program) {
             }
 
             function.blocks.remove(candidate_index);
+            changed = true;
         }
     }
+    changed
 }
 
 fn can_remove(function: &Function, block_index: usize) -> bool {

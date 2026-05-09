@@ -1,6 +1,8 @@
 mod cleanup;
+mod dce;
+mod pipeline;
 
-pub use cleanup::optimize_program;
+pub use pipeline::optimize_program;
 
 #[cfg(test)]
 mod tests;
