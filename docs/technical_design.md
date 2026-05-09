@@ -65,8 +65,7 @@ compiler -ir <input-file> [-o <output-file>]
 
 The analyzer does not mutate the frontend AST. Instead, it builds a semantic tree and returns an `Analysis` containing the resolved symbol table plus per-node attributes for expressions and initializer values.
 
-The CLI compile path prepends declarations for the supported runtime library
-functions before lexing:
+The CLI compile path prepends declarations for the supported runtime library functions before lexing:
 
 ```c
 int getint();
@@ -79,9 +78,7 @@ void starttime();
 void stoptime();
 ```
 
-These declarations are parsed and analyzed like user-written function
-declarations. If no definition appears in the input, IR generation treats calls
-to them as external symbols for the linker to resolve.
+These declarations are parsed and analyzed like user-written function declarations. If no definition appears in the input, IR generation treats calls to them as external symbols for the linker to resolve.
 
 ## 3. Source Layout
 

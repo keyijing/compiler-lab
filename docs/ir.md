@@ -118,11 +118,7 @@ High-level phases:
 
 Representative decisions:
 
-Function declarations create callable global bindings but do not produce IR
-function bodies. Definitions reuse the same signature representation and are
-lowered in the function-body phase. This keeps calls to declared-only runtime or
-externally linked functions in the IR as `call @name(...)` without adding a
-`fun @name` body.
+Function declarations create callable global bindings but do not produce IR function bodies. Definitions reuse the same signature representation and are lowered in the function-body phase. This keeps calls to declared-only runtime or externally linked functions in the IR as `call @name(...)` without adding a `fun @name` body.
 
 1. scalar variables live in `Object` storage and materialize through explicit `Load`
 2. arrays decay to pointer values by materializing object or global addresses
@@ -132,9 +128,7 @@ externally linked functions in the IR as `call @name(...)` without adding a
 6. integer literal immediates come from semantic `Analysis` constant values instead of reparsing literal text during IR generation
 7. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
 
-Short-circuit expressions used as values always merge through `Phi`.
-The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`.
-Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers are already shape-completed by semantic analysis: expression items lower to stores or `.word` data, and zero items lower to `Inst::Zero` for locals or `.zero` data for globals.
+Short-circuit expressions used as values always merge through `Phi`. The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`. Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers are already shape-completed by semantic analysis: expression items lower to stores or `.word` data, and zero items lower to `Inst::Zero` for locals or `.zero` data for globals.
 
 `Inst::Zero { dst, size }` means zero-fill `size` bytes starting at `dst`. It keeps large zero-initialized ranges compact in IR and avoids generating one store per word before backend emission.
 

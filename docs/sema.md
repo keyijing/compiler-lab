@@ -225,8 +225,7 @@ Attributes {
 
 `Analyzer::analyze_expr` returns the semantic `Expr` node and records its `Attributes` immediately in the analyzer's `NodeId` table. Statement and item traversal use explicit recursive helper methods such as `analyze_stmt` and `analyze_block`.
 
-`value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded.
-Integer literal values are parsed here from the semantic `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
+`value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded. Integer literal values are parsed here from the semantic `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
 
 Each semantic node carries a stable `NodeId` assigned during analysis. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
 
@@ -249,10 +248,7 @@ For declaration and function type reuse, `Analysis` also exposes:
 
 These read directly from the same `NodeId`-keyed attribute table instead of maintaining separate side caches or wrapper accessors for each node category.
 
-Function declarations may appear before definitions, and a declaration may be
-left without a definition so later linking can resolve the symbol. Repeated
-declarations are accepted when the resolved function type matches. A definition
-must match any earlier declaration, and duplicate definitions are rejected.
+Function declarations may appear before definitions, and a declaration may be left without a definition so later linking can resolve the symbol. Repeated declarations are accepted when the resolved function type matches. A definition must match any earlier declaration, and duplicate definitions are rejected.
 
 ### 7.2 Assignment Model
 
