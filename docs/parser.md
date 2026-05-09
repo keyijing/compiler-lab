@@ -81,6 +81,12 @@ Current error kinds:
 
 The `expected` message uses the parser's diagnostic wording, for example `` `)` `` or `declaration or function`.
 
+When a parser branch probes multiple alternatives and all alternatives fail,
+the parser reports the most specific candidate error that progressed farthest
+through the token stream. Token errors are ranked by the unexpected token's
+start byte, and end-of-input errors are ranked by the last token's end byte.
+If candidate errors have the same rank, the later alternative wins.
+
 ## 4. Supported Grammar Surface
 
 The parser currently handles:
@@ -188,6 +194,12 @@ The public surface is limited to:
 2. `ParseError`
 3. `ParseErrorKind`
 
+Backtracking probes use internal helpers. Plain `try_parse` rewinds and drops
+errors for optional syntax checks, while branch-selection parsers such as
+`CompUnitParser` and `BlockItemParser` keep the best candidate error so failed
+top-level items and failed block items report the deepest concrete syntax
+problem instead of only a broad category.
+
 ## 8. Span Behavior
 
 All AST nodes store spans.
@@ -217,3 +229,4 @@ Current parser tests cover:
 9. Translation-unit parsing.
 10. `if` / `else`, `while`, and expression statements.
 11. Mixed declarations and statements inside blocks.
+12. Farthest-error reporting for failed top-level and block-item alternatives.

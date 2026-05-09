@@ -129,6 +129,43 @@ where
     }
 }
 
+fn try_parse_or_record<P>(
+    parser: P,
+    state: &mut ParserState,
+    best_error: &mut Option<ParseError>,
+) -> Option<P::Output>
+where
+    P: Parser,
+{
+    let checkpoint = state.checkpoint();
+    match parser.parse(state) {
+        Ok(output) => Some(output),
+        Err(error) => {
+            record_parse_error(best_error, error);
+            state.rewind(checkpoint);
+            None
+        }
+    }
+}
+
+fn record_parse_error(best_error: &mut Option<ParseError>, error: ParseError) {
+    let should_replace = best_error
+        .as_ref()
+        .map(|best| parse_error_rank(&error) >= parse_error_rank(best))
+        .unwrap_or(true);
+
+    if should_replace {
+        *best_error = Some(error);
+    }
+}
+
+fn parse_error_rank(error: &ParseError) -> (usize, u8) {
+    match error.kind {
+        ParseErrorKind::UnexpectedEnd { .. } => (error.span.end.byte, 1),
+        ParseErrorKind::UnexpectedToken { .. } => (error.span.start.byte, 0),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TokenParser<F> {
     predicate: F,
@@ -292,14 +329,17 @@ impl Parser for CompUnitParser {
         let mut items = Vec::new();
 
         while state.peek_token().is_some() {
-            let item = if let Some(func) = try_parse(FuncDefParser, state) {
+            let mut best_error = None;
+            let item = if let Some(func) =
+                try_parse_or_record(FuncDefParser, state, &mut best_error)
+            {
                 CompUnitItem::FuncDef(func)
-            } else if let Some(func) = try_parse(FuncDeclParser, state) {
+            } else if let Some(func) = try_parse_or_record(FuncDeclParser, state, &mut best_error) {
                 CompUnitItem::FuncDecl(func)
-            } else if let Some(decl) = try_parse(DeclParser, state) {
+            } else if let Some(decl) = try_parse_or_record(DeclParser, state, &mut best_error) {
                 CompUnitItem::Decl(decl)
             } else {
-                return Err(state.error("declaration or function"));
+                return Err(best_error.unwrap_or_else(|| state.error("declaration or function")));
             };
             items.push(item);
         }
@@ -548,18 +588,17 @@ impl Parser for PrimaryDeclaratorParser {
     type Output = Declarator;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        if let Some(ident) = try_parse(IdentifierParser, state) {
-            Ok(Declarator {
-                ident,
-                ops: Vec::new(),
-            })
-        } else if state.peek_matches(|kind| matches!(kind, TokenKind::LParen)) {
+        if state.peek_matches(|kind| matches!(kind, TokenKind::LParen)) {
             state.next_token();
             let declarator = PointerDeclaratorParser.parse(state)?;
             TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
             Ok(declarator)
         } else {
-            Err(state.error("identifier or `(`"))
+            let ident = IdentifierParser.parse(state)?;
+            Ok(Declarator {
+                ident,
+                ops: Vec::new(),
+            })
         }
     }
 }
@@ -672,11 +711,7 @@ impl Parser for FuncHeaderParser {
         let start = return_type.span.start;
         let ident = IdentifierParser.parse(state)?;
         TokenParser::new(|kind| matches!(kind, TokenKind::LParen), "`(`").parse(state)?;
-        let params = if state.peek_matches(|kind| matches!(kind, TokenKind::RParen)) {
-            Vec::new()
-        } else {
-            FuncParamsParser.parse(state)?
-        };
+        let params = try_parse(FuncParamsParser, state).unwrap_or_default();
         let close =
             TokenParser::new(|kind| matches!(kind, TokenKind::RParen), "`)`").parse(state)?;
 
@@ -777,12 +812,13 @@ impl Parser for BlockItemParser {
     type Output = BlockItem;
 
     fn parse(self, state: &mut ParserState) -> Result<Self::Output, ParseError> {
-        if let Some(decl) = try_parse(DeclParser, state) {
+        let mut best_error = None;
+        if let Some(decl) = try_parse_or_record(DeclParser, state, &mut best_error) {
             Ok(BlockItem::Decl(decl))
-        } else if let Some(stmt) = try_parse(StmtParser, state) {
+        } else if let Some(stmt) = try_parse_or_record(StmtParser, state, &mut best_error) {
             Ok(BlockItem::Stmt(stmt))
         } else {
-            Err(state.error("declaration or statement"))
+            Err(best_error.unwrap_or_else(|| state.error("declaration or statement")))
         }
     }
 }

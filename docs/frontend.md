@@ -112,7 +112,9 @@ let unit = parse_comp_unit(tokens)?;
 
 The parser consumes the full token stream and returns either a `CompUnit` or a
 `ParseError`. Extra trailing tokens are rejected as an unexpected token where
-the parser expected end of input.
+the parser expected end of input. For ambiguous top-level or block-item
+alternatives, parse errors prefer the candidate that advanced farthest before
+failing.
 
 The supported syntax surface includes:
 

@@ -464,6 +464,29 @@ mod parser_tests {
     }
 
     #[test]
+    fn report_farthest_error_for_incomplete_top_level_item() {
+        let error = test_support::parse_comp_unit_from_source("int main(").unwrap_err();
+
+        assert_eq!(
+            error.kind,
+            ParseErrorKind::UnexpectedEnd { expected: "`)`" }
+        );
+    }
+
+    #[test]
+    fn report_farthest_error_for_invalid_block_item() {
+        let error = test_support::parse_block("{ int x = ; }").unwrap_err();
+
+        assert_eq!(
+            error.kind,
+            ParseErrorKind::UnexpectedToken {
+                expected: "expression",
+                found: TokenKind::Semicolon,
+            }
+        );
+    }
+
+    #[test]
     fn parser_can_stop_after_one_expression() {
         let expr = test_support::parse_complete_expression("foo(1) + bar[0] || baz").unwrap();
 
