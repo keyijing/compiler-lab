@@ -225,7 +225,7 @@ Attributes {
 
 `Analyzer::analyze_expr` returns the semantic `Expr` node and records its `Attributes` immediately in the analyzer's `NodeId` table. Statement and item traversal use explicit recursive helper methods such as `analyze_stmt` and `analyze_block`.
 
-`value` is present for expressions that the analyzer can evaluate at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, and references to `const` symbols whose initializer was already folded. Integer literal values are parsed here from the semantic `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
+`value` is present when the analyzer knows the expression's resulting value at compile time. This includes integer and boolean literals, unary and binary combinations of foldable expressions, references to `const` symbols whose initializer was already folded, and assignment or comma expressions whose resulting right-hand side value is known. `value` is about the expression result, not purity: an expression may still have side effects that later lowering must preserve before using the constant result. Integer literal values are parsed here from the semantic `IntLiteral(String)` text. The analyzer recognizes decimal, octal, and hexadecimal spelling, stores the parsed `i64` in `Attributes::value`, and reports `InvalidIntegerLiteral` if a lexically valid literal is outside the `i64` range.
 
 Each semantic node carries a stable `NodeId` assigned during analysis. `Span` remains for diagnostics, while later passes use `NodeId` to associate semantic results with AST nodes.
 
@@ -261,7 +261,8 @@ Assignment checking currently uses:
 Result behavior:
 
 1. assignment expressions are lvalues
-2. comma expressions inherit the right-hand side `Attributes`
+2. assignment expressions inherit the right-hand side constant value when it is known
+3. comma expressions inherit the right-hand side `Attributes`, including constant value
 
 ### 7.3 Pointer Dereference
 

@@ -49,11 +49,13 @@ struct LoopContext {
     break_bb: String,
 }
 
+#[derive(Clone)]
 struct TypedValue {
     ty: Type,
     operand: Operand,
 }
 
+#[derive(Clone)]
 struct TypedPlace {
     ty: Type,
     place: Place,
@@ -290,7 +292,10 @@ impl IrGenerator {
         }
         match &stmt.kind {
             StmtKind::Nop => Ok(()),
-            StmtKind::Expr(expr) => self.lower_discarded_expr(expr),
+            StmtKind::Expr(expr) => {
+                self.lower_value(expr)?;
+                Ok(())
+            }
             StmtKind::Block(block) => self.lower_block(block),
             StmtKind::If(branch) => {
                 self.lower_if(&branch.condition, &branch.then_branch, &branch.else_branch)
@@ -390,8 +395,16 @@ impl IrGenerator {
                 for item in &init.items {
                     match item {
                         InitItem::Expr(expr) => {
-                            let value = self.const_expr_value(expr, "global initializer")?;
-                            data.push(Data::Word(to_i32(value, expr.span)?));
+                            let value = self.const_expr_value(expr)?.ok_or_else(|| {
+                                IrError::lowering(
+                                    "global initializer is not a constant expression",
+                                    Some(expr.span),
+                                )
+                            })?;
+                            let Operand::Imm(value) = value.operand else {
+                                unreachable!("constant expressions lower to immediate operands")
+                            };
+                            data.push(Data::Word(value));
                         }
                         InitItem::Zero(size) => push_zero_data(data, *size),
                     }
@@ -577,31 +590,17 @@ impl IrGenerator {
         }
     }
 
-    fn lower_discarded_expr(&mut self, expr: &Expr) -> Result<(), IrError> {
-        if let ExprKind::Identifier(_) = &expr.kind {
-            return Ok(());
-        }
-        self.lower_value(expr)?;
-        Ok(())
-    }
-
     fn lower_value(&mut self, expr: &Expr) -> Result<TypedValue, IrError> {
-        match &expr.kind {
+        let constant = self.const_expr_value(expr)?;
+
+        let lowered = match &expr.kind {
             ExprKind::Identifier(name) => {
                 let place = self.lower_identifier_place(name, expr.span)?;
                 self.materialize_place(place, expr.span)
             }
-            ExprKind::IntLiteral(_) => Ok(TypedValue {
-                ty: Type::int(),
-                operand: Operand::Imm(to_i32(
-                    self.const_expr_value(expr, "integer literal")?,
-                    expr.span,
-                )?),
-            }),
-            ExprKind::BoolLiteral(value) => Ok(TypedValue {
-                ty: Type::bool(),
-                operand: Operand::Imm(i32::from(*value)),
-            }),
+            ExprKind::IntLiteral(_) | ExprKind::BoolLiteral(_) => Ok(constant
+                .clone()
+                .expect("literal constants must have semantic values")),
             ExprKind::Unary(unary) => self.lower_unary_value(unary.op, &unary.operand, expr.span),
             ExprKind::Binary(binary) => {
                 self.lower_binary_value(binary.op, &binary.lhs, &binary.rhs, expr.span)
@@ -611,7 +610,25 @@ impl IrGenerator {
                 let place = self.lower_index_place(&index.base, &index.index, expr.span)?;
                 self.materialize_place(place, expr.span)
             }
-        }
+        }?;
+
+        Ok(constant.unwrap_or(lowered))
+    }
+
+    fn const_expr_value(&self, expr: &Expr) -> Result<Option<TypedValue>, IrError> {
+        let Some(attributes) = self.analysis.expr_attributes(expr) else {
+            return Err(IrError::lowering(
+                "missing expression attributes",
+                Some(expr.span),
+            ));
+        };
+        let Some(value) = attributes.value else {
+            return Ok(None);
+        };
+        Ok(Some(TypedValue {
+            ty: attributes.ty.clone(),
+            operand: Operand::Imm(to_i32(value, expr.span)?),
+        }))
     }
 
     fn lower_place(&mut self, expr: &Expr) -> Result<TypedPlace, IrError> {
@@ -624,7 +641,7 @@ impl IrGenerator {
                 self.lower_assignment_place(&binary.lhs, &binary.rhs)
             }
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::Comma => {
-                self.lower_discarded_expr(&binary.lhs)?;
+                self.lower_value(&binary.lhs)?;
                 self.lower_place(&binary.rhs)
             }
             ExprKind::Index(index) => self.lower_index_place(&index.base, &index.index, expr.span),
@@ -643,9 +660,10 @@ impl IrGenerator {
             ));
         };
         match &symbol.binding {
-            Binding::Function { .. } => {
-                Err(IrError::lowering("function is not an lvalue", Some(span)))
-            }
+            Binding::Function { label, .. } => Ok(TypedPlace {
+                ty: symbol.ty.clone(),
+                place: Place::Global(label.clone()),
+            }),
             Binding::Place { place } => Ok(TypedPlace {
                 ty: symbol.ty.clone(),
                 place: place.clone(),
@@ -678,7 +696,7 @@ impl IrGenerator {
                 })
             }
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::Comma => {
-                self.lower_discarded_expr(&binary.lhs)?;
+                self.lower_value(&binary.lhs)?;
                 self.lower_function_callee(&binary.rhs, span)
             }
             _ => Err(IrError::lowering(
@@ -761,7 +779,7 @@ impl IrGenerator {
     ) -> Result<TypedValue, IrError> {
         match op {
             AstBinaryOp::Comma => {
-                self.lower_discarded_expr(lhs)?;
+                self.lower_value(lhs)?;
                 self.lower_value(rhs)
             }
             AstBinaryOp::Assign => {
@@ -943,14 +961,10 @@ impl IrGenerator {
         }
     }
 
-    fn materialize_place(&mut self, place: TypedPlace, span: Span) -> Result<TypedValue, IrError> {
+    fn materialize_place(&mut self, place: TypedPlace, _span: Span) -> Result<TypedValue, IrError> {
         let operand = match &place.ty {
-            Type::Array { .. } => Operand::Reg(self.place_addr_reg(&place.place)?),
-            Type::Function(_) => {
-                return Err(IrError::lowering(
-                    "function value cannot be materialized as rvalue",
-                    Some(span),
-                ));
+            Type::Array { .. } | Type::Function(_) => {
+                Operand::Reg(self.place_addr_reg(&place.place)?)
             }
             _ => {
                 let dst = self.alloc_vreg();
@@ -1044,18 +1058,6 @@ impl IrGenerator {
                 offset: 0,
             }),
         }
-    }
-
-    fn const_expr_value(&self, expr: &Expr, context: &'static str) -> Result<i64, IrError> {
-        self.analysis
-            .expr_attributes(expr)
-            .and_then(|value| value.value)
-            .ok_or_else(|| {
-                IrError::lowering(
-                    format!("{context} is not a constant expression"),
-                    Some(expr.span),
-                )
-            })
     }
 
     fn emit_inst(&mut self, inst: Inst) -> Result<(), IrError> {

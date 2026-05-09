@@ -303,6 +303,51 @@ fn analyze_integer_literals_to_values() {
 }
 
 #[test]
+fn assignment_and_comma_expressions_store_constant_values() {
+    let tokens = Lexer::tokenize("int main() { int x = 0; return x = 1; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    let BlockItem::Stmt(stmt) = &func.body.items[1] else {
+        panic!("expected normalized statement");
+    };
+    let StmtKind::ReturnValue(expr) = &stmt.kind else {
+        panic!("expected normalized return");
+    };
+
+    assert_eq!(
+        analysis
+            .expr_attributes(expr)
+            .and_then(|attributes| attributes.value),
+        Some(1)
+    );
+
+    let tokens = Lexer::tokenize("int main() { return (1, 2); }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    let BlockItem::Stmt(stmt) = &func.body.items[0] else {
+        panic!("expected normalized statement");
+    };
+    let StmtKind::ReturnValue(expr) = &stmt.kind else {
+        panic!("expected normalized return");
+    };
+
+    assert_eq!(
+        analysis
+            .expr_attributes(expr)
+            .and_then(|attributes| attributes.value),
+        Some(2)
+    );
+}
+
+#[test]
 fn reject_integer_literals_outside_i64_range() {
     let error = analyze_err("int main() { return 0x8000000000000000; }");
 

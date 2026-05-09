@@ -133,8 +133,11 @@ Function declarations create callable global bindings but do not produce IR func
 3. pointer and array indexing lowers to scaled multiply plus add
 4. short-circuit `&&` and `||` lower through control flow
 5. calls keep argument operands ordered for the backend ABI pass
-6. integer literal immediates come from semantic `Analysis` constant values instead of reparsing literal text during IR generation
-7. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
+6. function values materialize as the address of their label, using `LoadSource::Label`
+7. constant expression results come from semantic `Analysis` values instead of recomputing or reparsing them during IR generation
+8. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
+
+When expression lowering finds `Attributes::value`, it still lowers the expression normally so side effects such as assignment, comma-left operands, and calls are preserved. The final `TypedValue` returned to the parent expression is then replaced with the constant immediate. This lets `(x = 1) + 2` store into `x` while returning the immediate result `3`.
 
 Short-circuit expressions used as values always merge through `Phi`. The true and false control-flow arms jump to a common merge block, where `Phi` produces a strict-SSA `VirtualReg` with value `1` or `0`. Assignments and scalar local initializers then store that virtual-register value through the ordinary store path. Array initializers are already shape-completed by semantic analysis: expression items lower to stores or `.word` data, and zero items lower to `Inst::Zero` for locals or `.zero` data for globals.
 

@@ -41,6 +41,30 @@ fn lower_integer_literals_by_prefix() {
 }
 
 #[test]
+fn lower_constant_expr_values_as_immediates() {
+    let ir = lower("const int c = 3; int main() { int x = c + 4; return -c; }");
+
+    assert!(ir.contains("store 7"));
+    assert!(ir.contains("ret -3"));
+}
+
+#[test]
+fn lower_comma_keeps_lhs_side_effects() {
+    let ir = lower("int f(); int main() { return (f(), 1); }");
+
+    assert!(ir.contains("call @f()"));
+    assert!(ir.contains("ret 1"));
+}
+
+#[test]
+fn lower_constant_assignment_keeps_store() {
+    let ir = lower("int main() { int x = 0; return (x = 1) + 2; }");
+
+    assert!(ir.contains("store 1"));
+    assert!(ir.contains("ret 3"));
+}
+
+#[test]
 fn lower_short_circuit_and_loops() {
     let ir = lower("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
 
@@ -243,6 +267,7 @@ fn lower_discarded_function_identifier() {
 
     assert!(ir.contains("fun @f("));
     assert!(ir.contains("fun @main("));
+    assert!(ir.contains("load &@f"));
 }
 
 #[test]

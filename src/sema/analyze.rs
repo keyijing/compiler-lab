@@ -743,7 +743,11 @@ impl Analyzer {
                 let rhs = self.analyze_expr(rhs)?;
                 let rhs_attr = self.expr_attributes(&rhs);
                 let attr = match op {
-                    BinaryOp::Comma => rhs_attr.clone(),
+                    BinaryOp::Comma => Attributes {
+                        ty: rhs_attr.ty.clone(),
+                        is_lvalue: rhs_attr.is_lvalue,
+                        value: rhs_attr.value,
+                    },
                     BinaryOp::Assign => {
                         if !lhs_attr.is_lvalue {
                             return Err(SemanticError {
@@ -766,7 +770,7 @@ impl Analyzer {
                         Attributes {
                             ty: lhs_attr.ty.clone(),
                             is_lvalue: true,
-                            value: None,
+                            value: rhs_attr.value,
                         }
                     }
                     BinaryOp::Mul
