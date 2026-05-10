@@ -2,14 +2,14 @@ use std::collections::HashMap;
 
 use crate::ir::{
     BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, FunctionState, Inst,
-    InstPosition, IrError, LoadSource, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
+    InstPosition, LoadSource, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
 };
 
 pub(super) fn propagate_constants(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
-        let dataflow =
-            analyze_constants(function).expect("constant propagation requires a valid CFG");
+        let dataflow = analyze_dataflow(function, ConstAnalysis)
+            .expect("constant propagation requires a valid CFG");
         changed |= propagate_function_constants(function, &dataflow);
     }
     changed
@@ -22,27 +22,15 @@ enum ConstValue {
     NonConst,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ConstState {
-    values: HashMap<VirtualReg, ConstValue>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct ConstInstDataflow {
-    const_before: ConstState,
-}
+type ConstState = HashMap<VirtualReg, ConstValue>;
 
 struct ConstAnalysis;
 
-type ConstDataflow = FunctionState<ConstState, ConstInstDataflow>;
-
-fn analyze_constants(function: &Function) -> Result<ConstDataflow, IrError> {
-    analyze_dataflow(function, ConstAnalysis)
-}
+type ConstDataflow = FunctionState<ConstState, ConstState>;
 
 impl DataflowAnalysis for ConstAnalysis {
     type State = ConstState;
-    type Inst = ConstInstDataflow;
+    type Inst = ConstState;
 
     fn entry_state(&self, function: &Function) -> Self::State {
         entry_const_state(function)
@@ -81,7 +69,7 @@ impl DataflowAnalysis for ConstAnalysis {
         for inst in &block.insts {
             let const_before = constants.clone();
             transfer_const_inst(inst, &mut constants);
-            insts.push(ConstInstDataflow { const_before });
+            insts.push(const_before);
         }
 
         (
@@ -105,11 +93,13 @@ fn propagate_function_constants(function: &mut Function, dataflow: &ConstDataflo
     for (block_index, block) in function.blocks.iter_mut().enumerate() {
         for (inst_index, inst) in block.insts.iter_mut().enumerate() {
             let position = InstPosition(block_index, inst_index);
-            let Some(inst_dataflow) = dataflow.insts.get(&position) else {
+            let Some(state_before) = dataflow.insts.get(&position) else {
                 continue;
             };
-            changed |= replace_inst_operands(inst, &inst_dataflow.const_before, &labels, dataflow);
-            changed |= fold_inst(inst);
+            changed |= replace_inst_operands(inst, state_before, &labels, dataflow);
+            let mut state_after = state_before.clone();
+            transfer_const_inst(inst, &mut state_after);
+            changed |= fold_inst(inst, &state_after);
         }
 
         if let Some(terminator) = &mut block.terminator {
@@ -177,28 +167,38 @@ fn replace_operand(operand: &mut Operand, state: &ConstState) -> bool {
     let Operand::Reg(reg) = operand else {
         return false;
     };
-    let ConstValue::Const(value) = state.value(*reg) else {
+    let ConstValue::Const(value) = const_value(state, *reg) else {
         return false;
     };
     *operand = Operand::Imm(value);
     true
 }
 
-fn fold_inst(inst: &mut Inst) -> bool {
-    let Inst::Binary { op, dst, lhs, rhs } = inst else {
+fn fold_inst(inst: &mut Inst, state: &ConstState) -> bool {
+    let Some(dst) = (match inst {
+        Inst::Phi { dst, .. }
+        | Inst::Load { dst, .. }
+        | Inst::AddrOf { dst, .. }
+        | Inst::Binary { dst, .. } => Some(*dst),
+        Inst::Call { dst, .. } => *dst,
+        Inst::Store { .. } | Inst::Zero { .. } => None,
+    }) else {
         return false;
     };
-    let Operand::Imm(lhs) = lhs else {
+    let ConstValue::Const(value) = const_value(state, dst) else {
         return false;
     };
-    let Operand::Imm(rhs) = rhs else {
+    if matches!(
+        inst,
+        Inst::Load {
+            dst: load_dst,
+            src: LoadSource::Imm(load_value)
+        } if *load_dst == dst && *load_value == value
+    ) {
         return false;
-    };
-    let Some(value) = fold_binary(*op, *lhs, *rhs) else {
-        return false;
-    };
+    }
     *inst = Inst::Load {
-        dst: *dst,
+        dst,
         src: LoadSource::Imm(value),
     };
     true
@@ -226,26 +226,23 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
 fn entry_const_state(function: &Function) -> ConstState {
     let mut constants = ConstState::default();
     for param in &function.params {
-        constants.values.insert(*param, ConstValue::NonConst);
+        constants.insert(*param, ConstValue::NonConst);
     }
     constants
 }
 
 fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {
     let regs = lhs
-        .values
         .keys()
-        .chain(rhs.values.keys())
+        .chain(rhs.keys())
         .copied()
         .collect::<std::collections::HashSet<_>>();
-    let values = regs
-        .into_iter()
+    regs.into_iter()
         .filter_map(|reg| {
-            let value = merge_const_values(lhs.value(reg), rhs.value(reg));
+            let value = merge_const_values(const_value(lhs, reg), const_value(rhs, reg));
             (value != ConstValue::Unknown).then_some((reg, value))
         })
-        .collect::<HashMap<_, _>>();
-    ConstState { values }
+        .collect()
 }
 
 fn merge_const_values(lhs: ConstValue, rhs: ConstValue) -> ConstValue {
@@ -272,7 +269,7 @@ fn phi_edge_constants(
             .find(|incoming| incoming.pred == predecessor_label)
             .map(|incoming| const_operand_value(&incoming.value, predecessor_output))
             .unwrap_or(ConstValue::Unknown);
-        state.set(*dst, value);
+        set_const(&mut state, *dst, value);
     }
 
     state
@@ -286,9 +283,9 @@ fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
                 LoadSource::Imm(value) => ConstValue::Const(*value),
                 LoadSource::Address(_) | LoadSource::Label(_) => ConstValue::NonConst,
             };
-            state.set(*dst, value);
+            set_const(state, *dst, value);
         }
-        Inst::AddrOf { dst, .. } => state.set(*dst, ConstValue::NonConst),
+        Inst::AddrOf { dst, .. } => set_const(state, *dst, ConstValue::NonConst),
         Inst::Store { .. } | Inst::Zero { .. } => {}
         Inst::Binary { op, dst, lhs, rhs } => {
             let lhs = const_operand_value(lhs, state);
@@ -300,37 +297,32 @@ fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
                 (ConstValue::NonConst, _) | (_, ConstValue::NonConst) => ConstValue::NonConst,
                 _ => ConstValue::Unknown,
             };
-            state.set(*dst, value);
+            set_const(state, *dst, value);
         }
         Inst::Call { dst, .. } => {
             if let Some(dst) = dst {
-                state.set(*dst, ConstValue::NonConst);
+                set_const(state, *dst, ConstValue::NonConst);
             }
         }
     }
 }
 
-impl ConstState {
-    fn value(&self, reg: VirtualReg) -> ConstValue {
-        self.values
-            .get(&reg)
-            .copied()
-            .unwrap_or(ConstValue::Unknown)
-    }
+fn const_value(state: &ConstState, reg: VirtualReg) -> ConstValue {
+    state.get(&reg).copied().unwrap_or(ConstValue::Unknown)
+}
 
-    fn set(&mut self, reg: VirtualReg, value: ConstValue) {
-        if value == ConstValue::Unknown {
-            self.values.remove(&reg);
-        } else {
-            self.values.insert(reg, value);
-        }
+fn set_const(state: &mut ConstState, reg: VirtualReg, value: ConstValue) {
+    if value == ConstValue::Unknown {
+        state.remove(&reg);
+    } else {
+        state.insert(reg, value);
     }
 }
 
 fn const_operand_value(operand: &Operand, state: &ConstState) -> ConstValue {
     match operand {
         Operand::Imm(value) => ConstValue::Const(*value),
-        Operand::Reg(reg) => state.value(*reg),
+        Operand::Reg(reg) => const_value(state, *reg),
     }
 }
 

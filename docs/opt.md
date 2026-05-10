@@ -62,12 +62,12 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 
 ## 5. Constant Propagation
 
-Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist.
+Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist. Its `ConstState` is a direct map from virtual registers to lattice values.
 
-The pass reads `const_before` for ordinary instruction operands and predecessor block output constants for `Phi` incoming operands. It performs these rewrites:
+The per-instruction data-flow record is the instruction's input `ConstState`. The pass reads that state for ordinary instruction operands and predecessor block output constants for `Phi` incoming operands. It performs these rewrites:
 
 1. replace virtual-register operands with immediate operands when the data-flow state proves a constant value
-2. fold binary instructions with two immediate operands into `LoadSource::Imm`
+2. replace instructions whose destination register is proven constant by the post-instruction state with `LoadSource::Imm`
 3. replace branches with immediate conditions by unconditional jumps to the selected successor
 
 The pass intentionally leaves memory addresses unchanged. A virtual register that holds an integer constant is not automatically a valid address base.
