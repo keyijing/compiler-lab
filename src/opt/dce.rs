@@ -1,14 +1,20 @@
 use std::collections::HashSet;
 
 use crate::ir::{
-    Block, BlockState, DataflowAnalysis, Inst, InstPosition, Program, VirtualReg, analyze_dataflow,
+    Address, Block, BlockState, DataflowAnalysis, Inst, InstPosition, LoadSource, Object, Operand,
+    Program, VirtualReg, analyze_dataflow,
 };
 
 pub(super) fn eliminate_dead_code(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
-        let dataflow = analyze_dataflow(function, RequiredAnalysis)
-            .expect("dead code elimination requires a valid CFG");
+        let dataflow = analyze_dataflow(
+            function,
+            RequiredAnalysis {
+                objects: function.objects.iter().cloned().collect(),
+            },
+        )
+        .expect("dead code elimination requires a valid CFG");
         let required = dataflow
             .insts
             .iter()
@@ -28,19 +34,26 @@ pub(super) fn eliminate_dead_code(program: &mut Program) -> bool {
     changed
 }
 
-type RequiredRegs = HashSet<VirtualReg>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RequiredState {
+    regs: HashSet<VirtualReg>,
+    objects: HashSet<Object>,
+}
 
-struct RequiredAnalysis;
+struct RequiredAnalysis {
+    objects: HashSet<Object>,
+}
 
 impl DataflowAnalysis for RequiredAnalysis {
-    type State = RequiredRegs;
+    type State = RequiredState;
     type Inst = bool;
 
     fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
         successors
             .into_iter()
-            .fold(HashSet::new(), |mut merged, state| {
-                merged.extend(state);
+            .fold(RequiredState::default(), |mut merged, state| {
+                merged.regs.extend(state.regs);
+                merged.objects.extend(state.objects);
                 merged
             })
     }
@@ -53,24 +66,12 @@ impl DataflowAnalysis for RequiredAnalysis {
     ) -> (BlockState<Self::State>, Vec<Self::Inst>) {
         let mut state = output.clone();
         if let Some(terminator) = &block.terminator {
-            state.extend(terminator.uses());
+            state.regs.extend(terminator.uses());
         }
 
         let mut insts = vec![false; block.insts.len()];
         for (inst_index, inst) in block.insts.iter().enumerate().rev() {
-            let defs = inst.defs();
-            let uses = inst.uses();
-            let required = matches!(
-                inst,
-                Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. }
-            ) || defs.iter().any(|reg| state.contains(reg));
-
-            for reg in defs {
-                state.remove(&reg);
-            }
-            if required {
-                state.extend(uses);
-            }
+            let required = transfer_required_inst(inst, &mut state, &self.objects);
 
             insts[inst_index] = required;
         }
@@ -82,5 +83,64 @@ impl DataflowAnalysis for RequiredAnalysis {
             },
             insts,
         )
+    }
+}
+
+fn transfer_required_inst(
+    inst: &Inst,
+    state: &mut RequiredState,
+    function_objects: &HashSet<Object>,
+) -> bool {
+    match inst {
+        Inst::Load { dst, src } => {
+            let required = state.regs.remove(dst);
+            if required {
+                state.regs.extend(inst.uses());
+                if let LoadSource::Address(Address::Object(object)) = src {
+                    state.objects.insert(object.clone());
+                }
+            }
+            required
+        }
+        Inst::Store { dst, src } => match dst {
+            Address::Object(object) => {
+                let required = state.objects.remove(object);
+                if required {
+                    if let Operand::Reg(reg) = src {
+                        state.regs.insert(*reg);
+                    }
+                }
+                required
+            }
+            Address::Mem(_) | Address::Global(_) => {
+                state.regs.extend(inst.uses());
+                true
+            }
+        },
+        Inst::Zero { dst, .. } => match dst {
+            Address::Object(object) => state.objects.remove(object),
+            Address::Mem(_) | Address::Global(_) => {
+                state.regs.extend(inst.uses());
+                true
+            }
+        },
+        Inst::Call { dst, .. } => {
+            if let Some(dst) = dst {
+                state.regs.remove(dst);
+            }
+            state.regs.extend(inst.uses());
+            state.objects.extend(function_objects.iter().cloned());
+            true
+        }
+        Inst::Phi { dst, .. } | Inst::AddrOf { dst, .. } | Inst::Binary { dst, .. } => {
+            let required = state.regs.remove(dst);
+            if required {
+                state.regs.extend(inst.uses());
+                if let Inst::AddrOf { src, .. } = inst {
+                    state.objects.insert(src.clone());
+                }
+            }
+            required
+        }
     }
 }

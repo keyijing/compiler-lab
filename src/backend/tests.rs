@@ -100,7 +100,8 @@ fn lower_array_zero_initializers_to_loop() {
 
 #[test]
 fn lowered_ir_preserves_basic_blocks() {
-    let lowered = lower_ir("int main() { int x = 0; if (x) { x = 1; } else { x = 2; } return x; }");
+    let lowered =
+        lower_ir("int main(int x) { int y = 0; if (x) { y = x; } else { y = x + 1; } return y; }");
 
     let function = lowered
         .functions
@@ -297,7 +298,9 @@ fn emitter_preserves_rhs_when_dst_register_overlaps() {
 
 #[test]
 fn emitter_preserves_store_source_when_stack_offset_needs_scratch() {
-    let asm = lower("int main() { int values[1000]; int sum = 0; return sum; }");
+    let asm = lower(
+        "int observe(); int main() { int values[1000]; int sum = 0; observe(); return sum; }",
+    );
 
     assert!(asm.contains("li t0, 0"));
     assert!(asm.contains("li t2, 4000\n  add t1, sp, t2\n  sw t0, 0(t1)"));

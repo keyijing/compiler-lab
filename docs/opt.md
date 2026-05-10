@@ -78,13 +78,13 @@ Constant branch simplification can expose unreachable blocks. Because the pipeli
 
 ## 6. Dead Code Elimination
 
-Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis starts from observable roots:
+Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
-1. `Store`
-2. `Zero`
+1. indirect or global `Store`
+2. indirect or global `Zero`
 3. `Call`
 4. registers used by block terminators
 
-It then walks backward through virtual-register definitions and marks each dependency as required. `Phi` nodes are kept only when their result feeds a required instruction or terminator, and their incoming operands are marked only in that case.
+It then walks backward through virtual-register definitions and source-object memory dependencies. A direct `Load` from an `Object` marks that object as required only when the loaded register is required. A direct `Store` or `Zero` to an `Object` is kept only when that object's later value is required, and then kills the previous required value for that object. Calls conservatively make all source objects required, and required `AddrOf` instructions also mark their source object as required so stores are preserved around materialized addresses. `Phi` nodes are kept only when their result feeds a required instruction or terminator, and their incoming operands are marked only in that case.
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.

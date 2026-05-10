@@ -467,12 +467,159 @@ fn propagates_constants_through_scalar_objects() {
     let program = optimize_program(program);
     let block = &program.functions[0].blocks[0];
 
+    assert!(block.insts.is_empty());
     assert_eq!(
         block.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Imm(5))
         })
     );
+}
+
+#[test]
+fn removes_overwritten_object_stores() {
+    let x = object(1, "x");
+    let first = VirtualReg(1);
+    let second = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let mut program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(first),
+                },
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(second),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Object(x)),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+    program.functions[0].params.extend([first, second]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [
+            Inst::Store {
+                dst: Address::Object(_),
+                src: Operand::Reg(reg),
+            },
+            Inst::Load {
+                dst,
+                src: LoadSource::Address(Address::Object(_)),
+            },
+        ] if *reg == second && *dst == loaded
+    ));
+}
+
+#[test]
+fn keeps_object_store_read_through_materialized_address() {
+    let x = object(1, "x");
+    let value = VirtualReg(1);
+    let ptr = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let mut program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(value),
+                },
+                Inst::AddrOf {
+                    dst: ptr,
+                    src: x.clone(),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Mem(Mem {
+                        base: ptr,
+                        offset: 0,
+                    })),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+    program.functions[0].params.push(value);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [
+            Inst::Store {
+                dst: Address::Object(_),
+                src: Operand::Reg(reg),
+            },
+            Inst::AddrOf { dst, .. },
+            Inst::Load {
+                src: LoadSource::Address(Address::Mem(_)),
+                ..
+            },
+        ] if *reg == value && *dst == ptr
+    ));
+}
+
+#[test]
+fn keeps_object_store_before_call_that_may_read_it() {
+    let x = object(1, "x");
+    let value = VirtualReg(1);
+    let ptr = VirtualReg(2);
+    let mut program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(value),
+                },
+                Inst::AddrOf { dst: ptr, src: x },
+                Inst::Call {
+                    dst: None,
+                    callee: "observe".into(),
+                    args: vec![Operand::Reg(ptr)],
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Imm(0)),
+            }),
+        }],
+    );
+    program.functions[0].params.push(value);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [
+            Inst::Store {
+                dst: Address::Object(_),
+                src: Operand::Reg(reg),
+            },
+            Inst::AddrOf { dst, .. },
+            Inst::Call { args, .. },
+        ] if *reg == value && *dst == ptr && args == &[Operand::Reg(ptr)]
+    ));
 }
 
 #[test]
