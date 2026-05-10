@@ -36,7 +36,6 @@ fn lower_simple_function_to_riscv() {
     assert!(asm.contains(".text"));
     assert!(asm.contains(".globl main"));
     assert!(asm.contains("main:"));
-    assert!(asm.contains("addi sp, sp, -"));
     assert!(asm.contains("ret"));
 }
 
@@ -299,7 +298,7 @@ fn emitter_preserves_rhs_when_dst_register_overlaps() {
 #[test]
 fn emitter_preserves_store_source_when_stack_offset_needs_scratch() {
     let asm = lower(
-        "int observe(); int main() { int values[1000]; int sum = 0; observe(); return sum; }",
+        "int observe(); int main() { int values[1000]; int sum = 0; values[999] = sum; observe(); return sum; }",
     );
 
     assert!(asm.contains("li t0, 0"));
