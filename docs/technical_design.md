@@ -30,7 +30,7 @@ Detailed optimization design now lives in:
 
 `docs/opt.md`
 
-The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, constant branch simplification, and dead-code elimination.
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, branch simplification, and dead-code elimination.
 
 Detailed backend design now lives in:
 

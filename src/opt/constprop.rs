@@ -220,6 +220,12 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
     else {
         return false;
     };
+    if then_bb == else_bb {
+        *terminator = Terminator::Jump {
+            target: then_bb.clone(),
+        };
+        return true;
+    }
     let Operand::Imm(cond) = cond else {
         return false;
     };

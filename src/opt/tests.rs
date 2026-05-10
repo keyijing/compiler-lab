@@ -885,3 +885,30 @@ fn simplifies_constant_branches_and_removes_dead_side() {
         })
     );
 }
+
+#[test]
+fn simplifies_branch_with_matching_targets() {
+    let cond = VirtualReg(1);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "exit".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+    program.functions[0].params.push(cond);
+
+    let program = optimize_program(program);
+
+    assert_eq!(
+        program.functions[0].blocks[0].terminator,
+        Some(Terminator::Jump {
+            target: "exit".into()
+        })
+    );
+}

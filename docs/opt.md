@@ -69,12 +69,13 @@ The per-instruction data-flow record is the instruction's input `ConstState`. Th
 1. replace virtual-register operands with immediate operands when the data-flow state proves a constant value
 2. replace instructions whose destination register is proven constant by the post-instruction state with `LoadSource::Imm`
 3. replace branches with immediate conditions by unconditional jumps to the selected successor
+4. replace branches whose true and false successors are the same block by unconditional jumps to that block
 
 The pass intentionally leaves memory addresses unchanged. A virtual register that holds an integer constant is not automatically a valid address base.
 
 Direct stores to word-sized scalar `Object` addresses update the tracked object value, so later direct loads from the same object can fold to immediates. Indirect stores and calls conservatively invalidate tracked object constants because they may write through pointers.
 
-Constant branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
+Branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
 
 ## 6. Dead Code Elimination
 
