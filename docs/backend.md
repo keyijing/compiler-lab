@@ -72,12 +72,12 @@ The allocator records each virtual register as:
 The interference graph is conservative:
 
 1. every virtual register and allocatable physical register appears as a graph node, even if it has no edges
-2. all registers live at the same instruction boundary interfere with each other
-3. every instruction definition interferes with every distinct virtual register live after that instruction
+2. every instruction definition interferes with every distinct virtual register live after that instruction
+3. function parameters that are live at entry interfere with other live entry parameters
 4. values live across a call interfere with caller-saved `a` and `t` physical-register nodes
 5. values that would be overwritten by fixed argument or return-register emission interfere with those physical-register nodes
 
-The liveness result comes from a register-allocation-specific analysis that calls the crate-internal `ir::run_dataflow` worklist. `regalloc.rs` owns the liveness merge and block transfer rules, while `dataflow.rs` still owns CFG traversal and convergence. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
+The liveness result comes from a register-allocation-specific analysis that calls the crate-internal `ir::run_dataflow` worklist. `regalloc.rs` owns the liveness merge and block transfer rules, while `dataflow.rs` still owns CFG traversal and convergence. Register allocation consumes the function entry live set for parameter constraints and instruction-level `live_after` sets for definition interference; it does not add general pairwise edges between all values in every live set. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
 
 The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t3-t6` for ordinary values, but it blocks them for virtual registers live across calls. The emitter reserves `t0`, `t1`, and `t2` as internal scratch registers, so those registers are not part of `ALLOCATABLE_REGS` and are never assigned to `VirtualReg` values. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
 

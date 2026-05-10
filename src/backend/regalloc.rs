@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
-    AnalysisBlock, AnalysisDataflow, Block, BlockPosition, DataflowAnalysis, Function, Inst,
-    InstPosition, Operand, Program, VirtualReg, run_dataflow,
+    AnalysisBlock, Block, BlockPosition, DataflowAnalysis, Function, Inst, InstPosition, Operand,
+    Program, VirtualReg, run_dataflow,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -114,7 +114,7 @@ pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendEr
 
 fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendError> {
     let liveness = analyze_liveness(function)?;
-    let graph = build_interference(function, &liveness);
+    let graph = build_interference(function, liveness);
     let mut regs = function.virtual_regs().into_iter().collect::<Vec<_>>();
     regs.sort_by(|lhs, rhs| {
         graph
@@ -160,24 +160,34 @@ fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendE
     })
 }
 
-#[derive(Clone, Debug, Default)]
-struct InstLiveness {
-    live_before: HashSet<VirtualReg>,
-    live_after: HashSet<VirtualReg>,
+type LiveRegs = HashSet<VirtualReg>;
+
+struct LivenessAfter {
+    entry: LiveRegs,
+    insts: HashMap<InstPosition, LiveRegs>,
 }
 
 struct LivenessAnalysis;
 
-fn analyze_liveness(
-    function: &Function,
-) -> Result<AnalysisDataflow<HashSet<VirtualReg>, InstLiveness>, BackendError> {
+fn analyze_liveness(function: &Function) -> Result<LivenessAfter, BackendError> {
     run_dataflow(function, LivenessAnalysis)
+        .map(|dataflow| {
+            let entry = dataflow
+                .blocks
+                .get(&BlockPosition(0))
+                .map(|block| block.input.clone())
+                .unwrap_or_default();
+            LivenessAfter {
+                entry,
+                insts: dataflow.insts,
+            }
+        })
         .map_err(|error| BackendError::lowering(error.to_string()))
 }
 
 impl DataflowAnalysis for LivenessAnalysis {
-    type State = HashSet<VirtualReg>;
-    type Inst = InstLiveness;
+    type State = LiveRegs;
+    type Inst = LiveRegs;
 
     fn successor_state(
         &self,
@@ -214,7 +224,7 @@ impl DataflowAnalysis for LivenessAnalysis {
             state.extend(terminator.uses());
         }
 
-        let mut insts = vec![InstLiveness::default(); block.insts.len()];
+        let mut insts = vec![LiveRegs::default(); block.insts.len()];
         for (inst_index, inst) in block.insts.iter().enumerate().rev() {
             let live_after = state.clone();
             for reg in inst.defs() {
@@ -223,10 +233,7 @@ impl DataflowAnalysis for LivenessAnalysis {
             if !matches!(inst, Inst::Phi { .. }) {
                 state.extend(inst.uses());
             }
-            insts[inst_index] = InstLiveness {
-                live_before: state.clone(),
-                live_after,
-            };
+            insts[inst_index] = live_after;
         }
 
         (
@@ -261,10 +268,8 @@ fn phi_edge_uses(successor_insts: &[Inst], predecessor_label: &str) -> Vec<Virtu
     uses
 }
 
-fn build_interference(
-    function: &Function,
-    liveness: &AnalysisDataflow<HashSet<VirtualReg>, InstLiveness>,
-) -> InterferenceGraph {
+fn build_interference(function: &Function, liveness: LivenessAfter) -> InterferenceGraph {
+    let LivenessAfter { entry, insts } = liveness;
     let mut graph = InterferenceGraph::default();
     for reg in ALLOCATABLE_REGS {
         graph.add_node(InterferenceNode::Phys(reg));
@@ -272,20 +277,15 @@ fn build_interference(
     for reg in function.virtual_regs() {
         graph.add_node(InterferenceNode::Virtual(reg));
     }
-    add_param_interference(function, &mut graph);
+    add_param_interference(function, entry, &mut graph);
 
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
             let position = InstPosition(block_index, inst_index);
-            if let Some(inst_liveness) = liveness.insts.get(&position) {
-                add_live_set_interference(&inst_liveness.live_before, &mut graph);
-            }
-            let live_after = liveness
-                .insts
+            let live_after = insts
                 .get(&position)
-                .map(|inst_liveness| inst_liveness.live_after.clone())
+                .map(|live_after| live_after.clone())
                 .unwrap_or_default();
-            add_live_set_interference(&live_after, &mut graph);
             for def in inst.defs() {
                 for live in &live_after {
                     if def != *live {
@@ -302,16 +302,23 @@ fn build_interference(
     graph
 }
 
-fn add_param_interference(function: &Function, graph: &mut InterferenceGraph) {
-    let reg_param_count = function.params.len().min(ARG_REGS.len());
-    for (index, param) in function
-        .params
-        .iter()
-        .copied()
-        .enumerate()
-        .take(reg_param_count)
-    {
-        for (arg_index, arg_reg) in ARG_REGS.iter().copied().enumerate().take(reg_param_count) {
+fn add_param_interference(
+    function: &Function,
+    live_entry: LiveRegs,
+    graph: &mut InterferenceGraph,
+) {
+    let params = &function.params;
+    for (index, param) in params.iter().copied().enumerate() {
+        for other in params.iter().copied() {
+            if param != other && live_entry.contains(&other) {
+                graph.add_edge(
+                    InterferenceNode::Virtual(param),
+                    InterferenceNode::Virtual(other),
+                );
+            }
+        }
+
+        for (arg_index, arg_reg) in ARG_REGS.iter().copied().enumerate().take(params.len()) {
             if index != arg_index {
                 graph.add_edge(
                     InterferenceNode::Virtual(param),
@@ -347,46 +354,17 @@ fn add_fixed_register_interference(
 }
 
 fn add_call_arg_interference(args: &[Operand], graph: &mut InterferenceGraph) {
-    for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
+    for (index, arg) in args.iter().enumerate() {
         let Operand::Reg(arg) = arg else {
             continue;
         };
-        for (arg_index, arg_reg) in ARG_REGS
-            .iter()
-            .copied()
-            .enumerate()
-            .take(args.len().min(ARG_REGS.len()))
-        {
+        for (arg_index, arg_reg) in ARG_REGS.iter().copied().enumerate().take(args.len()) {
             if index != arg_index {
                 graph.add_edge(
                     InterferenceNode::Virtual(*arg),
                     InterferenceNode::Phys(arg_reg),
                 );
             }
-        }
-    }
-
-    for arg in args.iter().skip(ARG_REGS.len()) {
-        let Operand::Reg(arg) = arg else {
-            continue;
-        };
-        for arg_reg in ARG_REGS {
-            graph.add_edge(
-                InterferenceNode::Virtual(*arg),
-                InterferenceNode::Phys(arg_reg),
-            );
-        }
-    }
-}
-
-fn add_live_set_interference(live: &HashSet<VirtualReg>, graph: &mut InterferenceGraph) {
-    let regs = live.iter().copied().collect::<Vec<_>>();
-    for (index, lhs) in regs.iter().copied().enumerate() {
-        for rhs in regs.iter().copied().skip(index + 1) {
-            graph.add_edge(
-                InterferenceNode::Virtual(lhs),
-                InterferenceNode::Virtual(rhs),
-            );
         }
     }
 }

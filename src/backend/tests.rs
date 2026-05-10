@@ -737,6 +737,48 @@ fn backend_uses_callee_saved_registers_for_values_live_across_calls() {
 }
 
 #[test]
+fn backend_blocks_stack_call_args_from_arg_registers() {
+    let stack_arg = VirtualReg(0);
+    let mut args = (1..=8).map(Operand::Imm).collect::<Vec<_>>();
+    args.push(Operand::Reg(stack_arg));
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts: vec![
+                    Inst::Load {
+                        dst: stack_arg,
+                        src: LoadSource::Imm(9),
+                    },
+                    Inst::Call {
+                        dst: None,
+                        callee: "touch".to_string(),
+                        args,
+                    },
+                ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Imm(0)),
+                }),
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert!(!matches!(
+        main.location(stack_arg).unwrap(),
+        RegLocation::Phys(
+            Reg::A0 | Reg::A1 | Reg::A2 | Reg::A3 | Reg::A4 | Reg::A5 | Reg::A6 | Reg::A7
+        )
+    ));
+}
+
+#[test]
 fn backend_keeps_simultaneously_live_params_apart() {
     let ir = lower_ir("int sum(int x, int y) { return x + y; }");
     let function = ir
