@@ -51,7 +51,7 @@ fn lower_control_flow_to_riscv() {
 
 #[test]
 fn lower_phi_short_circuit_value_to_riscv() {
-    let asm = lower("int main() { int x = 1; return x && 1; }");
+    let asm = lower("int main(int x) { return x && 1; }");
 
     assert!(asm.contains("li"));
     assert!(asm.contains("bnez") || asm.contains("beqz"));
@@ -189,7 +189,7 @@ fn lowered_ir_separates_address_materialization_from_memory_loads() {
 
 #[test]
 fn backend_allocates_physical_registers_before_emit() {
-    let ir = lower_ir("int main() { int x = 1; int y = 2; return x + y; }");
+    let ir = lower_ir("int main(int x) { int y = 2; return x + y; }");
     let allocation = generate_allocated_program(&ir).unwrap();
     let main = allocation.functions.get("main").unwrap();
 

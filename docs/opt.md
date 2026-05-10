@@ -62,7 +62,7 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 
 ## 5. Constant Propagation
 
-Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist. Its `ConstState` is a direct map from virtual registers to lattice values.
+Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist. Its `ConstState` is a direct map from tracked registers and word-sized scalar source objects to lattice values.
 
 The per-instruction data-flow record is the instruction's input `ConstState`. The pass reads that state for ordinary instruction operands and predecessor block output constants for `Phi` incoming operands. It performs these rewrites:
 
@@ -71,6 +71,8 @@ The per-instruction data-flow record is the instruction's input `ConstState`. Th
 3. replace branches with immediate conditions by unconditional jumps to the selected successor
 
 The pass intentionally leaves memory addresses unchanged. A virtual register that holds an integer constant is not automatically a valid address base.
+
+Direct stores to word-sized scalar `Object` addresses update the tracked object value, so later direct loads from the same object can fold to immediates. Indirect stores and calls conservatively invalidate tracked object constants because they may write through pointers.
 
 Constant branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
 

@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, FunctionState, Inst,
-    InstPosition, LoadSource, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
+    Address, BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, FunctionState,
+    Inst, InstPosition, LoadSource, Object, Operand, Program, Terminator, VirtualReg,
+    analyze_dataflow,
 };
 
 pub(super) fn propagate_constants(program: &mut Program) -> bool {
@@ -22,7 +23,13 @@ enum ConstValue {
     NonConst,
 }
 
-type ConstState = HashMap<VirtualReg, ConstValue>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ConstKey {
+    Reg(VirtualReg),
+    Object(Object),
+}
+
+type ConstState = HashMap<ConstKey, ConstValue>;
 
 struct ConstAnalysis;
 
@@ -167,7 +174,7 @@ fn replace_operand(operand: &mut Operand, state: &ConstState) -> bool {
     let Operand::Reg(reg) = operand else {
         return false;
     };
-    let ConstValue::Const(value) = const_value(state, *reg) else {
+    let ConstValue::Const(value) = const_value(state, &ConstKey::Reg(*reg)) else {
         return false;
     };
     *operand = Operand::Imm(value);
@@ -185,7 +192,7 @@ fn fold_inst(inst: &mut Inst, state: &ConstState) -> bool {
     }) else {
         return false;
     };
-    let ConstValue::Const(value) = const_value(state, dst) else {
+    let ConstValue::Const(value) = const_value(state, &ConstKey::Reg(dst)) else {
         return false;
     };
     if matches!(
@@ -226,21 +233,27 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
 fn entry_const_state(function: &Function) -> ConstState {
     let mut constants = ConstState::default();
     for param in &function.params {
-        constants.insert(*param, ConstValue::NonConst);
+        constants.insert(ConstKey::Reg(*param), ConstValue::NonConst);
+    }
+    for object in &function.objects {
+        constants.insert(ConstKey::Object(object.clone()), ConstValue::NonConst);
     }
     constants
 }
 
 fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {
-    let regs = lhs
+    let keys = lhs
         .keys()
         .chain(rhs.keys())
-        .copied()
+        .cloned()
         .collect::<std::collections::HashSet<_>>();
-    regs.into_iter()
-        .filter_map(|reg| {
-            let value = merge_const_values(const_value(lhs, reg), const_value(rhs, reg));
-            (value != ConstValue::Unknown).then_some((reg, value))
+    keys.into_iter()
+        .filter_map(|key| {
+            let value = merge_const_values(
+                lhs.get(&key).copied().unwrap_or(ConstValue::Unknown),
+                rhs.get(&key).copied().unwrap_or(ConstValue::Unknown),
+            );
+            (value != ConstValue::Unknown).then_some((key, value))
         })
         .collect()
 }
@@ -269,7 +282,7 @@ fn phi_edge_constants(
             .find(|incoming| incoming.pred == predecessor_label)
             .map(|incoming| const_operand_value(&incoming.value, predecessor_output))
             .unwrap_or(ConstValue::Unknown);
-        set_const(&mut state, *dst, value);
+        set_const_value(&mut state, ConstKey::Reg(*dst), value);
     }
 
     state
@@ -281,12 +294,20 @@ fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
         Inst::Load { dst, src } => {
             let value = match src {
                 LoadSource::Imm(value) => ConstValue::Const(*value),
-                LoadSource::Address(_) | LoadSource::Label(_) => ConstValue::NonConst,
+                LoadSource::Address(Address::Object(object)) => {
+                    const_value(state, &ConstKey::Object(object.clone()))
+                }
+                LoadSource::Address(Address::Mem(_))
+                | LoadSource::Address(Address::Global(_))
+                | LoadSource::Label(_) => ConstValue::NonConst,
             };
-            set_const(state, *dst, value);
+            set_const_value(state, ConstKey::Reg(*dst), value);
         }
-        Inst::AddrOf { dst, .. } => set_const(state, *dst, ConstValue::NonConst),
-        Inst::Store { .. } | Inst::Zero { .. } => {}
+        Inst::AddrOf { dst, .. } => {
+            set_const_value(state, ConstKey::Reg(*dst), ConstValue::NonConst)
+        }
+        Inst::Store { dst, src } => transfer_store(dst, src, state),
+        Inst::Zero { dst, size } => transfer_zero(dst, *size, state),
         Inst::Binary { op, dst, lhs, rhs } => {
             let lhs = const_operand_value(lhs, state);
             let rhs = const_operand_value(rhs, state);
@@ -297,32 +318,90 @@ fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
                 (ConstValue::NonConst, _) | (_, ConstValue::NonConst) => ConstValue::NonConst,
                 _ => ConstValue::Unknown,
             };
-            set_const(state, *dst, value);
+            set_const_value(state, ConstKey::Reg(*dst), value);
         }
         Inst::Call { dst, .. } => {
+            kill_object_constants(state);
             if let Some(dst) = dst {
-                set_const(state, *dst, ConstValue::NonConst);
+                set_const_value(state, ConstKey::Reg(*dst), ConstValue::NonConst);
             }
         }
     }
 }
 
-fn const_value(state: &ConstState, reg: VirtualReg) -> ConstValue {
-    state.get(&reg).copied().unwrap_or(ConstValue::Unknown)
+fn const_value(state: &ConstState, key: &ConstKey) -> ConstValue {
+    state.get(key).copied().unwrap_or(match key {
+        ConstKey::Reg(_) => ConstValue::Unknown,
+        ConstKey::Object(_) => ConstValue::NonConst,
+    })
 }
 
-fn set_const(state: &mut ConstState, reg: VirtualReg, value: ConstValue) {
+fn set_const_value(state: &mut ConstState, key: ConstKey, value: ConstValue) {
+    let value = match (&key, value) {
+        (ConstKey::Object(_), ConstValue::Unknown) => ConstValue::NonConst,
+        (_, value) => value,
+    };
     if value == ConstValue::Unknown {
-        state.remove(&reg);
+        state.remove(&key);
     } else {
-        state.insert(reg, value);
+        state.insert(key, value);
+    }
+}
+
+fn transfer_store(dst: &Address, src: &Operand, state: &mut ConstState) {
+    match dst {
+        Address::Object(object) if object.size == 4 => {
+            set_const_value(
+                state,
+                ConstKey::Object(object.clone()),
+                const_operand_value(src, state),
+            );
+        }
+        Address::Object(object) => {
+            set_const_value(
+                state,
+                ConstKey::Object(object.clone()),
+                ConstValue::NonConst,
+            );
+        }
+        Address::Mem(_) => kill_object_constants(state),
+        Address::Global(_) => {}
+    }
+}
+
+fn transfer_zero(dst: &Address, size: usize, state: &mut ConstState) {
+    match dst {
+        Address::Object(object) if object.size == 4 && size == 4 => {
+            set_const_value(
+                state,
+                ConstKey::Object(object.clone()),
+                ConstValue::Const(0),
+            );
+        }
+        Address::Object(object) => {
+            set_const_value(
+                state,
+                ConstKey::Object(object.clone()),
+                ConstValue::NonConst,
+            );
+        }
+        Address::Mem(_) => kill_object_constants(state),
+        Address::Global(_) => {}
+    }
+}
+
+fn kill_object_constants(state: &mut ConstState) {
+    for (key, value) in state.iter_mut() {
+        if matches!(key, ConstKey::Object(_)) {
+            *value = ConstValue::NonConst;
+        }
     }
 }
 
 fn const_operand_value(operand: &Operand, state: &ConstState) -> ConstValue {
     match operand {
         Operand::Imm(value) => ConstValue::Const(*value),
-        Operand::Reg(reg) => const_value(state, *reg),
+        Operand::Reg(reg) => const_value(state, &ConstKey::Reg(*reg)),
     }
 }
 

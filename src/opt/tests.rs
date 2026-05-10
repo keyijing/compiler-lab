@@ -1,6 +1,6 @@
 use crate::ir::{
-    BinaryOp, Block, Function, Inst, LoadSource, Operand, PhiIncoming, Program, Terminator,
-    VirtualReg,
+    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Object, Operand, PhiIncoming,
+    Program, Terminator, VirtualReg,
 };
 use crate::opt::optimize_program;
 
@@ -13,6 +13,26 @@ fn program_with_blocks(blocks: Vec<Block>) -> Program {
             objects: Vec::new(),
             blocks,
         }],
+    }
+}
+
+fn program_with_objects(objects: Vec<Object>, blocks: Vec<Block>) -> Program {
+    Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".into(),
+            params: Vec::new(),
+            objects,
+            blocks,
+        }],
+    }
+}
+
+fn object(id: u32, name: &str) -> Object {
+    Object {
+        id,
+        name: name.into(),
+        size: 4,
     }
 }
 
@@ -418,6 +438,161 @@ fn propagates_and_folds_constants_through_registers() {
             value: Some(Operand::Imm(3))
         })
     );
+}
+
+#[test]
+fn propagates_constants_through_scalar_objects() {
+    let x = object(1, "x");
+    let loaded = VirtualReg(1);
+    let program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Imm(5),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Object(x)),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(5))
+        })
+    );
+}
+
+#[test]
+fn does_not_propagate_conflicting_object_constants() {
+    let x = object(1, "x");
+    let cond = VirtualReg(1);
+    let loaded = VirtualReg(2);
+    let mut program = program_with_objects(
+        vec![x.clone()],
+        vec![
+            Block {
+                label: "entry".into(),
+                insts: Vec::new(),
+                terminator: Some(Terminator::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "then".into(),
+                    else_bb: "else".into(),
+                }),
+            },
+            Block {
+                label: "then".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Imm(1),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "merge".into(),
+                }),
+            },
+            Block {
+                label: "else".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Imm(2),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "merge".into(),
+                }),
+            },
+            Block {
+                label: "merge".into(),
+                insts: vec![Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Object(x)),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(loaded)),
+                }),
+            },
+        ],
+    );
+    program.functions[0].params.push(cond);
+
+    let program = optimize_program(program);
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+
+    assert!(matches!(
+        merge.insts.as_slice(),
+        [Inst::Load {
+            src: LoadSource::Address(Address::Object(_)),
+            ..
+        }]
+    ));
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(loaded))
+        })
+    );
+}
+
+#[test]
+fn indirect_stores_invalidate_object_constants() {
+    let x = object(1, "x");
+    let ptr = VirtualReg(1);
+    let loaded = VirtualReg(2);
+    let program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Imm(5),
+                },
+                Inst::AddrOf {
+                    dst: ptr,
+                    src: x.clone(),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: ptr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(9),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Object(x)),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(reg))
+        }) if reg == loaded
+    ));
 }
 
 #[test]
