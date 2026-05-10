@@ -13,7 +13,7 @@ Implemented:
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. repository-owned IR generation from the semantic tree
-8. conservative IR cleanup optimization
+8. conservative IR cleanup, constant propagation, and dead-code elimination
 9. physical register allocation and RISC-V assembly text emission
 
 This document is the top-level design overview.
@@ -30,7 +30,7 @@ Detailed optimization design now lives in:
 
 `docs/opt.md`
 
-The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`: unreachable block removal, unreachable `Phi` incoming removal, and empty jump-forwarding block removal when doing so is safe for `Phi` edges.
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, constant branch simplification, and dead-code elimination.
 
 Detailed backend design now lives in:
 
@@ -122,7 +122,10 @@ src/
 │   └── tests.rs
 ├── opt/
 │   ├── cleanup.rs
+│   ├── constprop.rs
+│   ├── dce.rs
 │   ├── mod.rs
+│   ├── pipeline.rs
 │   └── tests.rs
 ├── backend/
 │   ├── asm.rs

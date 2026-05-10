@@ -171,10 +171,13 @@ fn rewrites_phi_predecessor_for_single_pred_empty_jump() {
             .collect::<Vec<_>>(),
         vec!["entry", "merge"]
     );
-    let Inst::Phi { incoming, .. } = &blocks[1].insts[0] else {
-        panic!("expected phi");
-    };
-    assert_eq!(incoming[0].pred, "entry");
+    assert!(blocks[1].insts.is_empty());
+    assert_eq!(
+        blocks[1].terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(7))
+        })
+    );
 }
 
 #[test]
@@ -210,11 +213,19 @@ fn keeps_multi_pred_empty_jump_before_phi_target() {
 
     let program = optimize_program(program);
 
-    assert!(
+    assert_eq!(
         program.functions[0]
             .blocks
             .iter()
-            .any(|block| block.label == "empty")
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "merge"]
+    );
+    assert_eq!(
+        program.functions[0].blocks[1].terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(0))
+        })
     );
 }
 
@@ -300,7 +311,7 @@ fn keeps_dead_call_result_for_side_effects() {
 }
 
 #[test]
-fn keeps_values_used_by_phi_on_successor_edges() {
+fn propagates_constants_used_by_phi_on_successor_edges() {
     let cond = VirtualReg(1);
     let incoming = VirtualReg(2);
     let merged = VirtualReg(3);
@@ -352,9 +363,203 @@ fn keeps_values_used_by_phi_on_successor_edges() {
         .iter()
         .find(|block| block.label == "then")
         .unwrap();
+    let merge_block = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
 
-    assert!(matches!(
-        then_block.insts.as_slice(),
-        [Inst::Load { dst, .. }] if *dst == incoming
-    ));
+    assert!(then_block.insts.is_empty());
+    let [Inst::Phi { incoming, .. }] = merge_block.insts.as_slice() else {
+        panic!("expected phi");
+    };
+    assert_eq!(
+        incoming
+            .iter()
+            .map(|incoming| (&incoming.pred, &incoming.value))
+            .collect::<Vec<_>>(),
+        vec![
+            (&"then".to_string(), &Operand::Imm(1)),
+            (&"else".to_string(), &Operand::Imm(0))
+        ]
+    );
+}
+
+#[test]
+fn propagates_and_folds_constants_through_registers() {
+    let one = VirtualReg(1);
+    let sum = VirtualReg(2);
+    let program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Load {
+                dst: one,
+                src: LoadSource::Imm(1),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: sum,
+                lhs: Operand::Reg(one),
+                rhs: Operand::Imm(2),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(sum)),
+        }),
+    }]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.is_empty());
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(3))
+        })
+    );
+}
+
+#[test]
+fn propagates_same_constant_through_phi() {
+    let cond = VirtualReg(1);
+    let merged = VirtualReg(2);
+    let program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        empty_jump("then", "merge"),
+        empty_jump("else", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![
+                    PhiIncoming {
+                        pred: "then".into(),
+                        value: Operand::Imm(7),
+                    },
+                    PhiIncoming {
+                        pred: "else".into(),
+                        value: Operand::Imm(7),
+                    },
+                ],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+
+    assert!(merge.insts.is_empty());
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(7))
+        })
+    );
+}
+
+#[test]
+fn does_not_propagate_conflicting_phi_constants() {
+    let cond = VirtualReg(1);
+    let merged = VirtualReg(2);
+    let program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        empty_jump("then", "merge"),
+        empty_jump("else", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: vec![
+                    PhiIncoming {
+                        pred: "then".into(),
+                        value: Operand::Imm(1),
+                    },
+                    PhiIncoming {
+                        pred: "else".into(),
+                        value: Operand::Imm(2),
+                    },
+                ],
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+
+    assert!(matches!(merge.insts.as_slice(), [Inst::Phi { .. }]));
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(merged))
+        })
+    );
+}
+
+#[test]
+fn simplifies_constant_branches_and_removes_dead_side() {
+    let cond = VirtualReg(1);
+    let program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: vec![Inst::Load {
+                dst: cond,
+                src: LoadSource::Imm(0),
+            }],
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        ret("then", 1),
+        ret("else", 2),
+    ]);
+
+    let program = optimize_program(program);
+
+    assert_eq!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "else"]
+    );
+    assert_eq!(
+        program.functions[0].blocks[0].terminator,
+        Some(Terminator::Jump {
+            target: "else".into()
+        })
+    );
 }

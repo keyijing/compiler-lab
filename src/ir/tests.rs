@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    BinaryOp, Block, BlockPosition, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming,
-    Program, Terminator, VirtualReg, analyze_dataflow, generate_ir_text,
+    BinaryOp, Block, BlockPosition, ConstValue, Function, Inst, InstPosition, LoadSource, Operand,
+    PhiIncoming, Program, Terminator, VirtualReg, analyze_dataflow, generate_ir_text,
     generate_program_with_analysis,
 };
 use crate::sema::analyze_comp_unit;
@@ -395,6 +395,66 @@ fn dataflow_records_liveness_and_required_insts_per_instruction() {
     assert!(block_dataflow.output.live.is_empty());
     assert!(block_dataflow.input.required.is_empty());
     assert!(block_dataflow.output.required.is_empty());
+}
+
+#[test]
+fn dataflow_records_constants_on_blocks_and_instructions() {
+    let one = VirtualReg(1);
+    let sum = VirtualReg(2);
+    let function = Function {
+        label: "main".into(),
+        params: Vec::new(),
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: one,
+                    src: LoadSource::Imm(1),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: sum,
+                    lhs: Operand::Reg(one),
+                    rhs: Operand::Imm(2),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(sum)),
+            }),
+        }],
+    };
+
+    let dataflow = analyze_dataflow(&function).unwrap();
+
+    assert_eq!(
+        dataflow
+            .insts
+            .get(&InstPosition(0, 1))
+            .unwrap()
+            .const_before
+            .value(one),
+        ConstValue::Const(1)
+    );
+    assert_eq!(
+        dataflow
+            .insts
+            .get(&InstPosition(0, 1))
+            .unwrap()
+            .const_after
+            .value(sum),
+        ConstValue::Const(3)
+    );
+    assert_eq!(
+        dataflow
+            .blocks
+            .get(&BlockPosition(0))
+            .unwrap()
+            .output
+            .constants
+            .value(sum),
+        ConstValue::Const(3)
+    );
 }
 
 #[test]

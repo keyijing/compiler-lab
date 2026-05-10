@@ -46,7 +46,7 @@ src/ir/
 Responsibilities:
 
 1. `core.rs`: IR data model, CFG helpers, and def/use helpers
-2. `dataflow.rs`: IR-level data-flow analyses such as liveness
+2. `dataflow.rs`: shared IR-level data-flow analysis for liveness, required-instruction marking, and constants
 3. `gen.rs`: semantic tree to IR lowering
 4. `format.rs`: human-readable IR text
 5. `error.rs`: IR-generation error type
@@ -101,15 +101,24 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
-`ir::analyze_dataflow` computes the current function-level data-flow results with a worklist:
+`ir::analyze_dataflow` is the single public data-flow analysis entry for a function. It computes the current function-level data-flow results with a worklist:
 
 1. build predecessor and successor lists from `Block::successor_labels()`
 2. for each queued block, prepare predecessor and successor `DataflowState` values
-3. call `analyze_block_dataflow` to compute the block's `BlockDataflow` and its per-instruction `InstDataflow` values
-4. add `Phi` incoming values to the predecessor block's successor state for the matching CFG edge
-5. treat terminator operands as uses at the end of their block and as required roots for dead-code elimination
+3. apply `Phi` constant values on predecessor edges before merging block inputs
+4. call `analyze_block_dataflow` to compute the block's `BlockDataflow` and its per-instruction `InstDataflow` values
+5. add `Phi` incoming values to the predecessor block's successor state for the matching CFG edge
+6. treat terminator operands as uses at the end of their block and as required roots for dead-code elimination
 
-Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records the live and required register sets at both the block input and output boundaries. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results, currently `live_before`, `live_after`, and `required`.
+Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one `DataflowState` at both the block input and output boundaries. `DataflowState` contains the live register set, the required register set, and the current constant map. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results: `live_before`, `live_after`, `const_before`, `const_after`, and `required`.
+
+Constant values use a small lattice:
+
+1. `Unknown`: no reachable definition has established a value yet
+2. `Const(i32)`: every reachable definition agrees on the same integer value
+3. `NonConst`: reachable definitions disagree or the value comes from memory, address materialization, a call, or an operation that cannot be folded safely
+
+Constants flow forward through `LoadSource::Imm` and foldable binary instructions. Function parameters start as `NonConst`, memory loads and addresses are `NonConst`, and division, remainder, or checked arithmetic that cannot be evaluated safely also become `NonConst`. At joins, equal constants remain constant; conflicting constants become `NonConst`. `Phi` destinations are assigned from the incoming value on each predecessor edge before those edge states are merged at the successor block.
 
 For register allocation, `Phi` needs special treatment because it is lowered as edge copies rather than emitted as a normal instruction. The allocator still treats the `Phi` destination as an SSA definition, and it must preserve the incoming operands on their predecessor edges. Scratch registers are reserved by the backend emitter and are not allocatable virtual-register locations. The backend currently inserts phi copies on predecessor `Jump` edges; conditional edges with required phi copies need edge splitting before emission.
 

@@ -9,8 +9,8 @@ pub use core::{
     PhiIncoming, Program, Section, StoreDest, Terminator, VirtualReg,
 };
 pub use dataflow::{
-    BlockDataflow, BlockPosition, Dataflow, DataflowState, InstDataflow, InstPosition,
-    analyze_block_dataflow, analyze_dataflow,
+    BlockDataflow, BlockPosition, ConstState, ConstValue, Dataflow, DataflowState, InstDataflow,
+    InstPosition, analyze_block_dataflow, analyze_dataflow, const_operand_value, fold_binary,
 };
 pub use error::IrError;
 pub use format::generate_ir_text;

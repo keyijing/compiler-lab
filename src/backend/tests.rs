@@ -78,7 +78,8 @@ fn lower_global_and_indexing_to_riscv() {
         asm.lines()
             .any(|line| line.trim_start().starts_with("li ") && line.trim_end().ends_with(", 1"))
     );
-    assert!(asm.contains("mul"));
+    assert!(asm.contains("add"));
+    assert!(asm.contains("lw"));
 }
 
 #[test]
