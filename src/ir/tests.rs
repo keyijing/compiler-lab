@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    BinaryOp, Block, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming, Program,
-    Terminator, VirtualReg, analyze_liveness, generate_ir_text, generate_program_with_analysis,
+    BinaryOp, Block, BlockPosition, Function, Inst, InstPosition, LoadSource, Operand, PhiIncoming,
+    Program, Terminator, VirtualReg, analyze_dataflow, generate_ir_text,
+    generate_program_with_analysis,
 };
 use crate::sema::analyze_comp_unit;
 
@@ -333,20 +334,67 @@ fn liveness_tracks_instruction_boundaries() {
         }],
     };
 
-    let liveness = analyze_liveness(&function).unwrap();
+    let dataflow = analyze_dataflow(&function).unwrap();
+    let inst_dataflow = dataflow.insts.get(&InstPosition(0, 0)).unwrap();
 
+    assert_eq!(&inst_dataflow.live_before, &HashSet::from([lhs, rhs]));
+    assert_eq!(&inst_dataflow.live_after, &HashSet::from([sum]));
+}
+
+#[test]
+fn dataflow_records_liveness_and_required_insts_per_instruction() {
+    let live_input = VirtualReg(1);
+    let live_sum = VirtualReg(2);
+    let dead_value = VirtualReg(3);
+    let function = Function {
+        label: "main".into(),
+        params: Vec::new(),
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: dead_value,
+                    src: LoadSource::Imm(0),
+                },
+                Inst::Load {
+                    dst: live_input,
+                    src: LoadSource::Imm(1),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: live_sum,
+                    lhs: Operand::Reg(live_input),
+                    rhs: Operand::Imm(1),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(live_sum)),
+            }),
+        }],
+    };
+
+    let dataflow = analyze_dataflow(&function).unwrap();
+    let dead_position = InstPosition(0, 0);
+    let input_position = InstPosition(0, 1);
+    let sum_position = InstPosition(0, 2);
+
+    assert!(!dataflow.insts.get(&dead_position).unwrap().required);
+    assert!(dataflow.insts.get(&input_position).unwrap().required);
+    assert!(dataflow.insts.get(&sum_position).unwrap().required);
     assert_eq!(
-        liveness
-            .live_before(InstPosition { block: 0, inst: 0 })
-            .unwrap(),
-        &HashSet::from([lhs, rhs])
+        &dataflow.insts.get(&sum_position).unwrap().live_before,
+        &HashSet::from([live_input])
     );
     assert_eq!(
-        liveness
-            .live_after(InstPosition { block: 0, inst: 0 })
-            .unwrap(),
-        &HashSet::from([sum])
+        &dataflow.insts.get(&sum_position).unwrap().live_after,
+        &HashSet::from([live_sum])
     );
+    let block_dataflow = dataflow.blocks.get(&BlockPosition(0)).unwrap();
+    assert!(block_dataflow.input.live.is_empty());
+    assert!(block_dataflow.output.live.is_empty());
+    assert!(block_dataflow.input.required.is_empty());
+    assert!(block_dataflow.output.required.is_empty());
 }
 
 #[test]
@@ -407,24 +455,26 @@ fn liveness_tracks_phi_uses_on_predecessor_edges() {
         ],
     };
 
-    let liveness = analyze_liveness(&function).unwrap();
+    let dataflow = analyze_dataflow(&function).unwrap();
 
     assert!(
-        liveness
-            .live_after(InstPosition { block: 1, inst: 0 })
+        dataflow
+            .insts
+            .get(&InstPosition(1, 0))
             .unwrap()
+            .live_after
             .contains(&incoming)
     );
     assert_eq!(
-        liveness
-            .live_after(InstPosition { block: 3, inst: 0 })
-            .unwrap(),
+        &dataflow.insts.get(&InstPosition(3, 0)).unwrap().live_after,
         &HashSet::from([merged])
     );
     assert!(
-        liveness
-            .live_before(InstPosition { block: 3, inst: 0 })
+        dataflow
+            .insts
+            .get(&InstPosition(3, 0))
             .unwrap()
+            .live_before
             .is_empty()
     );
 }

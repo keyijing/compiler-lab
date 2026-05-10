@@ -101,15 +101,15 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
-`ir::analyze_liveness` implements the current liveness pass:
+`ir::analyze_dataflow` computes the current function-level data-flow results with a worklist:
 
-1. compute block-level `use` and `def` sets
-2. solve backward liveness to a fixed point over `Block::successor_labels()`
-3. add `Phi` incoming values to the predecessor block's live-out set for the matching CFG edge
-4. treat terminator operands as uses at the end of their block
-5. derive instruction-level `live_before` and `live_after` sets
+1. build predecessor and successor lists from `Block::successor_labels()`
+2. for each queued block, prepare predecessor and successor `DataflowState` values
+3. call `analyze_block_dataflow` to compute the block's `BlockDataflow` and its per-instruction `InstDataflow` values
+4. add `Phi` incoming values to the predecessor block's successor state for the matching CFG edge
+5. treat terminator operands as uses at the end of their block and as required roots for dead-code elimination
 
-Instruction-level liveness is keyed by `InstPosition { block, inst }`, where `block` is the index in `Function::blocks` and `inst` is the index in that block's instruction list.
+Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records the live and required register sets at both the block input and output boundaries. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results, currently `live_before`, `live_after`, and `required`.
 
 For register allocation, `Phi` needs special treatment because it is lowered as edge copies rather than emitted as a normal instruction. The allocator still treats the `Phi` destination as an SSA definition, and it must preserve the incoming operands on their predecessor edges. Scratch registers are reserved by the backend emitter and are not allocatable virtual-register locations. The backend currently inserts phi copies on predecessor `Jump` edges; conditional edges with required phi copies need edge splitting before emission.
 

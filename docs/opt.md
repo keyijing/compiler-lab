@@ -59,7 +59,7 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 
 ## 5. Dead Code Elimination
 
-Dead code elimination uses `ir::dataflow::analyze_required_insts` to compute the instruction set that must be kept. The analysis starts from observable roots:
+Dead code elimination uses `ir::analyze_dataflow` and reads the `required` bit from each instruction's `InstDataflow` record. The required-instruction analysis starts from observable roots:
 
 1. `Store`
 2. `Zero`
@@ -68,4 +68,4 @@ Dead code elimination uses `ir::dataflow::analyze_required_insts` to compute the
 
 It then walks backward through virtual-register definitions and marks each dependency as required. `Phi` nodes are kept only when their result feeds a required instruction or terminator, and their incoming operands are marked only in that case.
 
-After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
+The required set is computed alongside instruction liveness in the shared IR data-flow analysis. After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.

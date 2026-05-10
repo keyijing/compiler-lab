@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
-    Function, Inst, InstPosition, Liveness, Operand, Program, VirtualReg, analyze_liveness,
+    Dataflow, Function, Inst, InstPosition, Operand, Program, VirtualReg, analyze_dataflow,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -112,9 +112,9 @@ pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendEr
 }
 
 fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendError> {
-    let liveness =
-        analyze_liveness(function).map_err(|error| BackendError::lowering(error.to_string()))?;
-    let graph = build_interference(function, &liveness);
+    let dataflow =
+        analyze_dataflow(function).map_err(|error| BackendError::lowering(error.to_string()))?;
+    let graph = build_interference(function, &dataflow);
     let mut regs = function.virtual_regs().into_iter().collect::<Vec<_>>();
     regs.sort_by(|lhs, rhs| {
         graph
@@ -160,7 +160,7 @@ fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendE
     })
 }
 
-fn build_interference(function: &Function, liveness: &Liveness) -> InterferenceGraph {
+fn build_interference(function: &Function, dataflow: &Dataflow) -> InterferenceGraph {
     let mut graph = InterferenceGraph::default();
     for reg in ALLOCATABLE_REGS {
         graph.add_node(InterferenceNode::Phys(reg));
@@ -172,14 +172,15 @@ fn build_interference(function: &Function, liveness: &Liveness) -> InterferenceG
 
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
-            let position = InstPosition {
-                block: block_index,
-                inst: inst_index,
-            };
-            if let Some(live_before) = liveness.live_before(position) {
-                add_live_set_interference(live_before, &mut graph);
+            let position = InstPosition(block_index, inst_index);
+            if let Some(inst_dataflow) = dataflow.insts.get(&position) {
+                add_live_set_interference(&inst_dataflow.live_before, &mut graph);
             }
-            let live_after = liveness.live_after(position).cloned().unwrap_or_default();
+            let live_after = dataflow
+                .insts
+                .get(&position)
+                .map(|inst_dataflow| inst_dataflow.live_after.clone())
+                .unwrap_or_default();
             add_live_set_interference(&live_after, &mut graph);
             for def in inst.defs() {
                 for live in &live_after {
