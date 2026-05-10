@@ -57,7 +57,7 @@ The backend performs register allocation before assembly emission.
 
 Current allocation strategy:
 
-1. IR data-flow analysis computes liveness for the function.
+1. `regalloc.rs` computes liveness for the function through the shared IR data-flow worklist.
 2. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
 3. Virtual registers are sorted by descending interference degree, with the virtual-register id as a stable tie-breaker.
 4. The allocator greedily assigns each virtual register to the first available physical register in priority order: `a0` through `a7`, then `t3` through `t6`, then `s0` through `s11`.
@@ -77,7 +77,7 @@ The interference graph is conservative:
 4. values live across a call interfere with caller-saved `a` and `t` physical-register nodes
 5. values that would be overwritten by fixed argument or return-register emission interfere with those physical-register nodes
 
-The liveness result comes from `ir::analyze_dataflow`. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
+The liveness result comes from a register-allocation-specific analysis that calls the crate-internal `ir::run_dataflow` worklist. `regalloc.rs` owns the liveness merge and block transfer rules, while `dataflow.rs` still owns CFG traversal and convergence. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
 
 The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t3-t6` for ordinary values, but it blocks them for virtual registers live across calls. The emitter reserves `t0`, `t1`, and `t2` as internal scratch registers, so those registers are not part of `ALLOCATABLE_REGS` and are never assigned to `VirtualReg` values. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
 

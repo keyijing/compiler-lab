@@ -55,11 +55,114 @@ struct Cfg {
     successors: HashMap<BlockPosition, Vec<BlockPosition>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AnalysisBlock<State> {
+    pub(crate) input: State,
+    pub(crate) output: State,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AnalysisDataflow<State, Inst> {
+    pub(crate) blocks: HashMap<BlockPosition, AnalysisBlock<State>>,
+    pub(crate) insts: HashMap<InstPosition, Inst>,
+}
+
+pub(crate) trait DataflowAnalysis {
+    type State: Clone + Default + PartialEq + Eq;
+    type Inst: Clone + Default;
+
+    fn entry_state(&self, _function: &Function) -> Self::State {
+        Self::State::default()
+    }
+
+    fn predecessor_state(
+        &self,
+        _function: &Function,
+        _block: BlockPosition,
+        predecessor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        blocks[&predecessor].output.clone()
+    }
+
+    fn successor_state(
+        &self,
+        _function: &Function,
+        _block: BlockPosition,
+        successor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        blocks[&successor].input.clone()
+    }
+
+    fn merge_predecessors(&self, _block: &Block, _predecessors: Vec<Self::State>) -> Self::State {
+        Self::State::default()
+    }
+
+    fn merge_successors(&self, _block: &Block, _successors: Vec<Self::State>) -> Self::State {
+        Self::State::default()
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        input: Self::State,
+        output: Self::State,
+    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>);
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConstInstDataflow {
+    const_before: ConstState,
+    const_after: ConstState,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LivenessInstDataflow {
+    live_before: HashSet<VirtualReg>,
+    live_after: HashSet<VirtualReg>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RequiredInstDataflow {
+    required: bool,
+}
+
+struct ConstAnalysis;
+struct LivenessAnalysis;
+struct RequiredAnalysis;
+struct CombinedAnalysis;
+
 pub fn analyze_dataflow(function: &Function) -> Result<Dataflow, IrError> {
+    let dataflow = run_dataflow(function, CombinedAnalysis)?;
+    let blocks = dataflow
+        .blocks
+        .into_iter()
+        .map(|(position, block)| {
+            (
+                position,
+                BlockDataflow {
+                    input: block.input,
+                    output: block.output,
+                },
+            )
+        })
+        .collect();
+
+    Ok(Dataflow {
+        blocks,
+        insts: dataflow.insts,
+    })
+}
+
+pub(crate) fn run_dataflow<A: DataflowAnalysis>(
+    function: &Function,
+    analysis: A,
+) -> Result<AnalysisDataflow<A::State, A::Inst>, IrError> {
     let labels = function.block_labels();
     let cfg = build_cfg(function, &labels)?;
     let mut blocks = block_positions(function)
-        .map(|position| (position, BlockDataflow::default()))
+        .map(|position| (position, AnalysisBlock::default()))
         .collect::<HashMap<_, _>>();
     let mut insts = HashMap::new();
     let mut queued = block_positions(function).collect::<HashSet<_>>();
@@ -70,29 +173,18 @@ pub fn analyze_dataflow(function: &Function) -> Result<Dataflow, IrError> {
         let predecessors = cfg.predecessors[&position]
             .iter()
             .map(|predecessor| {
-                let mut state = blocks[predecessor].output.clone();
-                state.constants = phi_edge_constants(
-                    &function.blocks[position.0].insts,
-                    &function.blocks[predecessor.0].label,
-                    &state.constants,
-                );
-                state
+                analysis.predecessor_state(function, position, *predecessor, &blocks)
             })
-            .chain((position.0 == 0).then(|| entry_dataflow_state(function)))
+            .chain((position.0 == 0).then(|| analysis.entry_state(function)))
             .collect::<Vec<_>>();
         let successors = cfg.successors[&position]
             .iter()
-            .map(|successor| {
-                let mut state = blocks[successor].input.clone();
-                state.live.extend(phi_edge_uses(
-                    &function.blocks[successor.0].insts,
-                    &function.blocks[position.0].label,
-                ));
-                state
-            })
+            .map(|successor| analysis.successor_state(function, position, *successor, &blocks))
             .collect::<Vec<_>>();
-        let (new_block_dataflow, new_inst_dataflow) =
-            analyze_block_dataflow(&function.blocks[position.0], predecessors, successors);
+        let block = &function.blocks[position.0];
+        let input = analysis.merge_predecessors(block, predecessors);
+        let output = analysis.merge_successors(block, successors);
+        let (new_block_dataflow, new_inst_dataflow) = analysis.analyze_block(block, input, output);
         for (inst_index, inst_dataflow) in new_inst_dataflow.into_iter().enumerate() {
             insts.insert(InstPosition(position.0, inst_index), inst_dataflow);
         }
@@ -117,7 +209,7 @@ pub fn analyze_dataflow(function: &Function) -> Result<Dataflow, IrError> {
         }
     }
 
-    Ok(Dataflow { blocks, insts })
+    Ok(AnalysisDataflow { blocks, insts })
 }
 
 pub fn analyze_block_dataflow(
@@ -125,72 +217,298 @@ pub fn analyze_block_dataflow(
     predecessors: Vec<DataflowState>,
     successors: Vec<DataflowState>,
 ) -> (BlockDataflow, Vec<InstDataflow>) {
-    let mut output = DataflowState::default();
-    for successor in successors {
-        output.live.extend(successor.live);
-        output.required.extend(successor.required);
-    }
-
-    let mut constants = predecessors
-        .into_iter()
-        .map(|predecessor| predecessor.constants)
-        .reduce(|lhs, rhs| merge_const_states(&lhs, &rhs))
-        .unwrap_or_default();
-
-    let input_constants = constants.clone();
-    let mut insts = vec![InstDataflow::default(); block.insts.len()];
-    for (inst_index, inst) in block.insts.iter().enumerate() {
-        insts[inst_index].const_before = constants.clone();
-        transfer_const_inst(inst, &mut constants);
-        insts[inst_index].const_after = constants.clone();
-    }
-    output.constants = constants;
-
-    let mut state = output.clone();
-    if let Some(terminator) = &block.terminator {
-        for reg in terminator.uses() {
-            state.live.insert(reg);
-            state.required.insert(reg);
-        }
-    }
-
-    for (inst_index, inst) in block.insts.iter().enumerate().rev() {
-        let live_after = state.live.clone();
-        let defs = inst.defs();
-        let uses = inst.uses();
-        let required = matches!(
-            inst,
-            Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. }
-        ) || defs.iter().any(|reg| state.required.contains(reg));
-
-        for reg in defs {
-            state.live.remove(&reg);
-            state.required.remove(&reg);
-        }
-        if !matches!(inst, Inst::Phi { .. }) {
-            state.live.extend(uses.iter().copied());
-        }
-        if required {
-            state.required.extend(uses);
-        }
-
-        insts[inst_index] = InstDataflow {
-            live_before: state.live.clone(),
-            live_after,
-            const_before: insts[inst_index].const_before.clone(),
-            const_after: insts[inst_index].const_after.clone(),
-            required,
-        };
-    }
-    state.constants = input_constants;
+    let analysis = CombinedAnalysis;
+    let input = analysis.merge_predecessors(block, predecessors);
+    let output = analysis.merge_successors(block, successors);
+    let (block_dataflow, insts) = analysis.analyze_block(block, input, output);
 
     (
         BlockDataflow {
-            input: state,
-            output,
+            input: block_dataflow.input,
+            output: block_dataflow.output,
         },
         insts,
     )
+}
+
+impl DataflowAnalysis for ConstAnalysis {
+    type State = ConstState;
+    type Inst = ConstInstDataflow;
+
+    fn entry_state(&self, function: &Function) -> Self::State {
+        entry_const_state(function)
+    }
+
+    fn predecessor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        predecessor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        phi_edge_constants(
+            &function.blocks[block.0].insts,
+            &function.blocks[predecessor.0].label,
+            &blocks[&predecessor].output,
+        )
+    }
+
+    fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+        predecessors
+            .into_iter()
+            .reduce(|lhs, rhs| merge_const_states(&lhs, &rhs))
+            .unwrap_or_default()
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        input: Self::State,
+        _output: Self::State,
+    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>) {
+        let mut constants = input.clone();
+        let mut insts = Vec::with_capacity(block.insts.len());
+
+        for inst in &block.insts {
+            let const_before = constants.clone();
+            transfer_const_inst(inst, &mut constants);
+            insts.push(ConstInstDataflow {
+                const_before,
+                const_after: constants.clone(),
+            });
+        }
+
+        (
+            AnalysisBlock {
+                input,
+                output: constants,
+            },
+            insts,
+        )
+    }
+}
+
+impl DataflowAnalysis for LivenessAnalysis {
+    type State = HashSet<VirtualReg>;
+    type Inst = LivenessInstDataflow;
+
+    fn successor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        successor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        let mut state = blocks[&successor].input.clone();
+        state.extend(phi_edge_uses(
+            &function.blocks[successor.0].insts,
+            &function.blocks[block.0].label,
+        ));
+        state
+    }
+
+    fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
+        merge_reg_sets(successors)
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        _input: Self::State,
+        output: Self::State,
+    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>) {
+        let mut state = output.clone();
+        if let Some(terminator) = &block.terminator {
+            state.extend(terminator.uses());
+        }
+
+        let mut insts = vec![LivenessInstDataflow::default(); block.insts.len()];
+        for (inst_index, inst) in block.insts.iter().enumerate().rev() {
+            let live_after = state.clone();
+            for reg in inst.defs() {
+                state.remove(&reg);
+            }
+            if !matches!(inst, Inst::Phi { .. }) {
+                state.extend(inst.uses());
+            }
+            insts[inst_index] = LivenessInstDataflow {
+                live_before: state.clone(),
+                live_after,
+            };
+        }
+
+        (
+            AnalysisBlock {
+                input: state,
+                output,
+            },
+            insts,
+        )
+    }
+}
+
+impl DataflowAnalysis for RequiredAnalysis {
+    type State = HashSet<VirtualReg>;
+    type Inst = RequiredInstDataflow;
+
+    fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
+        merge_reg_sets(successors)
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        _input: Self::State,
+        output: Self::State,
+    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>) {
+        let mut state = output.clone();
+        if let Some(terminator) = &block.terminator {
+            state.extend(terminator.uses());
+        }
+
+        let mut insts = vec![RequiredInstDataflow::default(); block.insts.len()];
+        for (inst_index, inst) in block.insts.iter().enumerate().rev() {
+            let defs = inst.defs();
+            let uses = inst.uses();
+            let required = matches!(
+                inst,
+                Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. }
+            ) || defs.iter().any(|reg| state.contains(reg));
+
+            for reg in defs {
+                state.remove(&reg);
+            }
+            if required {
+                state.extend(uses);
+            }
+
+            insts[inst_index] = RequiredInstDataflow { required };
+        }
+
+        (
+            AnalysisBlock {
+                input: state,
+                output,
+            },
+            insts,
+        )
+    }
+}
+
+impl DataflowAnalysis for CombinedAnalysis {
+    type State = DataflowState;
+    type Inst = InstDataflow;
+
+    fn entry_state(&self, function: &Function) -> Self::State {
+        DataflowState {
+            constants: ConstAnalysis.entry_state(function),
+            ..DataflowState::default()
+        }
+    }
+
+    fn predecessor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        predecessor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        DataflowState {
+            constants: phi_edge_constants(
+                &function.blocks[block.0].insts,
+                &function.blocks[predecessor.0].label,
+                &blocks[&predecessor].output.constants,
+            ),
+            ..DataflowState::default()
+        }
+    }
+
+    fn successor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        successor: BlockPosition,
+        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+    ) -> Self::State {
+        let mut live = blocks[&successor].input.live.clone();
+        live.extend(phi_edge_uses(
+            &function.blocks[successor.0].insts,
+            &function.blocks[block.0].label,
+        ));
+        DataflowState {
+            live,
+            required: blocks[&successor].input.required.clone(),
+            ..DataflowState::default()
+        }
+    }
+
+    fn merge_predecessors(&self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+        DataflowState {
+            constants: ConstAnalysis.merge_predecessors(
+                block,
+                predecessors
+                    .into_iter()
+                    .map(|predecessor| predecessor.constants)
+                    .collect(),
+            ),
+            ..DataflowState::default()
+        }
+    }
+
+    fn merge_successors(&self, block: &Block, successors: Vec<Self::State>) -> Self::State {
+        let (live_successors, required_successors): (Vec<_>, Vec<_>) = successors
+            .into_iter()
+            .map(|successor| (successor.live, successor.required))
+            .unzip();
+        DataflowState {
+            live: LivenessAnalysis.merge_successors(block, live_successors),
+            required: RequiredAnalysis.merge_successors(block, required_successors),
+            ..DataflowState::default()
+        }
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        input: Self::State,
+        output: Self::State,
+    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>) {
+        let (const_block, const_insts) =
+            ConstAnalysis.analyze_block(block, input.constants, output.constants);
+        let (live_block, live_insts) =
+            LivenessAnalysis.analyze_block(block, input.live, output.live);
+        let (required_block, required_insts) =
+            RequiredAnalysis.analyze_block(block, input.required, output.required);
+
+        let insts = const_insts
+            .into_iter()
+            .zip(live_insts)
+            .zip(required_insts)
+            .map(|((const_inst, live_inst), required_inst)| InstDataflow {
+                live_before: live_inst.live_before,
+                live_after: live_inst.live_after,
+                const_before: const_inst.const_before,
+                const_after: const_inst.const_after,
+                required: required_inst.required,
+            })
+            .collect();
+
+        (
+            AnalysisBlock {
+                input: DataflowState {
+                    live: live_block.input,
+                    required: required_block.input,
+                    constants: const_block.input,
+                },
+                output: DataflowState {
+                    live: live_block.output,
+                    required: required_block.output,
+                    constants: const_block.output,
+                },
+            },
+            insts,
+        )
+    }
 }
 
 fn build_cfg(function: &Function, labels: &HashMap<&str, usize>) -> Result<Cfg, IrError> {
@@ -232,15 +550,21 @@ fn block_positions(function: &Function) -> impl Iterator<Item = BlockPosition> {
     (0..function.blocks.len()).map(BlockPosition)
 }
 
-fn entry_dataflow_state(function: &Function) -> DataflowState {
+fn merge_reg_sets(states: Vec<HashSet<VirtualReg>>) -> HashSet<VirtualReg> {
+    states
+        .into_iter()
+        .fold(HashSet::new(), |mut merged, state| {
+            merged.extend(state);
+            merged
+        })
+}
+
+fn entry_const_state(function: &Function) -> ConstState {
     let mut constants = ConstState::default();
     for param in &function.params {
         constants.values.insert(*param, ConstValue::NonConst);
     }
-    DataflowState {
-        constants,
-        ..DataflowState::default()
-    }
+    constants
 }
 
 fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {

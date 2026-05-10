@@ -62,7 +62,7 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 
 ## 5. Constant Propagation
 
-Constant propagation uses `ir::analyze_dataflow`; constants are stored in the same `Dataflow`, `BlockDataflow`, and `InstDataflow` records as liveness and required-instruction information. There is no separate constant-analysis entry point.
+Constant propagation uses `ir::analyze_dataflow`; constants are computed by the internal constant-analysis strategy and then stored in the same `Dataflow`, `BlockDataflow`, and `InstDataflow` records as liveness and required-instruction information. There is no separate public constant-analysis entry point.
 
 The pass reads `const_before` for ordinary instruction operands and predecessor block output constants for `Phi` incoming operands. It performs these rewrites:
 
@@ -85,4 +85,4 @@ Dead code elimination uses `ir::analyze_dataflow` and reads the `required` bit f
 
 It then walks backward through virtual-register definitions and marks each dependency as required. `Phi` nodes are kept only when their result feeds a required instruction or terminator, and their incoming operands are marked only in that case.
 
-The required set is computed alongside instruction liveness in the shared IR data-flow analysis. After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
+The required set is computed by its own strategy under the shared IR data-flow worklist engine, then returned in the combined `InstDataflow` records. After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.

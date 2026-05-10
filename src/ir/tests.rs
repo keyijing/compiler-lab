@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    BinaryOp, Block, BlockPosition, ConstValue, Function, Inst, InstPosition, LoadSource, Operand,
-    PhiIncoming, Program, Terminator, VirtualReg, analyze_dataflow, generate_ir_text,
-    generate_program_with_analysis,
+    BinaryOp, Block, BlockPosition, ConstState, ConstValue, DataflowState, Function, Inst,
+    InstPosition, LoadSource, Operand, PhiIncoming, Program, Terminator, VirtualReg,
+    analyze_block_dataflow, analyze_dataflow, generate_ir_text, generate_program_with_analysis,
 };
 use crate::sema::analyze_comp_unit;
 
@@ -454,6 +454,46 @@ fn dataflow_records_constants_on_blocks_and_instructions() {
             .constants
             .value(sum),
         ConstValue::Const(3)
+    );
+}
+
+#[test]
+fn analyze_block_dataflow_combines_split_analyses() {
+    let input = VirtualReg(1);
+    let sum = VirtualReg(2);
+    let block = Block {
+        label: "entry".into(),
+        insts: vec![Inst::Binary {
+            op: BinaryOp::Add,
+            dst: sum,
+            lhs: Operand::Reg(input),
+            rhs: Operand::Imm(2),
+        }],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(sum)),
+        }),
+    };
+    let mut constants = ConstState::default();
+    constants.values.insert(input, ConstValue::Const(4));
+
+    let (block_dataflow, insts) = analyze_block_dataflow(
+        &block,
+        vec![DataflowState {
+            constants,
+            ..DataflowState::default()
+        }],
+        Vec::new(),
+    );
+
+    assert_eq!(insts.len(), 1);
+    assert_eq!(insts[0].const_before.value(input), ConstValue::Const(4));
+    assert_eq!(insts[0].const_after.value(sum), ConstValue::Const(6));
+    assert_eq!(&insts[0].live_before, &HashSet::from([input]));
+    assert_eq!(&insts[0].live_after, &HashSet::from([sum]));
+    assert!(insts[0].required);
+    assert_eq!(
+        block_dataflow.output.constants.value(sum),
+        ConstValue::Const(6)
     );
 }
 

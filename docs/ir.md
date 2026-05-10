@@ -101,16 +101,17 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
-`ir::analyze_dataflow` is the single public data-flow analysis entry for a function. It computes the current function-level data-flow results with a worklist:
+`ir::analyze_dataflow` is the public data-flow analysis entry for optimization passes that need the combined constants, liveness, and required-instruction result. Internally, `dataflow.rs` also exposes the same worklist engine within the crate so specialized users such as register allocation can plug in their own analysis strategy without rebuilding CFG traversal. The worklist engine:
 
 1. build predecessor and successor lists from `Block::successor_labels()`
-2. for each queued block, prepare predecessor and successor `DataflowState` values
-3. apply `Phi` constant values on predecessor edges before merging block inputs
-4. call `analyze_block_dataflow` to compute the block's `BlockDataflow` and its per-instruction `InstDataflow` values
-5. add `Phi` incoming values to the predecessor block's successor state for the matching CFG edge
-6. treat terminator operands as uses at the end of their block and as required roots for dead-code elimination
+2. for each queued block, asks the analysis strategy to prepare predecessor and successor edge states
+3. lets each strategy merge predecessor states, merge successor states, and update instructions inside the block
+4. records the new block and instruction results
+5. requeues predecessor and successor blocks when a block boundary result changes
 
-Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one `DataflowState` at both the block input and output boundaries. `DataflowState` contains the live register set, the required register set, and the current constant map. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results: `live_before`, `live_after`, `const_before`, `const_after`, and `required`.
+The combined analysis keeps existing behavior while separating responsibilities: constant propagation flows forward from predecessor edges and applies `Phi` constants on those edges; liveness flows backward from successor edges and adds matching `Phi` incoming values only to that predecessor edge; required-instruction marking flows backward from successor blocks and terminator roots. `analyze_block_dataflow` remains available as the block-level wrapper for the combined analysis. Backend register allocation uses the crate-internal worklist directly with a local liveness strategy, so it only owns successor merging and block transfer logic.
+
+Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one `DataflowState` at both the block input and output boundaries. `DataflowState` contains the live register set, the required register set, and the current constant map, assembled from the split analyses. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results: `live_before`, `live_after`, `const_before`, `const_after`, and `required`.
 
 Constant values use a small lattice:
 
