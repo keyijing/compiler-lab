@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
-    AnalysisBlock, Block, BlockPosition, DataflowAnalysis, Function, Inst, InstPosition, Operand,
-    Program, VirtualReg, run_dataflow,
+    Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition, Operand,
+    Program, VirtualReg, analyze_dataflow,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -170,7 +170,7 @@ struct LivenessAfter {
 struct LivenessAnalysis;
 
 fn analyze_liveness(function: &Function) -> Result<LivenessAfter, BackendError> {
-    run_dataflow(function, LivenessAnalysis)
+    analyze_dataflow(function, LivenessAnalysis)
         .map(|dataflow| {
             let entry = dataflow
                 .blocks
@@ -194,7 +194,7 @@ impl DataflowAnalysis for LivenessAnalysis {
         function: &Function,
         block: BlockPosition,
         successor: BlockPosition,
-        blocks: &HashMap<BlockPosition, AnalysisBlock<Self::State>>,
+        blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
     ) -> Self::State {
         let mut state = blocks[&successor].input.clone();
         state.extend(phi_edge_uses(
@@ -218,7 +218,7 @@ impl DataflowAnalysis for LivenessAnalysis {
         block: &Block,
         _input: Self::State,
         output: Self::State,
-    ) -> (AnalysisBlock<Self::State>, Vec<Self::Inst>) {
+    ) -> (BlockState<Self::State>, Vec<Self::Inst>) {
         let mut state = output.clone();
         if let Some(terminator) = &block.terminator {
             state.extend(terminator.uses());
@@ -237,7 +237,7 @@ impl DataflowAnalysis for LivenessAnalysis {
         }
 
         (
-            AnalysisBlock {
+            BlockState {
                 input: state,
                 output,
             },

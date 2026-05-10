@@ -1,21 +1,100 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    BlockPosition, ConstState, ConstValue, Dataflow, Function, Inst, InstPosition, LoadSource,
-    Operand, Program, Terminator, analyze_dataflow, fold_binary,
+    BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, FunctionState, Inst,
+    InstPosition, IrError, LoadSource, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
 };
 
 pub(super) fn propagate_constants(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
         let dataflow =
-            analyze_dataflow(function).expect("constant propagation requires a valid CFG");
+            analyze_constants(function).expect("constant propagation requires a valid CFG");
         changed |= propagate_function_constants(function, &dataflow);
     }
     changed
 }
 
-fn propagate_function_constants(function: &mut Function, dataflow: &Dataflow) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConstValue {
+    Unknown,
+    Const(i32),
+    NonConst,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ConstState {
+    values: HashMap<VirtualReg, ConstValue>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConstInstDataflow {
+    const_before: ConstState,
+}
+
+struct ConstAnalysis;
+
+type ConstDataflow = FunctionState<ConstState, ConstInstDataflow>;
+
+fn analyze_constants(function: &Function) -> Result<ConstDataflow, IrError> {
+    analyze_dataflow(function, ConstAnalysis)
+}
+
+impl DataflowAnalysis for ConstAnalysis {
+    type State = ConstState;
+    type Inst = ConstInstDataflow;
+
+    fn entry_state(&self, function: &Function) -> Self::State {
+        entry_const_state(function)
+    }
+
+    fn predecessor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        predecessor: BlockPosition,
+        blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
+    ) -> Self::State {
+        phi_edge_constants(
+            &function.blocks[block.0].insts,
+            &function.blocks[predecessor.0].label,
+            &blocks[&predecessor].output,
+        )
+    }
+
+    fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+        predecessors
+            .into_iter()
+            .reduce(|lhs, rhs| merge_const_states(&lhs, &rhs))
+            .unwrap_or_default()
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        input: Self::State,
+        _output: Self::State,
+    ) -> (BlockState<Self::State>, Vec<Self::Inst>) {
+        let mut constants = input.clone();
+        let mut insts = Vec::with_capacity(block.insts.len());
+
+        for inst in &block.insts {
+            let const_before = constants.clone();
+            transfer_const_inst(inst, &mut constants);
+            insts.push(ConstInstDataflow { const_before });
+        }
+
+        (
+            BlockState {
+                input,
+                output: constants,
+            },
+            insts,
+        )
+    }
+}
+
+fn propagate_function_constants(function: &mut Function, dataflow: &ConstDataflow) -> bool {
     let mut changed = false;
     let labels = function
         .block_labels()
@@ -37,7 +116,7 @@ fn propagate_function_constants(function: &mut Function, dataflow: &Dataflow) ->
             let state = dataflow
                 .blocks
                 .get(&BlockPosition(block_index))
-                .map(|block_dataflow| block_dataflow.output.constants.clone())
+                .map(|block_dataflow| block_dataflow.output.clone())
                 .unwrap_or_default();
             changed |= replace_terminator_operands(terminator, &state);
             changed |= simplify_terminator(terminator);
@@ -51,7 +130,7 @@ fn replace_inst_operands(
     inst: &mut Inst,
     state: &ConstState,
     labels: &HashMap<String, usize>,
-    dataflow: &Dataflow,
+    dataflow: &ConstDataflow,
 ) -> bool {
     match inst {
         Inst::Phi { incoming, .. } => {
@@ -64,7 +143,7 @@ fn replace_inst_operands(
                 else {
                     continue;
                 };
-                changed |= replace_operand(&mut incoming.value, &predecessor.output.constants);
+                changed |= replace_operand(&mut incoming.value, &predecessor.output);
             }
             changed
         }
@@ -142,4 +221,138 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
         target: target.clone(),
     };
     true
+}
+
+fn entry_const_state(function: &Function) -> ConstState {
+    let mut constants = ConstState::default();
+    for param in &function.params {
+        constants.values.insert(*param, ConstValue::NonConst);
+    }
+    constants
+}
+
+fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {
+    let regs = lhs
+        .values
+        .keys()
+        .chain(rhs.values.keys())
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    let values = regs
+        .into_iter()
+        .filter_map(|reg| {
+            let value = merge_const_values(lhs.value(reg), rhs.value(reg));
+            (value != ConstValue::Unknown).then_some((reg, value))
+        })
+        .collect::<HashMap<_, _>>();
+    ConstState { values }
+}
+
+fn merge_const_values(lhs: ConstValue, rhs: ConstValue) -> ConstValue {
+    match (lhs, rhs) {
+        (ConstValue::Unknown, value) | (value, ConstValue::Unknown) => value,
+        (ConstValue::Const(lhs), ConstValue::Const(rhs)) if lhs == rhs => ConstValue::Const(lhs),
+        _ => ConstValue::NonConst,
+    }
+}
+
+fn phi_edge_constants(
+    successor_insts: &[Inst],
+    predecessor_label: &str,
+    predecessor_output: &ConstState,
+) -> ConstState {
+    let mut state = predecessor_output.clone();
+
+    for inst in successor_insts {
+        let Inst::Phi { dst, incoming } = inst else {
+            continue;
+        };
+        let value = incoming
+            .iter()
+            .find(|incoming| incoming.pred == predecessor_label)
+            .map(|incoming| const_operand_value(&incoming.value, predecessor_output))
+            .unwrap_or(ConstValue::Unknown);
+        state.set(*dst, value);
+    }
+
+    state
+}
+
+fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
+    match inst {
+        Inst::Phi { .. } => {}
+        Inst::Load { dst, src } => {
+            let value = match src {
+                LoadSource::Imm(value) => ConstValue::Const(*value),
+                LoadSource::Address(_) | LoadSource::Label(_) => ConstValue::NonConst,
+            };
+            state.set(*dst, value);
+        }
+        Inst::AddrOf { dst, .. } => state.set(*dst, ConstValue::NonConst),
+        Inst::Store { .. } | Inst::Zero { .. } => {}
+        Inst::Binary { op, dst, lhs, rhs } => {
+            let lhs = const_operand_value(lhs, state);
+            let rhs = const_operand_value(rhs, state);
+            let value = match (lhs, rhs) {
+                (ConstValue::Const(lhs), ConstValue::Const(rhs)) => {
+                    fold_binary(*op, lhs, rhs).map_or(ConstValue::NonConst, ConstValue::Const)
+                }
+                (ConstValue::NonConst, _) | (_, ConstValue::NonConst) => ConstValue::NonConst,
+                _ => ConstValue::Unknown,
+            };
+            state.set(*dst, value);
+        }
+        Inst::Call { dst, .. } => {
+            if let Some(dst) = dst {
+                state.set(*dst, ConstValue::NonConst);
+            }
+        }
+    }
+}
+
+impl ConstState {
+    fn value(&self, reg: VirtualReg) -> ConstValue {
+        self.values
+            .get(&reg)
+            .copied()
+            .unwrap_or(ConstValue::Unknown)
+    }
+
+    fn set(&mut self, reg: VirtualReg, value: ConstValue) {
+        if value == ConstValue::Unknown {
+            self.values.remove(&reg);
+        } else {
+            self.values.insert(reg, value);
+        }
+    }
+}
+
+fn const_operand_value(operand: &Operand, state: &ConstState) -> ConstValue {
+    match operand {
+        Operand::Imm(value) => ConstValue::Const(*value),
+        Operand::Reg(reg) => state.value(*reg),
+    }
+}
+
+fn fold_binary(op: BinaryOp, lhs: i32, rhs: i32) -> Option<i32> {
+    let shift = (rhs as u32) & 31;
+    match op {
+        BinaryOp::Add => lhs.checked_add(rhs),
+        BinaryOp::Sub => lhs.checked_sub(rhs),
+        BinaryOp::Mul => lhs.checked_mul(rhs),
+        BinaryOp::Div => lhs.checked_div(rhs),
+        BinaryOp::Mod => lhs.checked_rem(rhs),
+        BinaryOp::And => Some(lhs & rhs),
+        BinaryOp::Or => Some(lhs | rhs),
+        BinaryOp::Xor => Some(lhs ^ rhs),
+        BinaryOp::Shl => Some(lhs.wrapping_shl(shift)),
+        BinaryOp::Shr => Some(((lhs as u32) >> shift) as i32),
+        BinaryOp::Sar => Some(lhs >> shift),
+        BinaryOp::Lt => Some((lhs < rhs) as i32),
+        BinaryOp::Gt => Some((lhs > rhs) as i32),
+        BinaryOp::Le => Some((lhs <= rhs) as i32),
+        BinaryOp::Ge => Some((lhs >= rhs) as i32),
+        BinaryOp::Eq => Some((lhs == rhs) as i32),
+        BinaryOp::NotEq => Some((lhs != rhs) as i32),
+    }
 }

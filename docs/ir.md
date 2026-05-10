@@ -46,7 +46,7 @@ src/ir/
 Responsibilities:
 
 1. `core.rs`: IR data model, CFG helpers, and def/use helpers
-2. `dataflow.rs`: shared IR-level data-flow analysis for liveness, required-instruction marking, and constants
+2. `dataflow.rs`: shared IR-level data-flow worklist engine
 3. `gen.rs`: semantic tree to IR lowering
 4. `format.rs`: human-readable IR text
 5. `error.rs`: IR-generation error type
@@ -101,7 +101,7 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
-`ir::analyze_dataflow` is the public data-flow analysis entry for optimization passes that need the combined constants, liveness, and required-instruction result. Internally, `dataflow.rs` also exposes the same worklist engine within the crate so specialized users such as register allocation can plug in their own analysis strategy without rebuilding CFG traversal. The worklist engine:
+`ir::analyze_dataflow` is the public data-flow worklist entry. Passes plug in a `DataflowAnalysis` strategy so they can share CFG traversal and convergence without sharing analysis-specific state. The worklist engine:
 
 1. build predecessor and successor lists from `Block::successor_labels()`
 2. for each queued block, asks the analysis strategy to prepare predecessor and successor edge states
@@ -109,11 +109,11 @@ These helpers are enough to build liveness, reaching definitions, available expr
 4. records the new block and instruction results
 5. requeues predecessor and successor blocks when a block boundary result changes
 
-The combined analysis keeps existing behavior while separating responsibilities: constant propagation flows forward from predecessor edges and applies `Phi` constants on those edges; liveness flows backward from successor edges and adds matching `Phi` incoming values only to that predecessor edge; required-instruction marking flows backward from successor blocks and terminator roots. `analyze_block_dataflow` remains available as the block-level wrapper for the combined analysis. Backend register allocation uses the crate-internal worklist directly with a local liveness strategy, so it only owns successor merging and block transfer logic, then keeps the function entry live set and instruction-level `live_after` sets needed for interference construction.
+Analysis ownership now lives with the user of the result. Constant propagation owns its constant lattice and forward transfer in `opt/constprop.rs`; dead code elimination owns required-instruction marking in `opt/dce.rs`; register allocation owns liveness in `backend/regalloc.rs`. `dataflow.rs` only exposes the common `BlockState`, `FunctionState`, `DataflowAnalysis`, `BlockPosition`, `InstPosition`, and `analyze_dataflow` pieces.
 
-Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one `DataflowState` at both the block input and output boundaries. `DataflowState` contains the live register set, the required register set, and the current constant map, assembled from the split analyses. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to an `InstDataflow` record containing all per-instruction analysis results: `live_before`, `live_after`, `const_before`, `const_after`, and `required`.
+Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one analysis-specific state at both the block input and output boundaries. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to the instruction result type chosen by the analysis strategy.
 
-Constant values use a small lattice:
+The constant-propagation pass in `opt/constprop.rs` uses a small lattice:
 
 1. `Unknown`: no reachable definition has established a value yet
 2. `Const(i32)`: every reachable definition agrees on the same integer value
