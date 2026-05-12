@@ -1,5 +1,6 @@
 mod cleanup;
 mod constprop;
+mod cse;
 mod dce;
 mod pipeline;
 

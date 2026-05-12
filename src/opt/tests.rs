@@ -912,3 +912,329 @@ fn simplifies_branch_with_matching_targets() {
         })
     );
 }
+
+#[test]
+fn eliminates_common_binary_expression_in_same_block() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let first = VirtualReg(3);
+    let second = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            lhs: Operand::Reg(binary_lhs),
+            rhs: Operand::Reg(binary_rhs),
+        }] if *dst == first && *binary_lhs == lhs && *binary_rhs == rhs
+    ));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn eliminates_common_binary_expression_across_blocks() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let first = VirtualReg(3);
+    let second = VirtualReg(4);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "next".into(),
+            }),
+        },
+        Block {
+            label: "next".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(second)),
+            }),
+        },
+    ]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    let program = optimize_program(program);
+    let entry = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "entry")
+        .unwrap();
+    let next = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "next")
+        .unwrap();
+
+    assert!(matches!(
+        entry.insts.as_slice(),
+        [Inst::Binary { dst, .. }] if *dst == first
+    ));
+    assert!(next.insts.is_empty());
+    assert_eq!(
+        next.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn eliminates_common_addr_of_expression() {
+    let x = object(1, "x");
+    let first = VirtualReg(1);
+    let second = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let program = program_with_objects(
+        vec![x.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::AddrOf {
+                    dst: first,
+                    src: x.clone(),
+                },
+                Inst::AddrOf {
+                    dst: second,
+                    src: x,
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Mem(Mem {
+                        base: second,
+                        offset: 0,
+                    })),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [
+            Inst::AddrOf { dst, .. },
+            Inst::Load {
+                src: LoadSource::Address(Address::Mem(Mem { base, offset: 0 })),
+                ..
+            },
+        ] if *dst == first && *base == first
+    ));
+}
+
+#[test]
+fn keeps_merge_expression_when_predecessor_leaders_differ() {
+    let cond = VirtualReg(1);
+    let lhs = VirtualReg(2);
+    let rhs = VirtualReg(3);
+    let then_sum = VirtualReg(4);
+    let else_sum = VirtualReg(5);
+    let merged_sum = VirtualReg(6);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        Block {
+            label: "then".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: then_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        Block {
+            label: "else".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: else_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: merged_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged_sum)),
+            }),
+        },
+    ]);
+    program.functions[0].params.extend([cond, lhs, rhs]);
+
+    let program = optimize_program(program);
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+
+    assert!(matches!(
+        merge.insts.as_slice(),
+        [Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            ..
+        }] if *dst == merged_sum
+    ));
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(merged_sum))
+        })
+    );
+}
+
+#[test]
+fn eliminates_commutative_binary_expression_with_reversed_operands() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let first = VirtualReg(3);
+    let second = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(rhs),
+                rhs: Operand::Reg(lhs),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [Inst::Binary { dst, .. }] if *dst == first
+    ));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn keeps_non_commutative_binary_expression_with_reversed_operands() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let first = VirtualReg(3);
+    let second = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: first,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            },
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: second,
+                lhs: Operand::Reg(rhs),
+                rhs: Operand::Reg(lhs),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [Inst::Binary {
+            op: BinaryOp::Sub,
+            dst,
+            lhs: Operand::Reg(binary_lhs),
+            rhs: Operand::Reg(binary_rhs),
+        }] if *dst == second && *binary_lhs == rhs && *binary_rhs == lhs
+    ));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(second))
+        })
+    );
+}

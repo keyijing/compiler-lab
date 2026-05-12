@@ -109,7 +109,7 @@ These helpers are enough to build liveness, reaching definitions, available expr
 4. records the new block and instruction results
 5. requeues predecessor and successor blocks when a block boundary result changes
 
-Analysis ownership now lives with the user of the result. Constant propagation owns its constant lattice and forward transfer in `opt/constprop.rs`; dead code elimination owns required-instruction marking in `opt/dce.rs`; register allocation owns liveness in `backend/regalloc.rs`. `dataflow.rs` only exposes the common `BlockState`, `FunctionState`, `DataflowAnalysis`, `BlockPosition`, `InstPosition`, and `analyze_dataflow` pieces.
+Analysis ownership now lives with the user of the result. Constant propagation owns its constant lattice and forward transfer in `opt/constprop.rs`; common subexpression elimination owns available-expression tracking in `opt/cse.rs`; dead code elimination owns required-instruction marking in `opt/dce.rs`; register allocation owns liveness in `backend/regalloc.rs`. `dataflow.rs` only exposes the common `BlockState`, `FunctionState`, `DataflowAnalysis`, `BlockPosition`, `InstPosition`, and `analyze_dataflow` pieces.
 
 Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one analysis-specific state at both the block input and output boundaries. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to the instruction result type chosen by the analysis strategy.
 

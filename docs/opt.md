@@ -11,7 +11,7 @@ let raw = lab::ir::generate_program_with_analysis(&root, analysis)?;
 let program = lab::opt::optimize_program(raw);
 ```
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, folds simple constant expressions, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, folds simple constant expressions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
@@ -19,6 +19,7 @@ The optimizer is intentionally conservative. It preserves the IR data model, rem
 src/opt/
 ├── cleanup.rs
 ├── constprop.rs
+├── cse.rs
 ├── dce.rs
 ├── mod.rs
 ├── pipeline.rs
@@ -30,9 +31,10 @@ Responsibilities:
 1. `mod.rs`: module declarations and public optimization entry re-export
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
-4. `dce.rs`: dead code elimination over instruction lists
-5. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-6. `tests.rs`: optimizer behavior tests
+4. `cse.rs`: common subexpression elimination for pure IR expressions
+5. `dce.rs`: dead code elimination over instruction lists
+6. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+7. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -41,7 +43,8 @@ Responsibilities:
 1. remove unreachable blocks
 2. remove empty blocks that only forward through an unconditional `Jump`
 3. constant propagation and folding
-4. dead code elimination
+4. common subexpression elimination
+5. dead code elimination
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -77,7 +80,22 @@ Direct stores to word-sized scalar `Object` addresses update the tracked object 
 
 Branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
 
-## 6. Dead Code Elimination
+## 6. Common Subexpression Elimination
+
+Common subexpression elimination owns its available-expression analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state maps pure expression keys to the virtual register that already holds the value.
+
+The pass currently tracks:
+
+1. `Binary` expressions over operands
+2. `AddrOf(Object)` expressions
+
+`BinaryOp::normalize_operands` gives commutative binary operations a stable operand order during IR generation, and CSE uses the same normalization when building expression keys. This lets equivalent operations such as `a + b` and `b + a` share a key while keeping non-commutative operations such as subtraction ordered.
+
+At control-flow joins, available expressions are merged conservatively. An expression remains available only when every predecessor has the same expression available from the same leader register. The pass does not insert new `Phi` nodes, so expressions computed separately in different branches are not reused after a merge.
+
+When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
+
+## 7. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 

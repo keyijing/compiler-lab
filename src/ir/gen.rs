@@ -740,22 +740,12 @@ impl IrGenerator {
             UnaryOp::Positive => operand.operand,
             UnaryOp::Negative => {
                 let dst = self.alloc_vreg();
-                self.emit_inst(Inst::Binary {
-                    op: BinaryOp::Sub,
-                    dst,
-                    lhs: Operand::Imm(0),
-                    rhs: operand.operand,
-                })?;
+                self.emit_binary_inst(BinaryOp::Sub, dst, Operand::Imm(0), operand.operand)?;
                 Operand::Reg(dst)
             }
             UnaryOp::Not => {
                 let dst = self.alloc_vreg();
-                self.emit_inst(Inst::Binary {
-                    op: BinaryOp::Eq,
-                    dst,
-                    lhs: operand.operand,
-                    rhs: Operand::Imm(0),
-                })?;
+                self.emit_binary_inst(BinaryOp::Eq, dst, operand.operand, Operand::Imm(0))?;
                 Operand::Reg(dst)
             }
             UnaryOp::Deref => unreachable!("dereference is handled before rvalue materialization"),
@@ -802,13 +792,9 @@ impl IrGenerator {
             | AstBinaryOp::NotEqual => {
                 let lhs = self.lower_value(lhs)?;
                 let rhs = self.lower_value(rhs)?;
+                let ir_op = map_binary_op(op);
                 let dst = self.alloc_vreg();
-                self.emit_inst(Inst::Binary {
-                    op: map_binary_op(op),
-                    dst,
-                    lhs: lhs.operand,
-                    rhs: rhs.operand,
-                })?;
+                self.emit_binary_inst(ir_op, dst, lhs.operand, rhs.operand)?;
                 Ok(TypedValue {
                     ty: match op {
                         AstBinaryOp::Less
@@ -823,6 +809,17 @@ impl IrGenerator {
                 })
             }
         }
+    }
+
+    fn emit_binary_inst(
+        &mut self,
+        op: BinaryOp,
+        dst: VirtualReg,
+        lhs: Operand,
+        rhs: Operand,
+    ) -> Result<(), IrError> {
+        let (lhs, rhs) = op.normalize_operands(lhs, rhs);
+        self.emit_inst(Inst::Binary { op, dst, lhs, rhs })
     }
 
     fn lower_assignment_place(&mut self, lhs: &Expr, rhs: &Expr) -> Result<TypedPlace, IrError> {
@@ -992,24 +989,19 @@ impl IrGenerator {
             index
         } else {
             let scaled = self.alloc_vreg();
-            self.emit_inst(Inst::Binary {
-                op: BinaryOp::Mul,
-                dst: scaled,
-                lhs: index,
-                rhs: Operand::Imm(
+            self.emit_binary_inst(
+                BinaryOp::Mul,
+                scaled,
+                index,
+                Operand::Imm(
                     i32::try_from(scale)
                         .map_err(|_| IrError::lowering("pointer scale is too large", None))?,
                 ),
-            })?;
+            )?;
             Operand::Reg(scaled)
         };
         let dst = self.alloc_vreg();
-        self.emit_inst(Inst::Binary {
-            op: BinaryOp::Add,
-            dst,
-            lhs: Operand::Reg(base),
-            rhs,
-        })?;
+        self.emit_binary_inst(BinaryOp::Add, dst, Operand::Reg(base), rhs)?;
         Ok(dst)
     }
 
