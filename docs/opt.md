@@ -11,6 +11,8 @@ let raw = lab::ir::generate_program_with_analysis(&root, analysis)?;
 let program = lab::opt::optimize_program(raw);
 ```
 
+Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
+
 The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, folds simple constant expressions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout

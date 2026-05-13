@@ -2,9 +2,7 @@ use std::collections::HashSet;
 
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
-use crate::ir::{
-    BinaryOp, Inst, Operand, Program, generate_ir_text, generate_program_with_analysis,
-};
+use crate::ir::{Program, generate_ir_text, generate_program_with_analysis};
 use crate::sema::analyze_comp_unit;
 
 fn lower_program(source: &str) -> Program {
@@ -61,31 +59,6 @@ fn lower_constant_assignment_keeps_store() {
 
     assert!(ir.contains("store 1"));
     assert!(ir.contains("ret 3"));
-}
-
-#[test]
-fn lower_normalizes_commutative_binary_operands() {
-    fn add_operands(program: &Program) -> (Operand, Operand) {
-        program.functions[0]
-            .blocks
-            .iter()
-            .flat_map(|block| &block.insts)
-            .find_map(|inst| match inst {
-                Inst::Binary {
-                    op: BinaryOp::Add,
-                    lhs,
-                    rhs,
-                    ..
-                } => Some((lhs.clone(), rhs.clone())),
-                _ => None,
-            })
-            .unwrap()
-    }
-
-    let ordered = lower_program("int main(int a, int b) { return a + b; }");
-    let reversed = lower_program("int main(int a, int b) { return b + a; }");
-
-    assert_eq!(add_operands(&ordered), add_operands(&reversed));
 }
 
 #[test]

@@ -288,33 +288,6 @@ pub enum BinaryOp {
     NotEq,
 }
 
-impl BinaryOp {
-    pub(crate) fn normalize_operands(
-        self,
-        mut lhs: Operand,
-        mut rhs: Operand,
-    ) -> (Operand, Operand) {
-        if self.is_commutative() && operand_sort_key(&rhs) < operand_sort_key(&lhs) {
-            std::mem::swap(&mut lhs, &mut rhs);
-        }
-        (lhs, rhs)
-    }
-
-    fn is_commutative(self) -> bool {
-        matches!(
-            self,
-            Self::Add | Self::Mul | Self::And | Self::Or | Self::Xor | Self::Eq | Self::NotEq
-        )
-    }
-}
-
-fn operand_sort_key(operand: &Operand) -> (u8, i64) {
-    match operand {
-        Operand::Imm(value) => (0, i64::from(*value)),
-        Operand::Reg(reg) => (1, i64::from(reg.index())),
-    }
-}
-
 fn collect_load_source_regs(source: &LoadSource, regs: &mut Vec<VirtualReg>) {
     if let LoadSource::Address(address) = source {
         collect_address_regs(address, regs);
