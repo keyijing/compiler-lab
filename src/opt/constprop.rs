@@ -144,6 +144,7 @@ fn replace_inst_operands(
             }
             changed
         }
+        Inst::Move { .. } => false,
         Inst::Load { .. } | Inst::AddrOf { .. } | Inst::Zero { .. } => false,
         Inst::Store { src, .. } => replace_operand(src, state),
         Inst::Binary { lhs, rhs, .. } => {
@@ -184,6 +185,7 @@ fn replace_operand(operand: &mut Operand, state: &ConstState) -> bool {
 fn fold_inst(inst: &mut Inst, state: &ConstState) -> bool {
     let Some(dst) = (match inst {
         Inst::Phi { dst, .. }
+        | Inst::Move { dst, .. }
         | Inst::Load { dst, .. }
         | Inst::AddrOf { dst, .. }
         | Inst::Binary { dst, .. } => Some(*dst),
@@ -297,6 +299,10 @@ fn phi_edge_constants(
 fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {
     match inst {
         Inst::Phi { .. } => {}
+        Inst::Move { dst, src } => {
+            let value = const_value(state, &ConstKey::Reg(*src));
+            set_const_value(state, ConstKey::Reg(*dst), value);
+        }
         Inst::Load { dst, src } => {
             let value = match src {
                 LoadSource::Imm(value) => ConstValue::Const(*value),

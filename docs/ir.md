@@ -60,7 +60,7 @@ Core entities:
 1. `Program`: globals plus functions
 2. `Function`: parameters, source storage objects, and CFG blocks
 3. `Block`: label plus ordered instructions and an optional terminator
-4. `Inst`: phi, load, address materialization, store, zero-fill, binary operation, call
+4. `Inst`: phi, move, load, address materialization, store, zero-fill, binary operation, call
 5. `Terminator`: branch, jump, or return
 6. `VirtualReg`: value-producing temporary
 7. `Object`: source-level storage object
@@ -154,5 +154,7 @@ Short-circuit expressions used as values always merge through `Phi`. The true an
 Control-flow lowering keeps source-shaped block order where practical. For example, `if` lowering creates labels for the then, else, and end blocks up front, emits then before else before end, and leaves cleanup of unreachable end blocks to `src/opt`. `while` lowering lays out the condition, any short-circuit helper blocks, the body, and the end block in that order.
 
 `Inst::Zero { dst, size }` means zero-fill `size` bytes starting at `dst`. It keeps large zero-initialized ranges compact in IR and avoids generating one store per word before backend emission.
+
+`Inst::Move { dst, src }` means the strict-SSA destination register receives the same value as another virtual register. Raw lowering usually produces arithmetic, load, and phi definitions directly; optimization can introduce `Move` while simplifying identity operations such as `add R, 0`. Later value-numbered CSE can propagate equivalent uses and remove redundant copies.
 
 The IR remains typed only where lowering needs semantic type facts. Type checking and integer-literal parsing stay in `src/sema`, while sizes use `Type::size()`, pointer scaling, and final `i64` to IR-immediate range checks are resolved during IR generation.

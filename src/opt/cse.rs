@@ -185,6 +185,7 @@ impl ValueKey {
 fn inst_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, ValueKey)> {
     match inst {
         Inst::Phi { dst, .. } => Some((*dst, reg_value(state, *dst))),
+        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src))),
         Inst::Load {
             dst,
             src: LoadSource::Imm(value),
@@ -212,6 +213,7 @@ fn replacement_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, Value
             .get(dst)
             .cloned()
             .map(|value| (*dst, value)),
+        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src))),
         Inst::Load {
             dst,
             src: LoadSource::Imm(value),
@@ -314,6 +316,7 @@ fn replace_inst_uses(inst: &mut Inst, replacements: &HashMap<VirtualReg, Virtual
                 replace_operand(&mut incoming.value, replacements);
             }
         }
+        Inst::Move { src, .. } => *src = canonical_reg(*src, replacements),
         Inst::Load {
             src: LoadSource::Address(address),
             ..

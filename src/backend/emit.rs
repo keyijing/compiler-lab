@@ -201,6 +201,11 @@ impl FunctionEmitter<'_> {
     ) -> Result<(), BackendError> {
         match inst {
             Inst::Phi { .. } => Ok(()),
+            Inst::Move { dst, src } => {
+                let dst_reg = self.select_reg_for_vreg(*dst)?;
+                let src_reg = self.load_operand(out, &Operand::Reg(*src), Some(dst_reg))?;
+                self.store_vreg(out, src_reg, *dst)
+            }
             Inst::Load { dst, src } => {
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
                 match src {

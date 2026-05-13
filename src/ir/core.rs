@@ -125,6 +125,10 @@ pub enum Inst {
         dst: VirtualReg,
         incoming: Vec<PhiIncoming>,
     },
+    Move {
+        dst: VirtualReg,
+        src: VirtualReg,
+    },
     Load {
         dst: VirtualReg,
         src: LoadSource,
@@ -179,6 +183,7 @@ impl Inst {
     pub fn defs(&self) -> Vec<VirtualReg> {
         match self {
             Self::Phi { dst, .. }
+            | Self::Move { dst, .. }
             | Self::Load { dst, .. }
             | Self::AddrOf { dst, .. }
             | Self::Binary { dst, .. } => vec![*dst],
@@ -195,6 +200,7 @@ impl Inst {
                     collect_operand_regs(&incoming.value, &mut regs);
                 }
             }
+            Self::Move { src, .. } => regs.push(*src),
             Self::Load { src, .. } => collect_load_source_regs(src, &mut regs),
             Self::AddrOf { .. } => {}
             Self::Store { dst, src } => {

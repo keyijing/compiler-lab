@@ -129,6 +129,7 @@ fn collect_used_objects(function: &Function) -> HashSet<Object> {
                     objects.insert(object.clone());
                 }
                 Inst::Load { .. }
+                | Inst::Move { .. }
                 | Inst::Store { .. }
                 | Inst::Zero { .. }
                 | Inst::Phi { .. }

@@ -331,6 +331,79 @@ fn keeps_dead_call_result_for_side_effects() {
 }
 
 #[test]
+fn simplifies_identity_binary_inst_to_move_when_dst_differs() {
+    let src = VirtualReg(1);
+    let dst = VirtualReg(2);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            lhs: Operand::Reg(src),
+            rhs: Operand::Imm(0),
+        }],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(dst)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::simplify::simplify_instructions(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [Inst::Move {
+            dst: move_dst,
+            src: move_src,
+        }] if *move_dst == dst && *move_src == src
+    ));
+}
+
+#[test]
+fn simplifies_annihilating_binary_inst_to_constant() {
+    let src = VirtualReg(1);
+    let mul_rhs = VirtualReg(2);
+    let mul_lhs = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: mul_rhs,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(0),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: mul_lhs,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Reg(src),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(mul_rhs)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::simplify::simplify_instructions(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Load {
+                dst: first_dst,
+                src: LoadSource::Imm(0),
+            },
+            Inst::Load {
+                dst: second_dst,
+                src: LoadSource::Imm(0),
+            },
+        ] if *first_dst == mul_rhs && *second_dst == mul_lhs
+    ));
+}
+
+#[test]
 fn propagates_constants_used_by_phi_on_successor_edges() {
     let cond = VirtualReg(1);
     let incoming = VirtualReg(2);

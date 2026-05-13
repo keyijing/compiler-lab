@@ -75,6 +75,7 @@ impl fmt::Display for FormatInst<'_> {
                 }
                 Ok(())
             }
+            Inst::Move { dst, src } => write!(f, "{dst} = move {src}"),
             Inst::Load { dst, src } => write!(f, "{dst} = load {src}"),
             Inst::AddrOf { dst, src } => write!(f, "{dst} = addr {src}"),
             Inst::Store { dst, src } => write!(f, "store {src}, {dst}"),

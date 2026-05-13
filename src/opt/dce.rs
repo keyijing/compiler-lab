@@ -132,7 +132,10 @@ fn transfer_required_inst(
             state.objects.extend(function_objects.iter().cloned());
             true
         }
-        Inst::Phi { dst, .. } | Inst::AddrOf { dst, .. } | Inst::Binary { dst, .. } => {
+        Inst::Phi { dst, .. }
+        | Inst::Move { dst, .. }
+        | Inst::AddrOf { dst, .. }
+        | Inst::Binary { dst, .. } => {
             let required = state.regs.remove(dst);
             if required {
                 state.regs.extend(inst.uses());

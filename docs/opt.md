@@ -13,7 +13,7 @@ let program = lab::opt::optimize_program(raw);
 
 Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, folds simple constant expressions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, simplifies local identity instructions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
@@ -25,6 +25,7 @@ src/opt/
 ├── dce.rs
 ├── mod.rs
 ├── pipeline.rs
+├── simplify.rs
 └── tests.rs
 ```
 
@@ -33,10 +34,11 @@ Responsibilities:
 1. `mod.rs`: module declarations and public optimization entry re-export
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
-4. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-5. `dce.rs`: dead code elimination over instruction lists
-6. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-7. `tests.rs`: optimizer behavior tests
+4. `simplify.rs`: local instruction simplification
+5. `cse.rs`: value-numbered common subexpression elimination for pure IR values
+6. `dce.rs`: dead code elimination over instruction lists
+7. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+8. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -45,8 +47,9 @@ Responsibilities:
 1. remove unreachable blocks
 2. remove empty blocks that only forward through an unconditional `Jump`
 3. constant propagation and folding
-4. value-numbered common subexpression elimination
-5. dead code elimination
+4. local instruction simplification
+5. value-numbered common subexpression elimination
+6. dead code elimination
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -82,17 +85,40 @@ Direct stores to word-sized scalar `Object` addresses update the tracked object 
 
 Branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
 
-## 6. Value-Numbered Common Subexpression Elimination
+## 6. Local Instruction Simplification
+
+Local instruction simplification owns single-instruction algebraic rewrites in `simplify.rs`. It does not perform CFG analysis, copy propagation, or global replacement. Instead, it rewrites an instruction into an equivalent simpler instruction and leaves any resulting copies for later value-numbered CSE and DCE.
+
+Identity binary operations become `Move` instructions when one operand is a virtual register and the other operand is a neutral immediate. Examples include:
+
+```text
+R2 = add R1, 0  ->  R2 = move R1
+R3 = sub R1, 0  ->  R3 = move R1
+R4 = mul R1, 1  ->  R4 = move R1
+```
+
+Annihilating binary operations with immediate operands become immediate loads when the result is independent of the register operand. Examples include:
+
+```text
+R2 = mul R1, 0  ->  R2 = load 0
+R3 = and R1, 0  ->  R3 = load 0
+R4 = or R1, -1  ->  R4 = load -1
+```
+
+The IR is strict SSA, so simplification assumes the destination register is a fresh definition rather than an in-place update of one of the operands.
+
+## 7. Value-Numbered Common Subexpression Elimination
 
 Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state maps virtual registers to structural value keys and maps each available value key to the virtual register that already holds the value.
 
 The pass currently tracks:
 
 1. virtual-register identity values for parameters and unknown definitions
-2. integer immediate values from `LoadSource::Imm`
-3. global label address values from `LoadSource::Label`
-4. `AddrOf(Object)` values
-5. `Binary` expressions over value-numbered operands
+2. copy values from `Move`
+3. integer immediate values from `LoadSource::Imm`
+4. global label address values from `LoadSource::Label`
+5. `AddrOf(Object)` values
+6. `Binary` expressions over value-numbered operands
 
 Commutative binary operations get a stable operand order after their operands have been converted to value keys. This lets equivalent operations such as `a + b` and `b + a` share a value even when earlier rewrites made `a` and `b` available through different virtual-register names. Non-commutative operations such as subtraction keep their original operand order.
 
@@ -100,7 +126,7 @@ Commutative binary operations get a stable operand order after their operands ha
 
 When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
 
-## 7. Dead Code Elimination
+## 8. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
