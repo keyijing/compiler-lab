@@ -108,7 +108,7 @@ Function parameters are moved from ABI locations (`a0-a7` or caller stack slots)
 
 The emitter receives both the IR and the allocation result.
 
-Instruction selection is still deliberately simple, but it prefers allocated physical registers when they are available:
+Instruction selection is still deliberately simple, but it prefers allocated physical registers and immediate RISC-V forms when they are available:
 
 1. `Operand::Reg(vreg)` uses the physical register from `RegLocation::Phys` directly
 2. immediate operands, spilled operands, and spilled results use a scratch register only when a concrete RISC-V instruction needs a register
@@ -118,6 +118,10 @@ Instruction selection is still deliberately simple, but it prefers allocated phy
 6. `Phi` instructions become copies inserted on predecessor `jump` edges before final assembly is emitted
 7. `Inst::Zero` emits a small loop that stores `zero` across the requested byte range instead of expanding into one store per word in IR or assembly
 8. block terminators (`Branch`, `Jump`, and `Ret`) are emitted after the ordinary instruction list for each block
+
+Operand loading accepts either a required destination register or no destination. Required destinations are used for ABI-fixed locations such as call arguments and return values. Without a required destination, allocated physical registers are reused directly, spilled values and nonzero immediates use scratch registers, and integer zero can be represented by the architectural `zero` register.
+
+Binary instruction selection uses RISC-V immediate instructions before falling back to materializing an operand in a register. `add`, `and`, `or`, and `xor` with either operand as a signed 12-bit immediate emit `addi`, `andi`, `ori`, or `xori`. Logical and arithmetic shifts with a right-hand shift amount in the RV32 `0..31` range emit `slli`, `srli`, or `srai`. Larger immediates and non-immediate-capable operations keep the register-register lowering path.
 
 Function emission is split into two steps. First, `emit_block` lowers each IR basic block into an `AsmBlock` without knowing the final fallthrough context, emitting ordinary instructions first and then the block terminator. Then `layout_function_body` appends the blocks and the epilogue in order, removes unconditional `j` instructions whose target is one of the immediately following labels before the next instruction-bearing segment, and inserts labels into a flat instruction stream. The fallthrough rewrite scans blocks from back to front, so deleting a later jump exposes label-only fallthroughs before earlier jumps are checked. Empty labels remain in the final stream; they are zero-size markers and do not affect runtime performance.
 
@@ -151,15 +155,16 @@ Because `t0-t2` are reserved for the emitter, a scratch register cannot overlap 
 
 The emitter still makes local scratch choices such as using different scratch registers for two immediate or spilled operands in the same binary instruction. For example, a binary operation whose lhs and rhs are already allocated to physical registers emits the binary instruction using those registers directly instead of first moving lhs to `t0` and rhs to `t1`.
 
-Binary instruction emission separates register choice from operand loading:
+Binary instruction emission separates instruction selection from operand loading:
 
 1. choose the destination physical register, using the allocated destination register when available or a scratch register for spilled destinations
-2. choose the concrete lhs and rhs registers
-3. reuse allocated operand registers directly
-4. assign immediate or spilled operands to scratch registers distinct from the destination register and from each other
-5. load operands into those chosen registers
-6. emit the binary instruction and write the result back to the destination virtual-register location
+2. try immediate-capable RISC-V forms before loading both operands into registers
+3. choose concrete lhs and rhs registers for the fallback register-register instruction
+4. reuse allocated operand registers directly
+5. assign nonzero immediate or spilled operands to scratch registers distinct from the destination register and from each other
+6. load operands into those chosen registers
+7. emit the binary instruction and write the result back to the destination virtual-register location
 
-This ordering avoids clobbering a still-needed source operand when the destination virtual register shares the same physical register as one operand. For example, unary negation lowers to `0 - value`; if the destination and `value` both live in `a0`, the emitter loads `0` into a scratch register and emits `sub a0, t0, a0` rather than `sub a0, a0, a0`.
+This ordering avoids clobbering a still-needed source operand when the destination virtual register shares the same physical register as one operand. For example, unary negation lowers to `0 - value`; if the destination and `value` both live in `a0`, the emitter uses the architectural zero register and emits `sub a0, zero, a0` rather than `sub a0, a0, a0`.
 
-This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or select immediate RISC-V forms.
+This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or no-op instructions such as `addi r, r, 0`.

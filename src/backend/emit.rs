@@ -235,8 +235,7 @@ impl FunctionEmitter<'_> {
                 self.store_vreg(out, dst_reg, *dst)
             }
             Inst::Store { dst, src } => {
-                let src_reg = self.select_reg_for_operand(src, None)?;
-                self.load_operand(out, src, src_reg)?;
+                let src_reg = self.load_operand(out, src, None)?;
                 let preserved = [src_reg];
                 let addr = self.lower_address(out, dst, &preserved)?;
                 out.push(AsmInst::Sw {
@@ -250,11 +249,10 @@ impl FunctionEmitter<'_> {
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
             Inst::Call { dst, callee, args } => {
                 for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
-                    self.load_operand(out, arg, ARG_REGS[index])?;
+                    self.load_operand(out, arg, Some(ARG_REGS[index]))?;
                 }
                 for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
-                    let arg_reg = self.select_reg_for_operand(arg, None)?;
-                    self.load_operand(out, arg, arg_reg)?;
+                    let arg_reg = self.load_operand(out, arg, None)?;
                     self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4)?;
                 }
                 out.push(AsmInst::Call {
@@ -293,8 +291,7 @@ impl FunctionEmitter<'_> {
                         "phi copies on conditional edges require edge splitting",
                     ));
                 }
-                let cond_reg = self.select_reg_for_operand(cond, None)?;
-                self.load_operand(out, cond, cond_reg)?;
+                let cond_reg = self.load_operand(out, cond, None)?;
                 out.push(AsmInst::Bnez {
                     rs: cond_reg,
                     label: then_bb.clone(),
@@ -313,7 +310,7 @@ impl FunctionEmitter<'_> {
             }
             Terminator::Ret { value } => {
                 if let Some(value) = value.as_ref() {
-                    self.load_operand(out, value, Reg::A0)?;
+                    self.load_operand(out, value, Some(Reg::A0))?;
                 }
                 out.push(AsmInst::J {
                     label: self.exit_label.clone(),
@@ -337,8 +334,7 @@ impl FunctionEmitter<'_> {
                 RegLocation::Phys(reg) => Some(reg),
                 RegLocation::Spill => None,
             };
-            let src_reg = self.select_reg_for_operand(src, preferred_dst)?;
-            self.load_operand(out, src, src_reg)?;
+            let src_reg = self.load_operand(out, src, preferred_dst)?;
             self.store_vreg(out, src_reg, *dst)?;
         }
         Ok(())
@@ -353,23 +349,19 @@ impl FunctionEmitter<'_> {
         rhs: &Operand,
     ) -> Result<(), BackendError> {
         let dst_reg = self.select_reg_for_vreg(dst)?;
-        let lhs_reg = match lhs {
-            Operand::Reg(reg) => match self.allocation.location(*reg)? {
-                RegLocation::Phys(reg) => reg,
-                RegLocation::Spill => choose_scratch(&[dst_reg]),
-            },
-            Operand::Imm(_) => choose_scratch(&[dst_reg]),
-        };
-        let rhs_reg = match rhs {
-            Operand::Reg(reg) => match self.allocation.location(*reg)? {
-                RegLocation::Phys(reg) => reg,
-                RegLocation::Spill => choose_scratch(&[dst_reg, lhs_reg]),
-            },
-            Operand::Imm(_) => choose_scratch(&[dst_reg, lhs_reg]),
-        };
+        if let Some((src, imm)) = commutative_imm_operand(op, lhs, rhs) {
+            let src_reg = self.load_operand(out, src, None)?;
+            emit_commutative_binary_imm(op, out, dst_reg, src_reg, imm);
+            return self.store_vreg(out, dst_reg, dst);
+        }
+        if let Some(imm) = rhs_imm_operand(op, rhs) {
+            let lhs_reg = self.load_operand(out, lhs, None)?;
+            emit_rhs_binary_imm(op, out, dst_reg, lhs_reg, imm);
+            return self.store_vreg(out, dst_reg, dst);
+        }
 
-        self.load_operand(out, lhs, lhs_reg)?;
-        self.load_operand(out, rhs, rhs_reg)?;
+        let lhs_reg = self.load_binary_operand(out, lhs, &[dst_reg])?;
+        let rhs_reg = self.load_binary_operand(out, rhs, &[dst_reg, lhs_reg])?;
         emit_binary(op, out, dst_reg, lhs_reg, rhs_reg);
         self.store_vreg(out, dst_reg, dst)
     }
@@ -431,17 +423,22 @@ impl FunctionEmitter<'_> {
         &self,
         out: &mut Vec<AsmInst>,
         operand: &Operand,
-        dst: Reg,
+        dst: Option<Reg>,
     ) -> Result<Reg, BackendError> {
         match operand {
             Operand::Reg(reg) => match self.allocation.location(*reg)? {
                 RegLocation::Phys(src) => {
-                    if src != dst {
-                        out.push(AsmInst::Mv { rd: dst, rs: src });
+                    if let Some(dst) = dst {
+                        if src != dst {
+                            out.push(AsmInst::Mv { rd: dst, rs: src });
+                        }
+                        Ok(dst)
+                    } else {
+                        Ok(src)
                     }
-                    Ok(dst)
                 }
                 RegLocation::Spill => {
+                    let dst = dst.unwrap_or_else(|| choose_scratch(&[]));
                     let slot = self.frame.reg_slots.get(reg).copied().ok_or_else(|| {
                         BackendError::lowering(format!("missing spill slot for `{reg}`"))
                     })?;
@@ -450,27 +447,42 @@ impl FunctionEmitter<'_> {
                 }
             },
             Operand::Imm(value) => {
-                out.push(AsmInst::Li {
-                    rd: dst,
-                    imm: *value,
-                });
+                let dst = match dst {
+                    Some(dst) => dst,
+                    None => {
+                        if *value == 0 {
+                            Reg::Zero
+                        } else {
+                            choose_scratch(&[])
+                        }
+                    }
+                };
+                if dst != Reg::Zero {
+                    out.push(AsmInst::Li {
+                        rd: dst,
+                        imm: *value,
+                    });
+                }
                 Ok(dst)
             }
         }
     }
 
-    fn select_reg_for_operand(
+    fn load_binary_operand(
         &self,
+        out: &mut Vec<AsmInst>,
         operand: &Operand,
-        preferred: Option<Reg>,
+        avoid: &[Reg],
     ) -> Result<Reg, BackendError> {
-        match operand {
-            Operand::Reg(reg) => match self.allocation.location(*reg)? {
-                RegLocation::Phys(reg) => Ok(reg),
-                RegLocation::Spill => Ok(preferred.unwrap_or_else(|| choose_scratch(&[]))),
-            },
-            Operand::Imm(_) => Ok(preferred.unwrap_or_else(|| choose_scratch(&[]))),
+        if let Operand::Reg(reg) = operand {
+            if let RegLocation::Phys(_) = self.allocation.location(*reg)? {
+                return self.load_operand(out, operand, None);
+            }
         }
+        if matches!(operand, Operand::Imm(0)) {
+            return self.load_operand(out, operand, None);
+        }
+        self.load_operand(out, operand, Some(choose_scratch(avoid)))
     }
 
     fn select_reg_for_vreg(&self, reg: VirtualReg) -> Result<Reg, BackendError> {
@@ -901,6 +913,80 @@ fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Re
     }
 }
 
+fn commutative_imm_operand<'a>(
+    op: BinaryOp,
+    lhs: &'a Operand,
+    rhs: &'a Operand,
+) -> Option<(&'a Operand, i32)> {
+    if !matches!(
+        op,
+        BinaryOp::Add | BinaryOp::And | BinaryOp::Or | BinaryOp::Xor
+    ) {
+        return None;
+    }
+    let (src, imm) = match (lhs, rhs) {
+        (src, Operand::Imm(imm)) => Some((src, *imm)),
+        (Operand::Imm(imm), src) => Some((src, *imm)),
+        _ => None,
+    }?;
+    fits_i12(imm).then_some((src, imm))
+}
+
+fn emit_commutative_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, src: Reg, imm: i32) {
+    match op {
+        BinaryOp::Add => out.push(AsmInst::Addi {
+            rd: dst,
+            rs: src,
+            imm,
+        }),
+        BinaryOp::And => out.push(AsmInst::Andi {
+            rd: dst,
+            rs: src,
+            imm,
+        }),
+        BinaryOp::Or => out.push(AsmInst::Ori {
+            rd: dst,
+            rs: src,
+            imm,
+        }),
+        BinaryOp::Xor => out.push(AsmInst::Xori {
+            rd: dst,
+            rs: src,
+            imm,
+        }),
+        _ => unreachable!("unsupported commutative immediate binary op"),
+    }
+}
+
+fn rhs_imm_operand(op: BinaryOp, rhs: &Operand) -> Option<i32> {
+    let Operand::Imm(imm) = rhs else {
+        return None;
+    };
+    (matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Sar) && fits_shamt5(*imm))
+        .then_some(*imm)
+}
+
+fn emit_rhs_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, imm: i32) {
+    match op {
+        BinaryOp::Shl => out.push(AsmInst::Slli {
+            rd: dst,
+            rs: lhs,
+            imm,
+        }),
+        BinaryOp::Shr => out.push(AsmInst::Srli {
+            rd: dst,
+            rs: lhs,
+            imm,
+        }),
+        BinaryOp::Sar => out.push(AsmInst::Srai {
+            rd: dst,
+            rs: lhs,
+            imm,
+        }),
+        _ => unreachable!("unsupported rhs immediate binary op"),
+    }
+}
+
 fn emit_add_imm(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32) {
     if fits_i12(imm) {
         out.push(AsmInst::Addi { rd, rs, imm });
@@ -924,4 +1010,8 @@ fn choose_scratch(avoid: &[Reg]) -> Reg {
 
 fn fits_i12(value: i32) -> bool {
     (-2048..=2047).contains(&value)
+}
+
+fn fits_shamt5(value: i32) -> bool {
+    (0..32).contains(&value)
 }

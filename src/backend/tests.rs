@@ -249,6 +249,251 @@ fn emitter_uses_allocated_registers_for_binary_operands() {
 }
 
 #[test]
+fn emitter_uses_addi_for_rhs_immediate_add() {
+    let lhs = VirtualReg(0);
+    let dst = VirtualReg(1);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "add_imm".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Ladd_imm_entry".to_string(),
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst,
+                    lhs: Operand::Reg(lhs),
+                    rhs: Operand::Imm(7),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "add_imm".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (lhs, RegLocation::Phys(Reg::A1)),
+                    (dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("addi a0, a1, 7"));
+    assert!(!asm.lines().any(|line| line.trim_start().starts_with("li ")));
+    assert!(!asm.contains("add a0, a1,"));
+}
+
+#[test]
+fn emitter_uses_addi_for_lhs_immediate_add() {
+    let rhs = VirtualReg(0);
+    let dst = VirtualReg(1);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "add_imm".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Ladd_imm_entry".to_string(),
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst,
+                    lhs: Operand::Imm(7),
+                    rhs: Operand::Reg(rhs),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "add_imm".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (rhs, RegLocation::Phys(Reg::A1)),
+                    (dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("addi a0, a1, 7"));
+    assert!(!asm.lines().any(|line| line.trim_start().starts_with("li ")));
+    assert!(!asm.contains("add a0, a1,"));
+}
+
+#[test]
+fn emitter_keeps_in_place_add_zero_for_later_peephole() {
+    let value = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "add_zero".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Ladd_zero_entry".to_string(),
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: value,
+                    lhs: Operand::Reg(value),
+                    rhs: Operand::Imm(0),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(value)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "add_zero".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([(value, RegLocation::Phys(Reg::A0))]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("addi a0, a0, 0"));
+    assert!(!asm.contains("mv a0, a0"));
+}
+
+#[test]
+fn emitter_uses_immediate_bitwise_and_shift_insts() {
+    let and_src = VirtualReg(0);
+    let or_src = VirtualReg(1);
+    let xor_src = VirtualReg(2);
+    let shl_src = VirtualReg(3);
+    let shr_src = VirtualReg(4);
+    let sar_src = VirtualReg(5);
+    let and_dst = VirtualReg(6);
+    let or_dst = VirtualReg(7);
+    let xor_dst = VirtualReg(8);
+    let shl_dst = VirtualReg(9);
+    let shr_dst = VirtualReg(10);
+    let sar_dst = VirtualReg(11);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "bits".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lbits_entry".to_string(),
+                insts: vec![
+                    Inst::Binary {
+                        op: BinaryOp::And,
+                        dst: and_dst,
+                        lhs: Operand::Reg(and_src),
+                        rhs: Operand::Imm(15),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Or,
+                        dst: or_dst,
+                        lhs: Operand::Imm(16),
+                        rhs: Operand::Reg(or_src),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Xor,
+                        dst: xor_dst,
+                        lhs: Operand::Reg(xor_src),
+                        rhs: Operand::Imm(17),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Shl,
+                        dst: shl_dst,
+                        lhs: Operand::Reg(shl_src),
+                        rhs: Operand::Imm(3),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Shr,
+                        dst: shr_dst,
+                        lhs: Operand::Reg(shr_src),
+                        rhs: Operand::Imm(4),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Sar,
+                        dst: sar_dst,
+                        lhs: Operand::Reg(sar_src),
+                        rhs: Operand::Imm(5),
+                    },
+                ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(sar_dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "bits".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (and_src, RegLocation::Phys(Reg::A1)),
+                    (or_src, RegLocation::Phys(Reg::A2)),
+                    (xor_src, RegLocation::Phys(Reg::A3)),
+                    (shl_src, RegLocation::Phys(Reg::A4)),
+                    (shr_src, RegLocation::Phys(Reg::A5)),
+                    (sar_src, RegLocation::Phys(Reg::A6)),
+                    (and_dst, RegLocation::Phys(Reg::A0)),
+                    (or_dst, RegLocation::Phys(Reg::A0)),
+                    (xor_dst, RegLocation::Phys(Reg::A0)),
+                    (shl_dst, RegLocation::Phys(Reg::A0)),
+                    (shr_dst, RegLocation::Phys(Reg::A0)),
+                    (sar_dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("andi a0, a1, 15"));
+    assert!(asm.contains("ori a0, a2, 16"));
+    assert!(asm.contains("xori a0, a3, 17"));
+    assert!(asm.contains("slli a0, a4, 3"));
+    assert!(asm.contains("srli a0, a5, 4"));
+    assert!(asm.contains("srai a0, a6, 5"));
+    assert!(!asm.lines().any(|line| line.trim_start().starts_with("li ")));
+    assert!(!asm.contains("and a0, a1,"));
+    assert!(!asm.contains("or a0,"));
+    assert!(!asm.contains("xor a0, a3,"));
+    assert!(!asm.contains("sll a0, a4,"));
+    assert!(!asm.contains("srl a0, a5,"));
+    assert!(!asm.contains("sra a0, a6,"));
+}
+
+#[test]
 fn emitter_preserves_rhs_when_dst_register_overlaps() {
     let rhs = VirtualReg(0);
     let dst = VirtualReg(1);
@@ -290,9 +535,47 @@ fn emitter_preserves_rhs_when_dst_register_overlaps() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains("li t0, 0"));
-    assert!(asm.contains("sub a0, t0, a0"));
+    assert!(asm.contains("sub a0, zero, a0"));
+    assert!(!asm.contains("li t0, 0"));
     assert!(!asm.contains("sub a0, a0, a0"));
+}
+
+#[test]
+fn emitter_materializes_zero_for_call_arguments() {
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "caller".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lcaller_entry".to_string(),
+                insts: vec![Inst::Call {
+                    dst: None,
+                    callee: "callee".to_string(),
+                    args: vec![Operand::Imm(0)],
+                }],
+                terminator: Some(Terminator::Ret { value: None }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "caller".to_string(),
+            FunctionAllocation {
+                locations: HashMap::new(),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li a0, 0"));
+    assert!(asm.contains("call callee"));
 }
 
 #[test]
@@ -301,9 +584,9 @@ fn emitter_preserves_store_source_when_stack_offset_needs_scratch() {
         "int observe(); int main() { int values[1000]; int sum = 0; values[999] = sum; observe(); return sum; }",
     );
 
-    assert!(asm.contains("li t0, 0"));
-    assert!(asm.contains("li t2, 4000\n  add t1, sp, t2\n  sw t0, 0(t1)"));
-    assert!(!asm.contains("li t0, 4000\n  add t1, sp, t0\n  sw t0, 0(t1)"));
+    assert!(!asm.contains("li t0, 0"));
+    assert!(asm.contains("li t1, 4000\n  add t0, sp, t1\n  sw zero, 0(t0)"));
+    assert!(!asm.contains("li t0, 4000\n  add t1, sp, t0\n  sw zero, 0(t1)"));
 }
 
 #[test]
