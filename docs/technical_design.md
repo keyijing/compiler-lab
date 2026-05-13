@@ -13,7 +13,7 @@ Implemented:
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. repository-owned IR generation from the semantic tree
-8. conservative IR cleanup, constant propagation, common-subexpression elimination, and dead-code elimination
+8. conservative IR cleanup, constant propagation, value-numbered common-subexpression elimination, and dead-code elimination
 9. physical register allocation and RISC-V assembly text emission
 
 This document is the top-level design overview.
@@ -30,7 +30,7 @@ Detailed optimization design now lives in:
 
 `docs/opt.md`
 
-The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, branch simplification, common-subexpression elimination for pure IR expressions, and dead-code elimination.
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, branch simplification, value-numbered common-subexpression elimination for pure IR values, and dead-code elimination.
 
 Detailed backend design now lives in:
 

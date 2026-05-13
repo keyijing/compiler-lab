@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    Address, BinaryOp, Block, BlockState, DataflowAnalysis, Function, FunctionState, Inst,
+    Address, BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst,
     InstPosition, LoadSource, Object, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
 };
 
@@ -10,23 +10,67 @@ pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
     for function in &mut program.functions {
         let dataflow = analyze_dataflow(function, CseAnalysis)
             .expect("common subexpression elimination requires a valid CFG");
-        changed |= eliminate_function_common_expressions(function, &dataflow);
+        let mut replacements = HashMap::new();
+
+        for (block_index, block) in function.blocks.iter_mut().enumerate() {
+            let old_insts = std::mem::take(&mut block.insts);
+            let mut new_insts = Vec::with_capacity(old_insts.len());
+
+            for (inst_index, inst) in old_insts.into_iter().enumerate() {
+                let replacement = dataflow
+                    .insts
+                    .get(&InstPosition(block_index, inst_index))
+                    .and_then(|state| {
+                        replacement_value(&inst, state).and_then(|(dst, value)| {
+                            let leader =
+                                canonical_reg(*state.value_leaders.get(&value)?, &replacements);
+                            (leader != dst).then_some((dst, leader))
+                        })
+                    });
+
+                if let Some((dst, leader)) = replacement {
+                    replacements.insert(dst, leader);
+                    changed = true;
+                } else {
+                    new_insts.push(inst);
+                }
+            }
+
+            block.insts = new_insts;
+        }
+
+        if !replacements.is_empty() {
+            for block in &mut function.blocks {
+                for inst in &mut block.insts {
+                    replace_inst_uses(inst, &replacements);
+                }
+                if let Some(terminator) = &mut block.terminator {
+                    replace_terminator_uses(terminator, &replacements);
+                }
+            }
+        }
     }
     changed
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum ExprKey {
+enum ValueKey {
+    Reg(VirtualReg),
+    Imm(i32),
+    Label(String),
     AddrOf(Object),
     Binary {
         op: BinaryOp,
-        lhs: Operand,
-        rhs: Operand,
+        lhs: Box<ValueKey>,
+        rhs: Box<ValueKey>,
     },
 }
 
-type CseState = HashMap<ExprKey, VirtualReg>;
-type CseDataflow = FunctionState<CseState, CseState>;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CseState {
+    reg_values: HashMap<VirtualReg, ValueKey>,
+    value_leaders: HashMap<ValueKey, VirtualReg>,
+}
 
 struct CseAnalysis;
 
@@ -34,10 +78,32 @@ impl DataflowAnalysis for CseAnalysis {
     type State = CseState;
     type Inst = CseState;
 
+    fn entry_state(&self, function: &Function) -> Self::State {
+        let mut state = CseState::default();
+        for param in &function.params {
+            define_reg_value(&mut state, *param, ValueKey::Reg(*param));
+        }
+        state
+    }
+
+    fn predecessor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        predecessor: BlockPosition,
+        blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
+    ) -> Self::State {
+        phi_edge_values(
+            &function.blocks[block.0].insts,
+            &function.blocks[predecessor.0].label,
+            &blocks[&predecessor].output,
+        )
+    }
+
     fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
         predecessors
             .into_iter()
-            .reduce(|lhs, rhs| merge_available_exprs(&lhs, &rhs))
+            .reduce(|lhs, rhs| merge_cse_states(&lhs, &rhs))
             .unwrap_or_default()
     }
 
@@ -65,96 +131,178 @@ impl DataflowAnalysis for CseAnalysis {
     }
 }
 
-fn merge_available_exprs(lhs: &CseState, rhs: &CseState) -> CseState {
-    lhs.iter()
-        .filter_map(|(expr, lhs_reg)| {
-            rhs.get(expr)
-                .filter(|rhs_reg| *rhs_reg == lhs_reg)
-                .map(|_| (expr.clone(), *lhs_reg))
+fn merge_cse_states(lhs: &CseState, rhs: &CseState) -> CseState {
+    let regs = lhs
+        .reg_values
+        .keys()
+        .chain(rhs.reg_values.keys())
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+
+    let reg_values = regs
+        .into_iter()
+        .filter_map(|reg| {
+            let lhs_value = reg_value(lhs, reg);
+            let rhs_value = reg_value(rhs, reg);
+            (lhs_value == rhs_value).then_some((reg, lhs_value))
         })
-        .collect()
+        .collect();
+
+    let value_leaders = lhs
+        .value_leaders
+        .iter()
+        .filter_map(|(value, lhs_reg)| {
+            rhs.value_leaders
+                .get(value)
+                .filter(|rhs_reg| *rhs_reg == lhs_reg)
+                .map(|_| (value.clone(), *lhs_reg))
+        })
+        .collect();
+
+    CseState {
+        reg_values,
+        value_leaders,
+    }
 }
 
 fn transfer_cse_inst(inst: &Inst, state: &mut CseState) {
-    if let Some((dst, expr)) = inst_expr(inst) {
-        state.insert(expr, dst);
+    if let Some((dst, value)) = inst_value(inst, state) {
+        define_reg_value(state, dst, value);
     }
 }
 
-impl ExprKey {
-    fn binary(op: BinaryOp, lhs: Operand, rhs: Operand) -> Self {
-        let (lhs, rhs) = op.normalize_operands(lhs, rhs);
-        Self::Binary { op, lhs, rhs }
+impl ValueKey {
+    fn binary(op: BinaryOp, lhs: ValueKey, rhs: ValueKey) -> Self {
+        let (lhs, rhs) = normalize_value_operands(op, lhs, rhs);
+        Self::Binary {
+            op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
     }
 }
 
-fn inst_expr(inst: &Inst) -> Option<(VirtualReg, ExprKey)> {
+fn inst_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, ValueKey)> {
     match inst {
-        Inst::AddrOf { dst, src } => Some((*dst, ExprKey::AddrOf(src.clone()))),
-        Inst::Binary { op, dst, lhs, rhs } => {
-            Some((*dst, ExprKey::binary(*op, lhs.clone(), rhs.clone())))
+        Inst::Phi { dst, .. } => Some((*dst, reg_value(state, *dst))),
+        Inst::Load {
+            dst,
+            src: LoadSource::Imm(value),
+        } => Some((*dst, ValueKey::Imm(*value))),
+        Inst::Load {
+            dst,
+            src: LoadSource::Label(label),
+        } => Some((*dst, ValueKey::Label(label.clone()))),
+        Inst::Load { dst, .. } | Inst::Call { dst: Some(dst), .. } => {
+            Some((*dst, ValueKey::Reg(*dst)))
         }
-        Inst::Phi { .. }
-        | Inst::Load { .. }
-        | Inst::Store { .. }
-        | Inst::Zero { .. }
-        | Inst::Call { .. } => None,
+        Inst::AddrOf { dst, src } => Some((*dst, ValueKey::AddrOf(src.clone()))),
+        Inst::Binary { op, dst, lhs, rhs } => Some((
+            *dst,
+            ValueKey::binary(*op, operand_value(lhs, state), operand_value(rhs, state)),
+        )),
+        Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { dst: None, .. } => None,
     }
 }
 
-fn eliminate_function_common_expressions(function: &mut Function, dataflow: &CseDataflow) -> bool {
-    let mut changed = false;
-    let mut replacements = HashMap::new();
-
-    for (block_index, block) in function.blocks.iter_mut().enumerate() {
-        let old_insts = std::mem::take(&mut block.insts);
-        let mut new_insts = Vec::with_capacity(old_insts.len());
-
-        for (inst_index, inst) in old_insts.into_iter().enumerate() {
-            let replacement = common_expression_replacement(
-                &inst,
-                dataflow
-                    .insts
-                    .get(&InstPosition(block_index, inst_index))
-                    .unwrap_or(&CseState::default()),
-                &replacements,
-            );
-
-            if let Some((dst, leader)) = replacement {
-                replacements.insert(dst, leader);
-                changed = true;
-            } else {
-                new_insts.push(inst);
-            }
-        }
-
-        block.insts = new_insts;
+fn replacement_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, ValueKey)> {
+    match inst {
+        Inst::Phi { dst, .. } => state
+            .reg_values
+            .get(dst)
+            .cloned()
+            .map(|value| (*dst, value)),
+        Inst::Load {
+            dst,
+            src: LoadSource::Imm(value),
+        } => Some((*dst, ValueKey::Imm(*value))),
+        Inst::Load {
+            dst,
+            src: LoadSource::Label(label),
+        } => Some((*dst, ValueKey::Label(label.clone()))),
+        Inst::AddrOf { dst, src } => Some((*dst, ValueKey::AddrOf(src.clone()))),
+        Inst::Binary { op, dst, lhs, rhs } => Some((
+            *dst,
+            ValueKey::binary(*op, operand_value(lhs, state), operand_value(rhs, state)),
+        )),
+        Inst::Load { .. } | Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. } => None,
     }
-
-    if !replacements.is_empty() {
-        replace_function_uses(function, &replacements);
-    }
-
-    changed
 }
 
-fn common_expression_replacement(
-    inst: &Inst,
-    state: &CseState,
-    replacements: &HashMap<VirtualReg, VirtualReg>,
-) -> Option<(VirtualReg, VirtualReg)> {
-    let (dst, key) = inst_expr(inst)?;
-    let leader = canonical_reg(*state.get(&key)?, replacements);
-    (leader != dst).then_some((dst, leader))
+fn define_reg_value(state: &mut CseState, reg: VirtualReg, value: ValueKey) {
+    state.reg_values.insert(reg, value.clone());
+    state.value_leaders.entry(value).or_insert(reg);
 }
 
-fn replace_function_uses(function: &mut Function, replacements: &HashMap<VirtualReg, VirtualReg>) {
-    for block in &mut function.blocks {
-        for inst in &mut block.insts {
-            replace_inst_uses(inst, replacements);
-        }
-        if let Some(terminator) = &mut block.terminator {
-            replace_terminator_uses(terminator, replacements);
+fn reg_value(state: &CseState, reg: VirtualReg) -> ValueKey {
+    state
+        .reg_values
+        .get(&reg)
+        .cloned()
+        .unwrap_or(ValueKey::Reg(reg))
+}
+
+fn operand_value(operand: &Operand, state: &CseState) -> ValueKey {
+    match operand {
+        Operand::Imm(value) => ValueKey::Imm(*value),
+        Operand::Reg(reg) => reg_value(state, *reg),
+    }
+}
+
+fn phi_edge_values(
+    successor_insts: &[Inst],
+    predecessor_label: &str,
+    predecessor_output: &CseState,
+) -> CseState {
+    let mut state = predecessor_output.clone();
+
+    for inst in successor_insts {
+        let Inst::Phi { dst, incoming } = inst else {
+            continue;
+        };
+        let value = incoming
+            .iter()
+            .find(|incoming| incoming.pred == predecessor_label)
+            .map(|incoming| operand_value(&incoming.value, predecessor_output))
+            .unwrap_or(ValueKey::Reg(*dst));
+        state.reg_values.insert(*dst, value);
+    }
+
+    state
+}
+
+fn normalize_value_operands(
+    op: BinaryOp,
+    mut lhs: ValueKey,
+    mut rhs: ValueKey,
+) -> (ValueKey, ValueKey) {
+    if is_commutative(op) && value_sort_key(&rhs) < value_sort_key(&lhs) {
+        std::mem::swap(&mut lhs, &mut rhs);
+    }
+    (lhs, rhs)
+}
+
+fn is_commutative(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add
+            | BinaryOp::Mul
+            | BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Xor
+            | BinaryOp::Eq
+            | BinaryOp::NotEq
+    )
+}
+
+fn value_sort_key(value: &ValueKey) -> String {
+    match value {
+        ValueKey::Reg(reg) => format!("r{:010}", reg.index()),
+        ValueKey::Imm(value) => format!("i{value:+011}"),
+        ValueKey::Label(label) => format!("l{label}"),
+        ValueKey::AddrOf(object) => format!("a{:010}", object.id),
+        ValueKey::Binary { op, lhs, rhs } => {
+            format!("b{op:?}({},{})", value_sort_key(lhs), value_sort_key(rhs))
         }
     }
 }
