@@ -3,6 +3,7 @@ mod emit;
 mod error;
 mod frame;
 mod lower;
+mod peephole;
 mod regalloc;
 
 pub use asm::{AsmBlock, AsmData, AsmFunction, AsmGlobal, AsmInst, AsmProgram, Reg, Section};

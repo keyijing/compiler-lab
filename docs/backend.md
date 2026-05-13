@@ -14,6 +14,8 @@ ir::Program
 -> backend::AllocatedProgram
 -> backend::generate_riscv_program
 -> backend::asm::AsmProgram
+-> backend peephole cleanup
+-> backend::asm::AsmProgram
 -> backend::generate_riscv_text
 ```
 
@@ -38,6 +40,7 @@ src/backend/
 ├── error.rs
 ├── frame.rs
 ├── lower.rs
+├── peephole.rs
 ├── mod.rs
 ├── regalloc.rs
 └── tests.rs
@@ -48,8 +51,9 @@ Responsibilities:
 1. `regalloc.rs`: interference graph construction and physical register assignment
 2. `frame.rs`: stack-frame layout for source objects, spills, saved registers, return address, and outgoing arguments
 3. `emit.rs`: allocated IR to concrete RISC-V assembly
-4. `asm.rs`: printable assembly representation
-5. `lower.rs`: public orchestration functions
+4. `peephole.rs`: small assembly cleanup passes after emission
+5. `asm.rs`: printable assembly representation
+6. `lower.rs`: public orchestration functions
 
 ## 4. Register Allocation
 
@@ -127,6 +131,8 @@ Function emission is split into two steps. First, `emit_block` lowers each IR ba
 
 After layout, the backend relaxes intra-function jumps that exceed the concrete RISC-V displacement range. Far conditional branches are inverted to skip over a `j target`, so the remaining conditional branch only reaches a nearby label. Far unconditional jumps expand to `la t0, target` followed by `jr t0`. `call` instructions are emitted as the RISC-V `call` pseudo-instruction and are left for the assembler/linker to expand or relax; the backend only treats them as 8-byte instructions when estimating offsets for nearby branch and jump relaxation.
 
+The public `generate_riscv_program` path then runs a peephole cleanup over the emitted assembly. It removes no-op self copies and zero-immediate self operations such as `mv r, r`, `addi r, r, 0`, `ori r, r, 0`, `xori r, r, 0`, and shift-by-zero self operations. Equivalent non-self forms become `mv`, and register-register operations with `zero` that simply copy the other operand are simplified the same way. The raw emitter remains simple and may still produce these instructions; keeping the cleanup as a separate pass makes later assembly-level rules easy to add.
+
 Memory addressing in `emit.rs` is split into two explicit steps. `lower_address` converts an IR `Address` into an `AddressOperand` of the form `imm(base)`: stack objects and spilled bases become `sp`-relative offsets, physical pointer bases keep their allocated register, and globals materialize their label address into a register. It then calls `ensure_imm_i12`, which checks whether `imm` fits the signed 12-bit immediate accepted by RISC-V `lw` and `sw`; if it does not, the emitter uses `li` and `add` to materialize the full address in a scratch register and returns `0(materialized)`. Stack-slot loads and stores use `ensure_imm_i12` directly by starting from `offset(sp)`.
 
 Zero-fill emission lowers the destination address once, keeps the lowered `imm(base)` offset on the store instruction, and advances a scratch copy of the base register word by word:
@@ -167,4 +173,4 @@ Binary instruction emission separates instruction selection from operand loading
 
 This ordering avoids clobbering a still-needed source operand when the destination virtual register shares the same physical register as one operand. For example, unary negation lowers to `0 - value`; if the destination and `value` both live in `a0`, the emitter uses the architectural zero register and emits `sub a0, zero, a0` rather than `sub a0, a0, a0`.
 
-This keeps the backend correct and leaves room for a later peephole pass that can remove redundant moves or no-op instructions such as `addi r, r, 0`.
+This keeps the backend correct and leaves room for extending the peephole pass with more redundant moves or no-op instruction patterns.

@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::backend::emit::emit_asm_program;
+use crate::backend::peephole::optimize_asm_program;
 use crate::backend::{
-    AllocatedProgram, FunctionAllocation, Reg, RegLocation, generate_allocated_program,
-    generate_riscv_text,
+    AllocatedProgram, AsmFunction, AsmInst, AsmProgram, FunctionAllocation, Reg, RegLocation,
+    generate_allocated_program, generate_riscv_program, generate_riscv_text,
 };
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
@@ -382,6 +383,149 @@ fn emitter_keeps_in_place_add_zero_for_later_peephole() {
 
     assert!(asm.contains("addi a0, a0, 0"));
     assert!(!asm.contains("mv a0, a0"));
+}
+
+#[test]
+fn peephole_removes_noop_immediate_self_ops() {
+    let program = AsmProgram {
+        globals: Vec::new(),
+        functions: vec![AsmFunction {
+            label: "noop".to_string(),
+            prologue: vec![
+                AsmInst::Mv {
+                    rd: Reg::S0,
+                    rs: Reg::S0,
+                },
+                AsmInst::Addi {
+                    rd: Reg::Sp,
+                    rs: Reg::Sp,
+                    imm: 0,
+                },
+                AsmInst::Addi {
+                    rd: Reg::A0,
+                    rs: Reg::A1,
+                    imm: 0,
+                },
+            ],
+            body: vec![
+                AsmInst::Label(".Lnoop_entry".to_string()),
+                AsmInst::Ori {
+                    rd: Reg::A2,
+                    rs: Reg::A2,
+                    imm: 0,
+                },
+                AsmInst::Xori {
+                    rd: Reg::A3,
+                    rs: Reg::A3,
+                    imm: 0,
+                },
+                AsmInst::Slli {
+                    rd: Reg::A4,
+                    rs: Reg::A4,
+                    imm: 0,
+                },
+                AsmInst::Srli {
+                    rd: Reg::A5,
+                    rs: Reg::A6,
+                    imm: 0,
+                },
+                AsmInst::Srai {
+                    rd: Reg::A7,
+                    rs: Reg::S0,
+                    imm: 0,
+                },
+                AsmInst::Add {
+                    rd: Reg::S1,
+                    rs1: Reg::S2,
+                    rs2: Reg::Zero,
+                },
+                AsmInst::Add {
+                    rd: Reg::S3,
+                    rs1: Reg::Zero,
+                    rs2: Reg::S4,
+                },
+                AsmInst::Sub {
+                    rd: Reg::S5,
+                    rs1: Reg::S6,
+                    rs2: Reg::Zero,
+                },
+                AsmInst::Or {
+                    rd: Reg::T3,
+                    rs1: Reg::T4,
+                    rs2: Reg::Zero,
+                },
+                AsmInst::Xor {
+                    rd: Reg::T5,
+                    rs1: Reg::Zero,
+                    rs2: Reg::T6,
+                },
+                AsmInst::Xori {
+                    rd: Reg::A4,
+                    rs: Reg::A4,
+                    imm: 1,
+                },
+                AsmInst::Ret,
+            ],
+        }],
+    };
+
+    let asm = optimize_asm_program(program).to_text().unwrap();
+
+    assert!(!asm.contains("addi sp, sp, 0"));
+    assert!(!asm.contains("mv s0, s0"));
+    assert!(!asm.contains("ori a2, a2, 0"));
+    assert!(!asm.contains("xori a3, a3, 0"));
+    assert!(!asm.contains("slli a4, a4, 0"));
+    assert!(!asm.contains("srli a5, a6, 0"));
+    assert!(!asm.contains("srai a7, s0, 0"));
+    assert!(!asm.contains("add s1, s2, zero"));
+    assert!(!asm.contains("add s3, zero, s4"));
+    assert!(!asm.contains("sub s5, s6, zero"));
+    assert!(!asm.contains("or t3, t4, zero"));
+    assert!(!asm.contains("xor t5, zero, t6"));
+    assert!(asm.contains("mv a0, a1"));
+    assert!(asm.contains("mv a5, a6"));
+    assert!(asm.contains("mv a7, s0"));
+    assert!(asm.contains("mv s1, s2"));
+    assert!(asm.contains("mv s3, s4"));
+    assert!(asm.contains("mv s5, s6"));
+    assert!(asm.contains("mv t3, t4"));
+    assert!(asm.contains("mv t5, t6"));
+    assert!(asm.contains("xori a4, a4, 1"));
+    assert!(asm.contains(".Lnoop_entry:"));
+    assert!(asm.contains("ret"));
+}
+
+#[test]
+fn backend_pipeline_runs_peephole() {
+    let value = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "add_zero".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Ladd_zero_entry".to_string(),
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: value,
+                    lhs: Operand::Reg(value),
+                    rhs: Operand::Imm(0),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(value)),
+                }),
+            }],
+        }],
+    };
+
+    let asm = generate_riscv_program(&ir).unwrap().to_text().unwrap();
+
+    assert!(!asm.contains("addi a0, a0, 0"));
+    assert!(!asm.contains("mv a0, a0"));
+    assert!(asm.contains(".Ladd_zero_entry:"));
+    assert!(asm.contains("ret"));
 }
 
 #[test]
