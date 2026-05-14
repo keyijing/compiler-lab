@@ -86,6 +86,28 @@ pub(super) fn remove_empty_blocks(program: &mut Program) -> bool {
     changed
 }
 
+pub(super) fn simplify_trivial_branches(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        for block in &mut function.blocks {
+            let Some(Terminator::Branch {
+                then_bb, else_bb, ..
+            }) = &block.terminator
+            else {
+                continue;
+            };
+            if then_bb != else_bb {
+                continue;
+            }
+            block.terminator = Some(Terminator::Jump {
+                target: then_bb.clone(),
+            });
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(super) fn split_phi_edges(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {

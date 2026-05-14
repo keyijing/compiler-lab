@@ -153,11 +153,13 @@ fn removes_unreachable_phi_incoming_values() {
         .iter()
         .find(|block| block.label == "merge")
         .unwrap();
-    let Inst::Phi { incoming, .. } = &merge.insts[0] else {
-        panic!("expected phi");
-    };
-    assert_eq!(incoming.len(), 1);
-    assert_eq!(incoming[0].pred, "entry");
+    assert!(merge.insts.is_empty());
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(live))
+        })
+    );
 }
 
 #[test]
@@ -400,6 +402,55 @@ fn simplifies_annihilating_binary_inst_to_constant() {
                 src: LoadSource::Imm(0),
             },
         ] if *first_dst == mul_rhs && *second_dst == mul_lhs
+    ));
+}
+
+#[test]
+fn simplifies_same_register_binary_inst() {
+    let src = VirtualReg(1);
+    let and_dst = VirtualReg(2);
+    let sub_dst = VirtualReg(3);
+    let eq_dst = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::And,
+                dst: and_dst,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Reg(src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: sub_dst,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Reg(src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Eq,
+                dst: eq_dst,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Reg(src),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(eq_dst)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::simplify::simplify_instructions(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Move { dst: move_dst, src: move_src },
+            Inst::Load { dst: zero_dst, src: LoadSource::Imm(0) },
+            Inst::Load { dst: one_dst, src: LoadSource::Imm(1) },
+        ] if *move_dst == and_dst
+            && *move_src == src
+            && *zero_dst == sub_dst
+            && *one_dst == eq_dst
     ));
 }
 
@@ -921,6 +972,83 @@ fn promotes_loop_carried_object_value() {
                 == Some(Terminator::Ret {
                     value: Some(Operand::Reg(*dst))
                 }))
+    );
+}
+
+#[test]
+fn promotes_loop_carried_object_through_branch_with_matching_targets() {
+    let x = object(1, "x");
+    let cond = VirtualReg(1);
+    let initial = VirtualReg(2);
+    let next = VirtualReg(3);
+    let loaded = VirtualReg(4);
+    let mut program = program_with_objects(
+        vec![x.clone()],
+        vec![
+            Block {
+                label: "entry".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(initial),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "header".into(),
+                }),
+            },
+            Block {
+                label: "header".into(),
+                insts: Vec::new(),
+                terminator: Some(Terminator::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "body".into(),
+                    else_bb: "exit".into(),
+                }),
+            },
+            Block {
+                label: "body".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Object(x.clone()),
+                    src: Operand::Reg(next),
+                }],
+                terminator: Some(Terminator::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "header".into(),
+                    else_bb: "header".into(),
+                }),
+            },
+            Block {
+                label: "exit".into(),
+                insts: vec![Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Object(x)),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(loaded)),
+                }),
+            },
+        ],
+    );
+    program.functions[0].params.extend([cond, initial, next]);
+
+    let program = optimize_program(program);
+    let header = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "header")
+        .unwrap();
+
+    let [Inst::Phi { incoming, .. }] = header.insts.as_slice() else {
+        panic!("expected loop-carried phi");
+    };
+    assert_eq!(
+        incoming
+            .iter()
+            .map(|incoming| (&incoming.pred, &incoming.value))
+            .collect::<Vec<_>>(),
+        vec![
+            (&"entry".to_string(), &Operand::Reg(initial)),
+            (&"body".to_string(), &Operand::Reg(next)),
+        ]
     );
 }
 

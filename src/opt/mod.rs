@@ -3,8 +3,10 @@ mod constprop;
 mod cse;
 mod dce;
 mod mem2reg;
+mod phi;
 mod pipeline;
 mod simplify;
+mod verify;
 
 pub use pipeline::optimize_program;
 

@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Address, Block, BlockState, DataflowAnalysis, Inst, InstPosition, LoadSource, Object, Operand,
-    Program, VirtualReg, analyze_dataflow,
+    Address, Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition,
+    LoadSource, Object, Operand, Program, VirtualReg, analyze_dataflow,
 };
 
 pub(super) fn eliminate_dead_code(program: &mut Program) -> bool {
@@ -38,6 +38,7 @@ pub(super) fn eliminate_dead_code(program: &mut Program) -> bool {
 struct RequiredState {
     regs: HashSet<VirtualReg>,
     objects: HashSet<Object>,
+    edge_regs: HashMap<String, HashSet<VirtualReg>>,
 }
 
 struct RequiredAnalysis {
@@ -48,12 +49,31 @@ impl DataflowAnalysis for RequiredAnalysis {
     type State = RequiredState;
     type Inst = bool;
 
+    fn successor_state(
+        &self,
+        function: &Function,
+        block: BlockPosition,
+        successor: BlockPosition,
+        blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
+    ) -> Self::State {
+        let mut state = blocks[&successor].input.clone();
+        let block_label = &function.blocks[block.0].label;
+        if let Some(edge_regs) = state.edge_regs.remove(block_label) {
+            state.regs.extend(edge_regs);
+        }
+        state.edge_regs.clear();
+        state
+    }
+
     fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
         successors
             .into_iter()
             .fold(RequiredState::default(), |mut merged, state| {
                 merged.regs.extend(state.regs);
                 merged.objects.extend(state.objects);
+                for (pred, regs) in state.edge_regs {
+                    merged.edge_regs.entry(pred).or_default().extend(regs);
+                }
                 merged
             })
     }
@@ -132,16 +152,32 @@ fn transfer_required_inst(
             state.objects.extend(function_objects.iter().cloned());
             true
         }
-        Inst::Phi { dst, .. }
-        | Inst::Move { dst, .. }
-        | Inst::AddrOf { dst, .. }
-        | Inst::Binary { dst, .. } => {
+        Inst::Phi { dst, incoming } => {
+            let required = state.regs.remove(dst);
+            if required {
+                for incoming in incoming {
+                    if let Operand::Reg(reg) = &incoming.value {
+                        state
+                            .edge_regs
+                            .entry(incoming.pred.clone())
+                            .or_default()
+                            .insert(*reg);
+                    }
+                }
+            }
+            required
+        }
+        Inst::AddrOf { dst, src } => {
+            let required = state.regs.remove(dst);
+            if required {
+                state.objects.insert(src.clone());
+            }
+            required
+        }
+        Inst::Move { dst, .. } | Inst::Binary { dst, .. } => {
             let required = state.regs.remove(dst);
             if required {
                 state.regs.extend(inst.uses());
-                if let Inst::AddrOf { src, .. } = inst {
-                    state.objects.insert(src.clone());
-                }
             }
             required
         }

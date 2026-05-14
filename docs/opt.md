@@ -25,9 +25,11 @@ src/opt/
 ├── dce.rs
 ├── mem2reg.rs
 ├── mod.rs
+├── phi.rs
 ├── pipeline.rs
 ├── simplify.rs
-└── tests.rs
+├── tests.rs
+└── verify.rs
 ```
 
 Responsibilities:
@@ -36,11 +38,13 @@ Responsibilities:
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
 4. `mem2reg.rs`: promotion of safe scalar source objects to SSA virtual registers
-5. `simplify.rs`: local instruction simplification
-6. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-7. `dce.rs`: dead code elimination over instruction lists
-8. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-9. `tests.rs`: optimizer behavior tests
+5. `phi.rs`: redundant `Phi` simplification and use replacement
+6. `simplify.rs`: local instruction simplification
+7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
+8. `dce.rs`: dead code elimination over instruction lists
+9. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+10. `verify.rs`: internal optimizer invariant checking
+11. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -48,14 +52,19 @@ Responsibilities:
 
 1. remove unreachable blocks
 2. remove empty blocks that only forward through an unconditional `Jump`
-3. promote safe scalar source objects to SSA virtual registers
-4. split conditional edges that feed `Phi` nodes
-5. constant propagation and folding
-6. local instruction simplification
-7. value-numbered common subexpression elimination
-8. dead code elimination
+3. simplify branches whose true and false successors are the same block
+4. promote safe scalar source objects to SSA virtual registers
+5. simplify redundant `Phi` nodes exposed by promotion or cleanup
+6. split conditional edges that feed `Phi` nodes
+7. constant propagation and folding
+8. simplify redundant `Phi` nodes exposed by constant propagation
+9. local instruction simplification
+10. value-numbered common subexpression elimination
+11. dead code elimination
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
+
+After the fixed point, `verify.rs` checks optimizer invariants before the program is returned. The verifier checks block-label uniqueness, terminator presence, CFG validity, single-definition SSA shape, `Phi` predecessor consistency, and the backend-facing constraint that no `Phi` incoming copy remains on a conditional branch edge.
 
 ## 4. Cleanup Passes
 
@@ -74,6 +83,8 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 
 The cleanup module also splits conditional edges that feed `Phi` nodes. A branch edge like `B -> C` becomes `B -> S -> C`, and `Phi` incoming predecessor labels are updated from `B` to `S`. This keeps backend phi copies on unconditional jump edges.
 
+Cleanup also normalizes branches whose true and false targets are the same block into a plain `Jump`. This runs after empty-block removal because forwarding-block rewrites can turn two distinct branch targets into the same target. Running this normalization before mem2reg keeps phi placement from seeing duplicate logical predecessor edges.
+
 ## 5. Constant Propagation
 
 Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist. Its `ConstState` is a direct map from tracked registers and word-sized scalar source objects to lattice values.
@@ -83,7 +94,6 @@ The per-instruction data-flow record is the instruction's input `ConstState`. Th
 1. replace virtual-register operands with immediate operands when the data-flow state proves a constant value
 2. replace instructions whose destination register is proven constant by the post-instruction state with `LoadSource::Imm`
 3. replace branches with immediate conditions by unconditional jumps to the selected successor
-4. replace branches whose true and false successors are the same block by unconditional jumps to that block
 
 The pass intentionally leaves memory addresses unchanged. A virtual register that holds an integer constant is not automatically a valid address base.
 
@@ -105,9 +115,19 @@ The pass uses data-flow analysis for the safety checks: definite assignment reje
 
 For each function with promotable objects, phi placement uses dominators and dominance frontiers. A dominance frontier marks merge blocks where values defined along different control-flow paths may meet. The pass inserts phi nodes only at frontier blocks where the object is live-in. After that, it walks the dominator tree to rename uses: stores update the current value for the object, loads are removed and replaced by that current value, and successor phi nodes receive incoming values.
 
-This pass does not remove entries from `Function::objects`; unused stack objects are skipped later by frame layout.
+This pass does not remove entries from `Function::objects`; unused stack objects are skipped later by frame layout. An optimized IR dump can therefore still list source objects that no instruction references.
 
-## 7. Local Instruction Simplification
+The current definite-assignment safety check is conservative around loops. A scalar object can remain in memory when the analysis cannot prove that every load is definitely preceded by a direct definition, even if a dominating store makes that true in the actual CFG.
+
+## 7. Phi Simplification
+
+`phi.rs` removes redundant `Phi` nodes after other passes expose simpler SSA structure.
+
+When all incoming values for a phi are the same virtual register, the phi is removed and all uses of its destination are replaced by that register. When all incoming values are the same immediate, the phi is rewritten to a plain immediate load so later constant propagation and DCE can fold and remove it without forcing an immediate into IR positions that require a virtual register, such as memory address bases.
+
+The pass runs before edge splitting so redundant phis do not create unnecessary split blocks, and again after constant propagation so same-constant phis can collapse in the same fixed-point iteration.
+
+## 8. Local Instruction Simplification
 
 Local instruction simplification owns single-instruction algebraic rewrites in `simplify.rs`. It does not perform CFG analysis, copy propagation, or global replacement. Instead, it rewrites an instruction into an equivalent simpler instruction and leaves any resulting copies for later value-numbered CSE and DCE.
 
@@ -117,6 +137,8 @@ Identity binary operations become `Move` instructions when one operand is a virt
 R2 = add R1, 0  ->  R2 = move R1
 R3 = sub R1, 0  ->  R3 = move R1
 R4 = mul R1, 1  ->  R4 = move R1
+R5 = and R1, R1 ->  R5 = move R1
+R6 = or R1, R1  ->  R6 = move R1
 ```
 
 Annihilating binary operations with immediate operands become immediate loads when the result is independent of the register operand. Examples include:
@@ -127,9 +149,18 @@ R3 = and R1, 0  ->  R3 = load 0
 R4 = or R1, -1  ->  R4 = load -1
 ```
 
+The pass also folds same-register comparisons and inverse pairs where the result is known without data-flow facts:
+
+```text
+R2 = sub R1, R1    ->  R2 = load 0
+R3 = xor R1, R1    ->  R3 = load 0
+R4 = eq R1, R1     ->  R4 = load 1
+R5 = not_eq R1, R1 ->  R5 = load 0
+```
+
 The IR is strict SSA, so simplification assumes the destination register is a fresh definition rather than an in-place update of one of the operands.
 
-## 8. Value-Numbered Common Subexpression Elimination
+## 9. Value-Numbered Common Subexpression Elimination
 
 Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state maps virtual registers to structural value keys and maps each available value key to the virtual register that already holds the value.
 
@@ -148,7 +179,7 @@ Commutative binary operations get a stable operand order after their operands ha
 
 When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
 
-## 9. Dead Code Elimination
+## 10. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
@@ -157,6 +188,29 @@ Dead code elimination owns its required-instruction analysis in `dce.rs`, and ru
 3. `Call`
 4. registers used by block terminators
 
-It then walks backward through virtual-register definitions and source-object memory dependencies. A direct `Load` from an `Object` marks that object as required only when the loaded register is required. A direct `Store` or `Zero` to an `Object` is kept only when that object's later value is required, and then kills the previous required value for that object. Calls conservatively make all source objects required, and required `AddrOf` instructions also mark their source object as required so stores are preserved around materialized addresses. `Phi` nodes are kept only when their result feeds a required instruction or terminator, and their incoming operands are marked only in that case.
+It then walks backward through virtual-register definitions and source-object memory dependencies. A direct `Load` from an `Object` marks that object as required only when the loaded register is required. A direct `Store` or `Zero` to an `Object` is kept only when that object's later value is required, and then kills the previous required value for that object. Calls conservatively make all source objects required, and required `AddrOf` instructions also mark their source object as required so stores are preserved around materialized addresses. `Phi` nodes are kept only when their result feeds a required instruction or terminator. Their incoming operands are edge-sensitive: an incoming value is marked required only along the predecessor edge that supplies that value, rather than being treated as live on every predecessor of the phi block.
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
+
+## 11. Current Gaps
+
+The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
+
+1. CFG cleanup removes unreachable and forwarding blocks, but it still does not do full jump threading, branch-to-branch simplification, or general linear block merging.
+2. Constant propagation is path-insensitive. It can fold branches after constants are proven, but it does not combine reachability and constants the way sparse conditional constant propagation would.
+3. Local simplification covers common identities but is not a complete algebraic simplifier.
+4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
+5. Mem2Reg only promotes safe word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its definite-assignment check can reject loop-carried cases that a dominator-based proof could promote.
+6. The backend still relies on later assembly peephole cleanup and register allocation does not coalesce moves, so some phi and copy traffic can survive until code generation.
+
+## 12. Roadmap
+
+The next optimization work should proceed in small, verifiable steps:
+
+1. Strengthen CFG cleanup with jump threading and linear block merging, while preserving the backend constraint that phi copies sit on unconditional jump edges.
+2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
+3. Split copy propagation out from value-numbered CSE so move and phi cleanup can be simpler and more predictable.
+4. Add alias-safe direct-object load forwarding and stronger dead-store elimination for non-escaping objects.
+5. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
+6. Add loop-aware optimizations after a loop-tree utility exists, starting with loop-invariant code motion.
+7. Improve register allocation with move coalescing and spill-cost heuristics, reducing the amount of backend phi-copy traffic that reaches assembly.
