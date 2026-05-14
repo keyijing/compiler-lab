@@ -59,6 +59,28 @@ fn lower_phi_short_circuit_value_to_riscv() {
 }
 
 #[test]
+fn lower_mem2reg_phi_on_conditional_edge_to_riscv() {
+    let asm = lower(
+        "int main() {
+            int i = 0, sum = 0;
+            while (i < 10) {
+                if (i == 5) {
+                    sum = sum + 1;
+                } else {
+                    sum = sum + i;
+                }
+                if (sum > 10) sum = sum - 1;
+                i = i + 1;
+            }
+            return sum;
+        }",
+    );
+
+    assert!(asm.contains("main_phi_edge.0"));
+    assert!(asm.contains("ret"));
+}
+
+#[test]
 fn lower_call_and_save_ra() {
     let asm = lower("int add1(int x) { return x + 1; } int main() { return add1(41); }");
 
@@ -119,8 +141,9 @@ fn lowered_ir_preserves_basic_blocks() {
 
 #[test]
 fn lowered_ir_tracks_objects_and_core_insts() {
-    let lowered =
-        lower_ir("int add1(int x) { return x + 1; } int main() { int y = 0; return add1(y); }");
+    let lowered = lower_ir(
+        "int add1(int x) { return x + 1; } int main() { int y[1]; y[0] = 0; return add1(y[0]); }",
+    );
 
     let main = lowered
         .functions
@@ -729,7 +752,7 @@ fn emitter_preserves_store_source_when_stack_offset_needs_scratch() {
     );
 
     assert!(!asm.contains("li t0, 0"));
-    assert!(asm.contains("li t1, 4000\n  add t0, sp, t1\n  sw zero, 0(t0)"));
+    assert!(asm.contains("li t0, 3996\n  add a0, a0, t0\n  sw zero, 0(a0)"));
     assert!(!asm.contains("li t0, 4000\n  add t1, sp, t0\n  sw zero, 0(t1)"));
 }
 

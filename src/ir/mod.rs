@@ -9,7 +9,8 @@ pub use core::{
     PhiIncoming, Program, Section, StoreDest, Terminator, VirtualReg,
 };
 pub use dataflow::{
-    BlockPosition, BlockState, DataflowAnalysis, FunctionState, InstPosition, analyze_dataflow,
+    BlockPosition, BlockState, ControlFlowGraph, DataflowAnalysis, FunctionState, InstPosition,
+    analyze_dataflow, build_cfg,
 };
 pub use error::IrError;
 pub use format::generate_ir_text;

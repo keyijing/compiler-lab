@@ -23,6 +23,7 @@ src/opt/
 ├── constprop.rs
 ├── cse.rs
 ├── dce.rs
+├── mem2reg.rs
 ├── mod.rs
 ├── pipeline.rs
 ├── simplify.rs
@@ -34,11 +35,12 @@ Responsibilities:
 1. `mod.rs`: module declarations and public optimization entry re-export
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
-4. `simplify.rs`: local instruction simplification
-5. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-6. `dce.rs`: dead code elimination over instruction lists
-7. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-8. `tests.rs`: optimizer behavior tests
+4. `mem2reg.rs`: promotion of safe scalar source objects to SSA virtual registers
+5. `simplify.rs`: local instruction simplification
+6. `cse.rs`: value-numbered common subexpression elimination for pure IR values
+7. `dce.rs`: dead code elimination over instruction lists
+8. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+9. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -46,10 +48,12 @@ Responsibilities:
 
 1. remove unreachable blocks
 2. remove empty blocks that only forward through an unconditional `Jump`
-3. constant propagation and folding
-4. local instruction simplification
-5. value-numbered common subexpression elimination
-6. dead code elimination
+3. promote safe scalar source objects to SSA virtual registers
+4. split conditional edges that feed `Phi` nodes
+5. constant propagation and folding
+6. local instruction simplification
+7. value-numbered common subexpression elimination
+8. dead code elimination
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -68,6 +72,8 @@ The pass rewrites predecessors of `B` to target `C` directly and removes `B`.
 
 The pass is conservative around `Phi` targets. If removing an empty block would place required phi copies on a conditional edge, or would create duplicate phi predecessors, the block is kept. This matches the backend's current expectation that phi copies are emitted on predecessor `Jump` edges.
 
+The cleanup module also splits conditional edges that feed `Phi` nodes. A branch edge like `B -> C` becomes `B -> S -> C`, and `Phi` incoming predecessor labels are updated from `B` to `S`. This keeps backend phi copies on unconditional jump edges.
+
 ## 5. Constant Propagation
 
 Constant propagation owns its constant lattice and transfer rules in `constprop.rs`, and runs them through the shared `ir::analyze_dataflow` worklist. Its `ConstState` is a direct map from tracked registers and word-sized scalar source objects to lattice values.
@@ -85,7 +91,23 @@ Direct stores to word-sized scalar `Object` addresses update the tracked object 
 
 Branch simplification can expose unreachable blocks. Because the pipeline runs to a fixed point, later cleanup iterations remove those blocks and prune unreachable `Phi` incoming entries.
 
-## 6. Local Instruction Simplification
+## 6. Mem2Reg
+
+`mem2reg.rs` promotes simple local `Object` storage into SSA virtual registers. It is conservative: an object is promotable only when it is word-sized, its address is never materialized with `AddrOf`, it is written only by direct `Store` or 4-byte `Zero`, and every direct load is definitely reached by a prior direct write.
+
+The internal `Promotion` record describes one object selected for promotion:
+
+1. `object`: the source object being replaced by SSA values
+2. `def_blocks`: blocks that directly define the object
+3. `live_in`: blocks that need the object's value before any local definition
+
+The pass uses data-flow analysis for the safety checks: definite assignment rejects possible uninitialized loads, and object liveness prunes unnecessary phi insertion.
+
+For each function with promotable objects, phi placement uses dominators and dominance frontiers. A dominance frontier marks merge blocks where values defined along different control-flow paths may meet. The pass inserts phi nodes only at frontier blocks where the object is live-in. After that, it walks the dominator tree to rename uses: stores update the current value for the object, loads are removed and replaced by that current value, and successor phi nodes receive incoming values.
+
+This pass does not remove entries from `Function::objects`; unused stack objects are skipped later by frame layout.
+
+## 7. Local Instruction Simplification
 
 Local instruction simplification owns single-instruction algebraic rewrites in `simplify.rs`. It does not perform CFG analysis, copy propagation, or global replacement. Instead, it rewrites an instruction into an equivalent simpler instruction and leaves any resulting copies for later value-numbered CSE and DCE.
 
@@ -107,7 +129,7 @@ R4 = or R1, -1  ->  R4 = load -1
 
 The IR is strict SSA, so simplification assumes the destination register is a fresh definition rather than an in-place update of one of the operands.
 
-## 7. Value-Numbered Common Subexpression Elimination
+## 8. Value-Numbered Common Subexpression Elimination
 
 Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state maps virtual registers to structural value keys and maps each available value key to the virtual register that already holds the value.
 
@@ -126,7 +148,7 @@ Commutative binary operations get a stable operand order after their operands ha
 
 When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
 
-## 8. Dead Code Elimination
+## 9. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 

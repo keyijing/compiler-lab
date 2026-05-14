@@ -69,8 +69,7 @@ pub fn analyze_dataflow<A: DataflowAnalysis>(
     function: &Function,
     analysis: A,
 ) -> Result<FunctionState<A::State, A::Inst>, IrError> {
-    let labels = function.block_labels();
-    let cfg = build_cfg(function, &labels)?;
+    let cfg = build_cfg(function)?;
     let mut blocks = block_positions(function)
         .map(|position| (position, BlockState::default()))
         .collect::<HashMap<_, _>>();
@@ -123,12 +122,13 @@ pub fn analyze_dataflow<A: DataflowAnalysis>(
 }
 
 #[derive(Clone, Debug)]
-struct Cfg {
-    predecessors: HashMap<BlockPosition, Vec<BlockPosition>>,
-    successors: HashMap<BlockPosition, Vec<BlockPosition>>,
+pub struct ControlFlowGraph {
+    pub predecessors: HashMap<BlockPosition, Vec<BlockPosition>>,
+    pub successors: HashMap<BlockPosition, Vec<BlockPosition>>,
 }
 
-fn build_cfg(function: &Function, labels: &HashMap<&str, usize>) -> Result<Cfg, IrError> {
+pub fn build_cfg(function: &Function) -> Result<ControlFlowGraph, IrError> {
+    let labels = function.block_labels();
     let mut predecessors = HashMap::new();
     let mut successors = HashMap::new();
     for position in block_positions(function) {
@@ -157,7 +157,7 @@ fn build_cfg(function: &Function, labels: &HashMap<&str, usize>) -> Result<Cfg, 
         }
     }
 
-    Ok(Cfg {
+    Ok(ControlFlowGraph {
         predecessors,
         successors,
     })
