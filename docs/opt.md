@@ -103,21 +103,15 @@ Branch simplification can expose unreachable blocks. Because the pipeline runs t
 
 ## 6. Mem2Reg
 
-`mem2reg.rs` promotes simple local `Object` storage into SSA virtual registers. It is conservative: an object is promotable only when it is word-sized, its address is never materialized with `AddrOf`, it is written only by direct `Store` or 4-byte `Zero`, and every direct load is definitely reached by a prior direct write.
+`mem2reg.rs` promotes word-sized local `Object` storage into SSA virtual registers when the object's address is never materialized with `AddrOf`. The pass only runs on objects that still have direct object loads, stores, or zeros; objects with partial-width `Zero` operations are left in memory.
 
-The internal `Promotion` record describes one object selected for promotion:
+Each promotable `Object` is analyzed independently with the shared data-flow framework. The analysis computes that object's value at each block entry, block exit, and instruction input. Direct stores update the current promoted value to the stored operand, 4-byte zeros update it to immediate zero, and direct loads are rewritten to a move or immediate load from the current value.
 
-1. `object`: the source object being replaced by SSA values
-2. `def_blocks`: blocks that directly define the object
-3. `live_in`: blocks that need the object's value before any local definition
+At multi-predecessor block entries, the data-flow merge uses a preallocated `Phi` destination for that object as the block's incoming value. The rewrite step inserts those `Phi` nodes with one incoming value for each CFG predecessor; redundant phis are left for the phi simplification pass. Entry values are initialized with a synthetic zero register, giving possible uninitialized scalar loads a deterministic value while still removing the stack object.
 
-The pass uses data-flow analysis for the safety checks: definite assignment rejects possible uninitialized loads, and object liveness prunes unnecessary phi insertion.
-
-For each function with promotable objects, phi placement uses dominators and dominance frontiers. A dominance frontier marks merge blocks where values defined along different control-flow paths may meet. The pass inserts phi nodes only at frontier blocks where the object is live-in. After that, it walks the dominator tree to rename uses: stores update the current value for the object, loads are removed and replaced by that current value, and successor phi nodes receive incoming values.
+Because phi placement is data-flow based rather than dominance-frontier/liveness pruned, mem2reg can create phi nodes at multi-predecessor blocks where a pruned SSA construction would not. Later phi simplification, DCE, and fixed-point cleanup remove many of them, but some extra phi/copy traffic can survive when the merged value is still live and the backend cannot coalesce the resulting moves.
 
 This pass does not remove entries from `Function::objects`; unused stack objects are skipped later by frame layout. An optimized IR dump can therefore still list source objects that no instruction references.
-
-The current definite-assignment safety check is conservative around loops. A scalar object can remain in memory when the analysis cannot prove that every load is definitely preceded by a direct definition, even if a dominating store makes that true in the actual CFG.
 
 ## 7. Phi Simplification
 
@@ -200,7 +194,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 2. Constant propagation is path-insensitive. It can fold branches after constants are proven, but it does not combine reachability and constants the way sparse conditional constant propagation would.
 3. Local simplification covers common identities but is not a complete algebraic simplifier.
 4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
-5. Mem2Reg only promotes safe word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its definite-assignment check can reject loop-carried cases that a dominator-based proof could promote.
+5. Mem2Reg only promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction.
 6. The backend still relies on later assembly peephole cleanup and register allocation does not coalesce moves, so some phi and copy traffic can survive until code generation.
 
 ## 12. Roadmap

@@ -1088,7 +1088,7 @@ fn promotes_zeroed_object_to_constant() {
 }
 
 #[test]
-fn keeps_object_with_maybe_uninitialized_load() {
+fn promotes_object_with_maybe_uninitialized_load() {
     let x = object(1, "x");
     let cond = VirtualReg(1);
     let value = VirtualReg(2);
@@ -1136,13 +1136,28 @@ fn keeps_object_with_maybe_uninitialized_load() {
         .find(|block| block.label == "merge")
         .unwrap();
 
-    assert_eq!(program.functions[0].objects.len(), 1);
+    assert!(!program.functions[0].blocks.iter().any(|block| {
+        block.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                Inst::Load {
+                    src: LoadSource::Address(Address::Object(_)),
+                    ..
+                } | Inst::Store {
+                    dst: Address::Object(_),
+                    ..
+                } | Inst::Zero {
+                    dst: Address::Object(_),
+                    ..
+                }
+            )
+        })
+    }));
     assert!(matches!(
-        merge.insts.as_slice(),
-        [Inst::Load {
-            src: LoadSource::Address(Address::Object(_)),
-            ..
-        }]
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(_) | Operand::Imm(_))
+        })
     ));
 }
 
