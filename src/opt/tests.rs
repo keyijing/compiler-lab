@@ -2033,6 +2033,163 @@ fn eliminates_common_label_load_expression() {
 }
 
 #[test]
+fn eliminates_common_pure_call_expression() {
+    let param = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let pure_function = Function {
+        label: "pure".into(),
+        params: vec![param],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "pure_entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(param)),
+            }),
+        }],
+    };
+    let main_function = Function {
+        label: "main".into(),
+        params: vec![param],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Call {
+                    dst: Some(first),
+                    callee: "pure".into(),
+                    args: vec![Operand::Reg(param)],
+                },
+                Inst::Call {
+                    dst: Some(second),
+                    callee: "pure".into(),
+                    args: vec![Operand::Reg(param)],
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(second)),
+            }),
+        }],
+    };
+    let mut program = program_with_functions(vec![pure_function, main_function]);
+
+    assert!(super::cse::eliminate_common_expressions(&mut program));
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+
+    assert!(matches!(
+        main.blocks[0].insts.as_slice(),
+        [Inst::Call { dst: Some(dst), callee, args }]
+            if *dst == first && callee == "pure" && args.as_slice() == [Operand::Reg(param)]
+    ));
+    assert_eq!(
+        main.blocks[0].terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn keeps_common_impure_call_expression() {
+    let param = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Call {
+                dst: Some(first),
+                callee: "observe".into(),
+                args: vec![Operand::Reg(param)],
+            },
+            Inst::Call {
+                dst: Some(second),
+                callee: "observe".into(),
+                args: vec![Operand::Reg(param)],
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.push(param);
+
+    assert!(!super::cse::eliminate_common_expressions(&mut program));
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Call { dst: Some(first_dst), callee: first_callee, .. },
+            Inst::Call { dst: Some(second_dst), callee: second_callee, .. },
+        ] if *first_dst == first
+            && *second_dst == second
+            && first_callee == "observe"
+            && second_callee == "observe"
+    ));
+}
+
+#[test]
+fn keeps_pure_call_expression_with_different_args() {
+    let pure_param = VirtualReg(1);
+    let first_arg = VirtualReg(2);
+    let second_arg = VirtualReg(3);
+    let first = VirtualReg(4);
+    let second = VirtualReg(5);
+    let pure_function = Function {
+        label: "pure".into(),
+        params: vec![pure_param],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "pure_entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(pure_param)),
+            }),
+        }],
+    };
+    let main_function = Function {
+        label: "main".into(),
+        params: vec![first_arg, second_arg],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Call {
+                    dst: Some(first),
+                    callee: "pure".into(),
+                    args: vec![Operand::Reg(first_arg)],
+                },
+                Inst::Call {
+                    dst: Some(second),
+                    callee: "pure".into(),
+                    args: vec![Operand::Reg(second_arg)],
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(second)),
+            }),
+        }],
+    };
+    let mut program = program_with_functions(vec![pure_function, main_function]);
+
+    assert!(!super::cse::eliminate_common_expressions(&mut program));
+    assert!(matches!(
+        program.functions[1].blocks[0].insts.as_slice(),
+        [
+            Inst::Call { dst: Some(first_dst), args: first_args, .. },
+            Inst::Call { dst: Some(second_dst), args: second_args, .. },
+        ] if *first_dst == first
+            && *second_dst == second
+            && first_args.as_slice() == [Operand::Reg(first_arg)]
+            && second_args.as_slice() == [Operand::Reg(second_arg)]
+    ));
+}
+
+#[test]
 fn eliminates_value_numbered_expression_in_one_cse_pass() {
     let lhs = VirtualReg(1);
     let rhs = VirtualReg(2);

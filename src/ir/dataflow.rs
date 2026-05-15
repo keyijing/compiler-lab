@@ -25,12 +25,12 @@ pub trait DataflowAnalysis {
     type State: Clone + Default + PartialEq + Eq;
     type Inst: Clone + Default;
 
-    fn entry_state(&self, _function: &Function) -> Self::State {
+    fn entry_state(&mut self, _function: &Function) -> Self::State {
         Self::State::default()
     }
 
     fn predecessor_state(
-        &self,
+        &mut self,
         _function: &Function,
         _block: BlockPosition,
         predecessor: BlockPosition,
@@ -40,7 +40,7 @@ pub trait DataflowAnalysis {
     }
 
     fn successor_state(
-        &self,
+        &mut self,
         _function: &Function,
         _block: BlockPosition,
         successor: BlockPosition,
@@ -49,16 +49,20 @@ pub trait DataflowAnalysis {
         blocks[&successor].input.clone()
     }
 
-    fn merge_predecessors(&self, _block: &Block, _predecessors: Vec<Self::State>) -> Self::State {
+    fn merge_predecessors(
+        &mut self,
+        _block: &Block,
+        _predecessors: Vec<Self::State>,
+    ) -> Self::State {
         Self::State::default()
     }
 
-    fn merge_successors(&self, _block: &Block, _successors: Vec<Self::State>) -> Self::State {
+    fn merge_successors(&mut self, _block: &Block, _successors: Vec<Self::State>) -> Self::State {
         Self::State::default()
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         input: Self::State,
         output: Self::State,
@@ -67,7 +71,7 @@ pub trait DataflowAnalysis {
 
 pub fn analyze_dataflow<A: DataflowAnalysis>(
     function: &Function,
-    analysis: A,
+    analysis: &mut A,
 ) -> Result<FunctionState<A::State, A::Inst>, IrError> {
     let cfg = build_cfg(function)?;
     let mut blocks = block_positions(function)
@@ -79,17 +83,23 @@ pub fn analyze_dataflow<A: DataflowAnalysis>(
 
     while let Some(position) = pending.pop_front() {
         queued.remove(&position);
-        let predecessors = cfg.predecessors[&position]
-            .iter()
-            .map(|predecessor| {
-                analysis.predecessor_state(function, position, *predecessor, &blocks)
-            })
-            .chain((position.0 == 0).then(|| analysis.entry_state(function)))
-            .collect::<Vec<_>>();
-        let successors = cfg.successors[&position]
-            .iter()
-            .map(|successor| analysis.successor_state(function, position, *successor, &blocks))
-            .collect::<Vec<_>>();
+        let mut predecessors = Vec::new();
+        for predecessor in &cfg.predecessors[&position] {
+            predecessors.push(analysis.predecessor_state(
+                function,
+                position,
+                *predecessor,
+                &blocks,
+            ));
+        }
+        if position.0 == 0 {
+            predecessors.push(analysis.entry_state(function));
+        }
+
+        let mut successors = Vec::new();
+        for successor in &cfg.successors[&position] {
+            successors.push(analysis.successor_state(function, position, *successor, &blocks));
+        }
         let block = &function.blocks[position.0];
         let input = analysis.merge_predecessors(block, predecessors);
         let output = analysis.merge_successors(block, successors);

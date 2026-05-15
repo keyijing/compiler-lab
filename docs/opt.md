@@ -171,7 +171,7 @@ The IR is strict SSA, so simplification assumes the destination register is a fr
 
 ## 9. Value-Numbered Common Subexpression Elimination
 
-Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state maps virtual registers to structural value keys and maps each available value key to the virtual register that already holds the value.
+Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis keeps a per-function value interner in the mutable analysis strategy. Structural `ValueKey` entries are stored once in that interner and assigned dense `usize` value ids. The data-flow state maps virtual registers to value ids and maps each available value id to the virtual register that already holds the value. Nested expressions such as binary operations and pure calls store child value ids rather than recursively embedding whole value trees, so equality checks stay shallow.
 
 The pass currently tracks:
 
@@ -181,12 +181,13 @@ The pass currently tracks:
 4. global label address values from `LoadSource::Label`
 5. `AddrOf(Object)` values
 6. `Binary` expressions over value-numbered operands
+7. calls to functions proven pure by `Program::pure_functions()`, keyed by callee and value-numbered arguments
 
-Commutative binary operations get a stable operand order after their operands have been converted to value keys. This lets equivalent operations such as `a + b` and `b + a` share a value even when earlier rewrites made `a` and `b` available through different virtual-register names. Non-commutative operations such as subtraction keep their original operand order.
+Commutative binary operations get a stable operand order after their operands have been converted to value ids. This lets equivalent operations such as `a + b` and `b + a` share a value even when earlier rewrites made `a` and `b` available through different virtual-register names. Non-commutative operations such as subtraction keep their original operand order.
 
 `Phi` nodes are handled on predecessor edges before successor states are merged. If incoming edge values agree on the same value key, the phi destination can share that value; if a phi is already present as the common leader for a merge value, later equivalent expressions can reuse it. The pass still does not insert new `Phi` nodes, so expressions computed separately in different branches are not reused after a merge unless an existing phi materializes the merged value.
 
-When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
+When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and impure calls do not need alias-based kills in this pass. Pure calls are eligible only when they have a destination register and the callee is in the conservative pure-function set, so calls with side effects keep their original instruction and value identity.
 
 ## 10. Loop-Invariant Code Motion
 

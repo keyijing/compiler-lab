@@ -103,7 +103,7 @@ These helpers are enough to build liveness, reaching definitions, available expr
 
 `Phi` is different from ordinary instructions in data-flow analysis and register allocation. Its destination is defined at the start of the block that contains the `Phi`, but each incoming value is conceptually used on the control-flow edge from its `pred` block into the phi block. Analyses such as liveness should account for those uses on predecessor edges instead of treating them as ordinary uses at the top of the phi block.
 
-`ir::analyze_dataflow` is the public data-flow worklist entry. Passes plug in a `DataflowAnalysis` strategy so they can share CFG traversal and convergence without sharing analysis-specific state. The worklist engine:
+`ir::analyze_dataflow` is the public data-flow worklist entry. Passes plug in a mutable `DataflowAnalysis` strategy so they can share CFG traversal and convergence while still keeping analysis-specific helper state, such as interned value-number tables, inside the strategy. The worklist engine:
 
 1. build predecessor and successor lists from `Block::successor_labels()`
 2. for each queued block, asks the analysis strategy to prepare predecessor and successor edge states
@@ -111,7 +111,7 @@ These helpers are enough to build liveness, reaching definitions, available expr
 4. records the new block and instruction results
 5. requeues predecessor and successor blocks when a block boundary result changes
 
-Analysis ownership now lives with the user of the result. Constant propagation owns its constant lattice and forward transfer in `opt/constprop.rs`; value-numbered common subexpression elimination owns pure-value tracking in `opt/cse.rs`; dead code elimination owns required-instruction marking in `opt/dce.rs`; register allocation owns liveness in `backend/regalloc.rs`. `dataflow.rs` only exposes the common `BlockState`, `FunctionState`, `DataflowAnalysis`, `BlockPosition`, `InstPosition`, and `analyze_dataflow` pieces.
+Analysis ownership now lives with the user of the result. Constant propagation owns its constant lattice and forward transfer in `opt/constprop.rs`; value-numbered common subexpression elimination owns pure-value tracking and value interning in `opt/cse.rs`; dead code elimination owns required-instruction marking in `opt/dce.rs`; register allocation owns liveness in `backend/regalloc.rs`. `dataflow.rs` only exposes the common `BlockState`, `FunctionState`, `DataflowAnalysis`, `BlockPosition`, `InstPosition`, and `analyze_dataflow` pieces.
 
 Block-level analysis is keyed by `BlockPosition(block)`, where `block` is the index in `Function::blocks`, and records one analysis-specific state at both the block input and output boundaries. Instruction-level analysis is keyed by `InstPosition(block, inst)`, where `inst` is the index in that block's instruction list. Each position maps to the instruction result type chosen by the analysis strategy.
 

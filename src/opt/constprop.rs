@@ -9,7 +9,8 @@ use crate::ir::{
 pub(super) fn propagate_constants(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
-        let dataflow = analyze_dataflow(function, ConstAnalysis)
+        let mut analysis = ConstAnalysis;
+        let dataflow = analyze_dataflow(function, &mut analysis)
             .expect("constant propagation requires a valid CFG");
         changed |= propagate_function_constants(function, &dataflow);
     }
@@ -39,7 +40,7 @@ impl DataflowAnalysis for ConstAnalysis {
     type State = ConstState;
     type Inst = ConstState;
 
-    fn entry_state(&self, function: &Function) -> Self::State {
+    fn entry_state(&mut self, function: &Function) -> Self::State {
         let mut constants = ConstState::default();
         for param in &function.params {
             constants.insert(ConstKey::Reg(*param), ConstValue::NonConst);
@@ -51,7 +52,7 @@ impl DataflowAnalysis for ConstAnalysis {
     }
 
     fn predecessor_state(
-        &self,
+        &mut self,
         function: &Function,
         block: BlockPosition,
         predecessor: BlockPosition,
@@ -75,7 +76,11 @@ impl DataflowAnalysis for ConstAnalysis {
         state
     }
 
-    fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+    fn merge_predecessors(
+        &mut self,
+        _block: &Block,
+        predecessors: Vec<Self::State>,
+    ) -> Self::State {
         predecessors
             .into_iter()
             .reduce(|lhs, rhs| merge_const_states(&lhs, &rhs))
@@ -83,7 +88,7 @@ impl DataflowAnalysis for ConstAnalysis {
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         input: Self::State,
         _output: Self::State,

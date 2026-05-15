@@ -167,7 +167,8 @@ struct LivenessAfter {
 struct LivenessAnalysis;
 
 fn analyze_liveness(function: &Function) -> Result<LivenessAfter, BackendError> {
-    analyze_dataflow(function, LivenessAnalysis)
+    let mut analysis = LivenessAnalysis;
+    analyze_dataflow(function, &mut analysis)
         .map(|dataflow| {
             let entry = dataflow
                 .blocks
@@ -187,7 +188,7 @@ impl DataflowAnalysis for LivenessAnalysis {
     type Inst = LiveRegs;
 
     fn successor_state(
-        &self,
+        &mut self,
         function: &Function,
         block: BlockPosition,
         successor: BlockPosition,
@@ -206,7 +207,7 @@ impl DataflowAnalysis for LivenessAnalysis {
         state
     }
 
-    fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
+    fn merge_successors(&mut self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
         successors
             .into_iter()
             .fold(HashSet::new(), |mut merged, state| {
@@ -216,7 +217,7 @@ impl DataflowAnalysis for LivenessAnalysis {
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         _input: Self::State,
         output: Self::State,

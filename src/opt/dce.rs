@@ -8,13 +8,11 @@ use crate::ir::{
 pub(super) fn eliminate_dead_code(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
-        let dataflow = analyze_dataflow(
-            function,
-            RequiredAnalysis {
-                objects: function.objects.iter().cloned().collect(),
-            },
-        )
-        .expect("dead code elimination requires a valid CFG");
+        let mut analysis = RequiredAnalysis {
+            objects: function.objects.iter().cloned().collect(),
+        };
+        let dataflow = analyze_dataflow(function, &mut analysis)
+            .expect("dead code elimination requires a valid CFG");
         let required = dataflow
             .insts
             .iter()
@@ -50,7 +48,7 @@ impl DataflowAnalysis for RequiredAnalysis {
     type Inst = bool;
 
     fn successor_state(
-        &self,
+        &mut self,
         function: &Function,
         block: BlockPosition,
         successor: BlockPosition,
@@ -65,7 +63,7 @@ impl DataflowAnalysis for RequiredAnalysis {
         state
     }
 
-    fn merge_successors(&self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
+    fn merge_successors(&mut self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
         successors
             .into_iter()
             .fold(RequiredState::default(), |mut merged, state| {
@@ -79,7 +77,7 @@ impl DataflowAnalysis for RequiredAnalysis {
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         _input: Self::State,
         output: Self::State,

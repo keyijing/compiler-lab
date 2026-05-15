@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
     Address, BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst,
@@ -6,9 +6,14 @@ use crate::ir::{
 };
 
 pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
+    let pure_functions = program.pure_functions();
     let mut changed = false;
     for function in &mut program.functions {
-        let dataflow = analyze_dataflow(function, CseAnalysis)
+        let mut analysis = CseAnalysis {
+            pure_functions: &pure_functions,
+            values: ValueInterner::default(),
+        };
+        let dataflow = analyze_dataflow(function, &mut analysis)
             .expect("common subexpression elimination requires a valid CFG");
         let mut replacements = HashMap::new();
 
@@ -21,11 +26,12 @@ pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
                     .insts
                     .get(&InstPosition(block_index, inst_index))
                     .and_then(|state| {
-                        replacement_value(&inst, state).and_then(|(dst, value)| {
-                            let leader =
-                                canonical_reg(*state.value_leaders.get(&value)?, &replacements);
-                            (leader != dst).then_some((dst, leader))
-                        })
+                        replacement_value(&inst, state, &pure_functions, &mut analysis.values)
+                            .and_then(|(dst, value)| {
+                                let leader =
+                                    canonical_reg(*state.value_leaders.get(&value)?, &replacements);
+                                (leader != dst).then_some((dst, leader))
+                            })
                     });
 
                 if let Some((dst, leader)) = replacement {
@@ -61,33 +67,62 @@ enum ValueKey {
     AddrOf(Object),
     Binary {
         op: BinaryOp,
-        lhs: Box<ValueKey>,
-        rhs: Box<ValueKey>,
+        lhs: ValueId,
+        rhs: ValueId,
     },
+    Call {
+        callee: String,
+        args: Vec<ValueId>,
+    },
+}
+
+type ValueId = usize;
+
+#[derive(Clone, Debug, Default)]
+struct ValueInterner {
+    values: Vec<ValueKey>,
+    ids: HashMap<ValueKey, ValueId>,
+}
+
+impl ValueInterner {
+    fn intern(&mut self, value: ValueKey) -> ValueId {
+        if let Some(id) = self.ids.get(&value) {
+            return *id;
+        }
+
+        let id = self.values.len();
+        self.values.push(value.clone());
+        self.ids.insert(value, id);
+        id
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CseState {
-    reg_values: HashMap<VirtualReg, ValueKey>,
-    value_leaders: HashMap<ValueKey, VirtualReg>,
+    reg_values: HashMap<VirtualReg, ValueId>,
+    value_leaders: HashMap<ValueId, VirtualReg>,
 }
 
-struct CseAnalysis;
+struct CseAnalysis<'a> {
+    pure_functions: &'a HashSet<String>,
+    values: ValueInterner,
+}
 
-impl DataflowAnalysis for CseAnalysis {
+impl DataflowAnalysis for CseAnalysis<'_> {
     type State = CseState;
     type Inst = CseState;
 
-    fn entry_state(&self, function: &Function) -> Self::State {
+    fn entry_state(&mut self, function: &Function) -> Self::State {
         let mut state = CseState::default();
         for param in &function.params {
-            define_reg_value(&mut state, *param, ValueKey::Reg(*param));
+            let value = self.values.intern(ValueKey::Reg(*param));
+            define_reg_value(&mut state, *param, value);
         }
         state
     }
 
     fn predecessor_state(
-        &self,
+        &mut self,
         function: &Function,
         block: BlockPosition,
         predecessor: BlockPosition,
@@ -103,23 +138,27 @@ impl DataflowAnalysis for CseAnalysis {
             };
             let value = incoming
                 .get(predecessor_label)
-                .map(|value| operand_value(value, predecessor_output))
-                .unwrap_or(ValueKey::Reg(*dst));
+                .map(|value| operand_value(value, predecessor_output, &mut self.values))
+                .unwrap_or_else(|| self.values.intern(ValueKey::Reg(*dst)));
             state.reg_values.insert(*dst, value);
         }
 
         state
     }
 
-    fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+    fn merge_predecessors(
+        &mut self,
+        _block: &Block,
+        predecessors: Vec<Self::State>,
+    ) -> Self::State {
         predecessors
             .into_iter()
-            .reduce(|lhs, rhs| merge_cse_states(&lhs, &rhs))
+            .reduce(|lhs, rhs| merge_cse_states(&lhs, &rhs, &mut self.values))
             .unwrap_or_default()
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         input: Self::State,
         _output: Self::State,
@@ -129,7 +168,7 @@ impl DataflowAnalysis for CseAnalysis {
 
         for inst in &block.insts {
             insts.push(available.clone());
-            transfer_cse_inst(inst, &mut available);
+            transfer_cse_inst(inst, &mut available, self.pure_functions, &mut self.values);
         }
 
         (
@@ -142,7 +181,7 @@ impl DataflowAnalysis for CseAnalysis {
     }
 }
 
-fn merge_cse_states(lhs: &CseState, rhs: &CseState) -> CseState {
+fn merge_cse_states(lhs: &CseState, rhs: &CseState, values: &mut ValueInterner) -> CseState {
     let regs = lhs
         .reg_values
         .keys()
@@ -153,8 +192,8 @@ fn merge_cse_states(lhs: &CseState, rhs: &CseState) -> CseState {
     let reg_values = regs
         .into_iter()
         .filter_map(|reg| {
-            let lhs_value = reg_value(lhs, reg);
-            let rhs_value = reg_value(rhs, reg);
+            let lhs_value = reg_value(lhs, reg, values);
+            let rhs_value = reg_value(rhs, reg, values);
             (lhs_value == rhs_value).then_some((reg, lhs_value))
         })
         .collect();
@@ -166,7 +205,7 @@ fn merge_cse_states(lhs: &CseState, rhs: &CseState) -> CseState {
             rhs.value_leaders
                 .get(value)
                 .filter(|rhs_reg| *rhs_reg == lhs_reg)
-                .map(|_| (value.clone(), *lhs_reg))
+                .map(|_| (*value, *lhs_reg))
         })
         .collect();
 
@@ -176,98 +215,147 @@ fn merge_cse_states(lhs: &CseState, rhs: &CseState) -> CseState {
     }
 }
 
-fn transfer_cse_inst(inst: &Inst, state: &mut CseState) {
-    if let Some((dst, value)) = inst_value(inst, state) {
+fn transfer_cse_inst(
+    inst: &Inst,
+    state: &mut CseState,
+    pure_functions: &HashSet<String>,
+    values: &mut ValueInterner,
+) {
+    if let Some((dst, value)) = inst_value(inst, state, pure_functions, values) {
         define_reg_value(state, dst, value);
     }
 }
 
 impl ValueKey {
-    fn binary(op: BinaryOp, lhs: ValueKey, rhs: ValueKey) -> Self {
+    fn binary(op: BinaryOp, lhs: ValueId, rhs: ValueId) -> Self {
         let (lhs, rhs) = normalize_value_operands(op, lhs, rhs);
-        Self::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
+        Self::Binary { op, lhs, rhs }
+    }
+
+    fn call(
+        callee: String,
+        args: &[Operand],
+        state: &CseState,
+        values: &mut ValueInterner,
+    ) -> Self {
+        Self::Call {
+            callee,
+            args: args
+                .iter()
+                .map(|arg| operand_value(arg, state, values))
+                .collect(),
         }
     }
 }
 
-fn inst_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, ValueKey)> {
+fn inst_value(
+    inst: &Inst,
+    state: &CseState,
+    pure_functions: &HashSet<String>,
+    values: &mut ValueInterner,
+) -> Option<(VirtualReg, ValueId)> {
     match inst {
-        Inst::Phi { dst, .. } => Some((*dst, reg_value(state, *dst))),
-        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src))),
+        Inst::Phi { dst, .. } => Some((*dst, reg_value(state, *dst, values))),
+        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src, values))),
         Inst::Load {
             dst,
             src: LoadSource::Imm(value),
-        } => Some((*dst, ValueKey::Imm(*value))),
+        } => Some((*dst, values.intern(ValueKey::Imm(*value)))),
         Inst::Load {
             dst,
             src: LoadSource::Label(label),
-        } => Some((*dst, ValueKey::Label(label.clone()))),
-        Inst::Load { dst, .. } | Inst::Call { dst: Some(dst), .. } => {
-            Some((*dst, ValueKey::Reg(*dst)))
+        } => Some((*dst, values.intern(ValueKey::Label(label.clone())))),
+        Inst::Load { dst, .. } => Some((*dst, values.intern(ValueKey::Reg(*dst)))),
+        Inst::Call {
+            dst: Some(dst),
+            callee,
+            args,
+        } if pure_functions.contains(callee) => {
+            let value = ValueKey::call(callee.clone(), args, state, values);
+            Some((*dst, values.intern(value)))
         }
-        Inst::AddrOf { dst, src } => Some((*dst, ValueKey::AddrOf(src.clone()))),
-        Inst::Binary { op, dst, lhs, rhs } => Some((
-            *dst,
-            ValueKey::binary(*op, operand_value(lhs, state), operand_value(rhs, state)),
-        )),
+        Inst::Call { dst: Some(dst), .. } => Some((*dst, values.intern(ValueKey::Reg(*dst)))),
+        Inst::AddrOf { dst, src } => Some((*dst, values.intern(ValueKey::AddrOf(src.clone())))),
+        Inst::Binary { op, dst, lhs, rhs } => {
+            let value = ValueKey::binary(
+                *op,
+                operand_value(lhs, state, values),
+                operand_value(rhs, state, values),
+            );
+            Some((*dst, values.intern(value)))
+        }
         Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { dst: None, .. } => None,
     }
 }
 
-fn replacement_value(inst: &Inst, state: &CseState) -> Option<(VirtualReg, ValueKey)> {
+fn replacement_value(
+    inst: &Inst,
+    state: &CseState,
+    pure_functions: &HashSet<String>,
+    values: &mut ValueInterner,
+) -> Option<(VirtualReg, ValueId)> {
     match inst {
         Inst::Phi { dst, .. } => state
             .reg_values
             .get(dst)
-            .cloned()
+            .copied()
             .map(|value| (*dst, value)),
-        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src))),
+        Inst::Move { dst, src } => Some((*dst, reg_value(state, *src, values))),
         Inst::Load {
             dst,
             src: LoadSource::Imm(value),
-        } => Some((*dst, ValueKey::Imm(*value))),
+        } => Some((*dst, values.intern(ValueKey::Imm(*value)))),
         Inst::Load {
             dst,
             src: LoadSource::Label(label),
-        } => Some((*dst, ValueKey::Label(label.clone()))),
-        Inst::AddrOf { dst, src } => Some((*dst, ValueKey::AddrOf(src.clone()))),
-        Inst::Binary { op, dst, lhs, rhs } => Some((
-            *dst,
-            ValueKey::binary(*op, operand_value(lhs, state), operand_value(rhs, state)),
-        )),
+        } => Some((*dst, values.intern(ValueKey::Label(label.clone())))),
+        Inst::AddrOf { dst, src } => Some((*dst, values.intern(ValueKey::AddrOf(src.clone())))),
+        Inst::Binary { op, dst, lhs, rhs } => {
+            let value = ValueKey::binary(
+                *op,
+                operand_value(lhs, state, values),
+                operand_value(rhs, state, values),
+            );
+            Some((*dst, values.intern(value)))
+        }
+        Inst::Call {
+            dst: Some(dst),
+            callee,
+            args,
+        } if pure_functions.contains(callee) => {
+            let value = ValueKey::call(callee.clone(), args, state, values);
+            Some((*dst, values.intern(value)))
+        }
         Inst::Load { .. } | Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { .. } => None,
     }
 }
 
-fn define_reg_value(state: &mut CseState, reg: VirtualReg, value: ValueKey) {
-    state.reg_values.insert(reg, value.clone());
+fn define_reg_value(state: &mut CseState, reg: VirtualReg, value: ValueId) {
+    state.reg_values.insert(reg, value);
     state.value_leaders.entry(value).or_insert(reg);
 }
 
-fn reg_value(state: &CseState, reg: VirtualReg) -> ValueKey {
+fn reg_value(state: &CseState, reg: VirtualReg, values: &mut ValueInterner) -> ValueId {
     state
         .reg_values
         .get(&reg)
-        .cloned()
-        .unwrap_or(ValueKey::Reg(reg))
+        .copied()
+        .unwrap_or_else(|| values.intern(ValueKey::Reg(reg)))
 }
 
-fn operand_value(operand: &Operand, state: &CseState) -> ValueKey {
+fn operand_value(operand: &Operand, state: &CseState, values: &mut ValueInterner) -> ValueId {
     match operand {
-        Operand::Imm(value) => ValueKey::Imm(*value),
-        Operand::Reg(reg) => reg_value(state, *reg),
+        Operand::Imm(value) => values.intern(ValueKey::Imm(*value)),
+        Operand::Reg(reg) => reg_value(state, *reg, values),
     }
 }
 
 fn normalize_value_operands(
     op: BinaryOp,
-    mut lhs: ValueKey,
-    mut rhs: ValueKey,
-) -> (ValueKey, ValueKey) {
-    if is_commutative(op) && value_sort_key(&rhs) < value_sort_key(&lhs) {
+    mut lhs: ValueId,
+    mut rhs: ValueId,
+) -> (ValueId, ValueId) {
+    if is_commutative(op) && rhs < lhs {
         std::mem::swap(&mut lhs, &mut rhs);
     }
     (lhs, rhs)
@@ -284,18 +372,6 @@ fn is_commutative(op: BinaryOp) -> bool {
             | BinaryOp::Eq
             | BinaryOp::NotEq
     )
-}
-
-fn value_sort_key(value: &ValueKey) -> String {
-    match value {
-        ValueKey::Reg(reg) => format!("r{:010}", reg.index()),
-        ValueKey::Imm(value) => format!("i{value:+011}"),
-        ValueKey::Label(label) => format!("l{label}"),
-        ValueKey::AddrOf(object) => format!("a{:010}", object.id),
-        ValueKey::Binary { op, lhs, rhs } => {
-            format!("b{op:?}({},{})", value_sort_key(lhs), value_sort_key(rhs))
-        }
-    }
 }
 
 fn replace_inst_uses(inst: &mut Inst, replacements: &HashMap<VirtualReg, VirtualReg>) {

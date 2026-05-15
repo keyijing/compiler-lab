@@ -129,13 +129,13 @@ fn analyze_promoted_value(
         .enumerate()
         .map(|(index, block)| (block.label.clone(), BlockPosition(index)))
         .collect::<HashMap<_, _>>();
-    let analysis = PromotedValueAnalysis {
+    let mut analysis = PromotedValueAnalysis {
         labels: &labels,
         object,
         initial_value,
         phi_regs,
     };
-    analyze_dataflow(function, analysis).expect("mem2reg dataflow requires a valid CFG")
+    analyze_dataflow(function, &mut analysis).expect("mem2reg dataflow requires a valid CFG")
 }
 
 struct PromotedValueAnalysis<'a> {
@@ -155,11 +155,11 @@ impl DataflowAnalysis for PromotedValueAnalysis<'_> {
     type State = Operand;
     type Inst = Operand;
 
-    fn entry_state(&self, _function: &Function) -> Self::State {
+    fn entry_state(&mut self, _function: &Function) -> Self::State {
         Operand::Reg(self.initial_value)
     }
 
-    fn merge_predecessors(&self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+    fn merge_predecessors(&mut self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
         match predecessors.as_slice() {
             [] => Operand::Reg(self.initial_value),
             [value] => value.clone(),
@@ -171,7 +171,7 @@ impl DataflowAnalysis for PromotedValueAnalysis<'_> {
     }
 
     fn analyze_block(
-        &self,
+        &mut self,
         block: &Block,
         input: Self::State,
         _output: Self::State,
