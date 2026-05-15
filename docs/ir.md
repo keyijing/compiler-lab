@@ -86,6 +86,8 @@ Memory and value operands are also kept distinct:
 
 That split keeps later passes from guessing whether a value is an address, a loaded scalar, or a source variable slot.
 
+`Inst::Phi` stores its incoming operands as a map from predecessor block label to `Operand`. The map shape makes duplicate predecessor entries impossible in normal construction. Text formatting sorts predecessor labels before printing so IR dumps stay deterministic even though the in-memory representation is a `HashMap`.
+
 ## 5. Data-Flow Support
 
 The core IR exposes:
@@ -133,6 +135,8 @@ High-level phases:
 2. lower global declarations into global data
 3. lower function parameters into incoming virtual registers and source objects
 4. lower statements and expressions into CFG blocks, RISC-V-shaped instructions, and explicit terminators
+
+The lowering builder keeps the current basic block as an in-progress `Block`, not just a current block label. `append_bb` starts a new current block and flushes any unterminated current block into the function's block list. `emit_inst` appends directly to the current block, while `emit_terminator` seals the current block and moves it into the function. This keeps block construction local and avoids looking up blocks by label while lowering.
 
 Representative decisions:
 

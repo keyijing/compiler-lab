@@ -93,11 +93,22 @@ impl DataflowAnalysis for CseAnalysis {
         predecessor: BlockPosition,
         blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
     ) -> Self::State {
-        phi_edge_values(
-            &function.blocks[block.0].insts,
-            &function.blocks[predecessor.0].label,
-            &blocks[&predecessor].output,
-        )
+        let predecessor_label = &function.blocks[predecessor.0].label;
+        let predecessor_output = &blocks[&predecessor].output;
+        let mut state = predecessor_output.clone();
+
+        for inst in &function.blocks[block.0].insts {
+            let Inst::Phi { dst, incoming } = inst else {
+                continue;
+            };
+            let value = incoming
+                .get(predecessor_label)
+                .map(|value| operand_value(value, predecessor_output))
+                .unwrap_or(ValueKey::Reg(*dst));
+            state.reg_values.insert(*dst, value);
+        }
+
+        state
     }
 
     fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
@@ -251,28 +262,6 @@ fn operand_value(operand: &Operand, state: &CseState) -> ValueKey {
     }
 }
 
-fn phi_edge_values(
-    successor_insts: &[Inst],
-    predecessor_label: &str,
-    predecessor_output: &CseState,
-) -> CseState {
-    let mut state = predecessor_output.clone();
-
-    for inst in successor_insts {
-        let Inst::Phi { dst, incoming } = inst else {
-            continue;
-        };
-        let value = incoming
-            .iter()
-            .find(|incoming| incoming.pred == predecessor_label)
-            .map(|incoming| operand_value(&incoming.value, predecessor_output))
-            .unwrap_or(ValueKey::Reg(*dst));
-        state.reg_values.insert(*dst, value);
-    }
-
-    state
-}
-
 fn normalize_value_operands(
     op: BinaryOp,
     mut lhs: ValueKey,
@@ -312,8 +301,8 @@ fn value_sort_key(value: &ValueKey) -> String {
 fn replace_inst_uses(inst: &mut Inst, replacements: &HashMap<VirtualReg, VirtualReg>) {
     match inst {
         Inst::Phi { incoming, .. } => {
-            for incoming in incoming {
-                replace_operand(&mut incoming.value, replacements);
+            for value in incoming.values_mut() {
+                replace_operand(value, replacements);
             }
         }
         Inst::Move { src, .. } => *src = canonical_reg(*src, replacements),

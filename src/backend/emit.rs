@@ -86,11 +86,11 @@ fn emit_function(
             let Inst::Phi { dst, incoming } = inst else {
                 continue;
             };
-            for incoming in incoming {
+            for (pred, value) in incoming {
                 phi_copies
-                    .entry((incoming.pred.clone(), block.label.clone()))
+                    .entry((pred.clone(), block.label.clone()))
                     .or_default()
-                    .push((*dst, incoming.value.clone()));
+                    .push((*dst, value.clone()));
             }
         }
     }

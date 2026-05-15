@@ -123,7 +123,7 @@ pub type StoreDest = Address;
 pub enum Inst {
     Phi {
         dst: VirtualReg,
-        incoming: Vec<PhiIncoming>,
+        incoming: PhiIncoming,
     },
     Move {
         dst: VirtualReg,
@@ -173,11 +173,7 @@ pub enum Terminator {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PhiIncoming {
-    pub pred: String,
-    pub value: Operand,
-}
+pub type PhiIncoming = HashMap<String, Operand>;
 
 impl Inst {
     pub fn defs(&self) -> Vec<VirtualReg> {
@@ -196,8 +192,8 @@ impl Inst {
         let mut regs = Vec::new();
         match self {
             Self::Phi { incoming, .. } => {
-                for incoming in incoming {
-                    collect_operand_regs(&incoming.value, &mut regs);
+                for value in incoming.values() {
+                    collect_operand_regs(value, &mut regs);
                 }
             }
             Self::Move { src, .. } => regs.push(*src),

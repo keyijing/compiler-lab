@@ -129,16 +129,10 @@ fn removes_unreachable_phi_incoming_values() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![
-                    PhiIncoming {
-                        pred: "entry".into(),
-                        value: Operand::Reg(live),
-                    },
-                    PhiIncoming {
-                        pred: "dead".into(),
-                        value: Operand::Reg(dead),
-                    },
-                ],
+                incoming: PhiIncoming::from([
+                    ("entry".into(), Operand::Reg(live)),
+                    ("dead".into(), Operand::Reg(dead)),
+                ]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -172,10 +166,7 @@ fn rewrites_phi_predecessor_for_single_pred_empty_jump() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![PhiIncoming {
-                    pred: "empty".into(),
-                    value: Operand::Imm(7),
-                }],
+                incoming: PhiIncoming::from([("empty".into(), Operand::Imm(7))]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -222,10 +213,7 @@ fn keeps_multi_pred_empty_jump_before_phi_target() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![PhiIncoming {
-                    pred: "empty".into(),
-                    value: Operand::Imm(0),
-                }],
+                incoming: PhiIncoming::from([("empty".into(), Operand::Imm(0))]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -484,16 +472,10 @@ fn propagates_constants_used_by_phi_on_successor_edges() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![
-                    PhiIncoming {
-                        pred: "then".into(),
-                        value: Operand::Reg(incoming),
-                    },
-                    PhiIncoming {
-                        pred: "else".into(),
-                        value: Operand::Imm(0),
-                    },
-                ],
+                incoming: PhiIncoming::from([
+                    ("then".into(), Operand::Reg(incoming)),
+                    ("else".into(), Operand::Imm(0)),
+                ]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -517,16 +499,8 @@ fn propagates_constants_used_by_phi_on_successor_edges() {
     let [Inst::Phi { incoming, .. }] = merge_block.insts.as_slice() else {
         panic!("expected phi");
     };
-    assert_eq!(
-        incoming
-            .iter()
-            .map(|incoming| (&incoming.pred, &incoming.value))
-            .collect::<Vec<_>>(),
-        vec![
-            (&"then".to_string(), &Operand::Imm(1)),
-            (&"else".to_string(), &Operand::Imm(0))
-        ]
-    );
+    assert_eq!(incoming.get("then"), Some(&Operand::Imm(1)));
+    assert_eq!(incoming.get("else"), Some(&Operand::Imm(0)));
 }
 
 #[test]
@@ -873,16 +847,8 @@ fn promotes_object_loads_through_branch_phi() {
     let [Inst::Phi { dst, incoming }] = merge.insts.as_slice() else {
         panic!("expected promoted object phi");
     };
-    assert_eq!(
-        incoming
-            .iter()
-            .map(|incoming| (&incoming.pred, &incoming.value))
-            .collect::<Vec<_>>(),
-        vec![
-            (&"then".to_string(), &Operand::Reg(then_value)),
-            (&"else".to_string(), &Operand::Reg(else_value)),
-        ]
-    );
+    assert_eq!(incoming.get("then"), Some(&Operand::Reg(then_value)));
+    assert_eq!(incoming.get("else"), Some(&Operand::Reg(else_value)));
     assert_eq!(
         merge.terminator,
         Some(Terminator::Ret {
@@ -954,16 +920,8 @@ fn promotes_loop_carried_object_value() {
     let [Inst::Phi { dst, incoming }] = header.insts.as_slice() else {
         panic!("expected loop-carried phi");
     };
-    assert_eq!(
-        incoming
-            .iter()
-            .map(|incoming| (&incoming.pred, &incoming.value))
-            .collect::<Vec<_>>(),
-        vec![
-            (&"entry".to_string(), &Operand::Reg(initial)),
-            (&"body".to_string(), &Operand::Reg(next)),
-        ]
-    );
+    assert_eq!(incoming.get("entry"), Some(&Operand::Reg(initial)));
+    assert_eq!(incoming.get("body"), Some(&Operand::Reg(next)));
     assert!(
         program.functions[0]
             .blocks
@@ -1040,16 +998,8 @@ fn promotes_loop_carried_object_through_branch_with_matching_targets() {
     let [Inst::Phi { incoming, .. }] = header.insts.as_slice() else {
         panic!("expected loop-carried phi");
     };
-    assert_eq!(
-        incoming
-            .iter()
-            .map(|incoming| (&incoming.pred, &incoming.value))
-            .collect::<Vec<_>>(),
-        vec![
-            (&"entry".to_string(), &Operand::Reg(initial)),
-            (&"body".to_string(), &Operand::Reg(next)),
-        ]
-    );
+    assert_eq!(incoming.get("entry"), Some(&Operand::Reg(initial)));
+    assert_eq!(incoming.get("body"), Some(&Operand::Reg(next)));
 }
 
 #[test]
@@ -1228,16 +1178,10 @@ fn propagates_same_constant_through_phi() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![
-                    PhiIncoming {
-                        pred: "then".into(),
-                        value: Operand::Imm(7),
-                    },
-                    PhiIncoming {
-                        pred: "else".into(),
-                        value: Operand::Imm(7),
-                    },
-                ],
+                incoming: PhiIncoming::from([
+                    ("then".into(), Operand::Imm(7)),
+                    ("else".into(), Operand::Imm(7)),
+                ]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -1281,16 +1225,10 @@ fn does_not_propagate_conflicting_phi_constants() {
             label: "merge".into(),
             insts: vec![Inst::Phi {
                 dst: merged,
-                incoming: vec![
-                    PhiIncoming {
-                        pred: "then".into(),
-                        value: Operand::Imm(1),
-                    },
-                    PhiIncoming {
-                        pred: "else".into(),
-                        value: Operand::Imm(2),
-                    },
-                ],
+                incoming: PhiIncoming::from([
+                    ("then".into(), Operand::Imm(1)),
+                    ("else".into(), Operand::Imm(2)),
+                ]),
             }],
             terminator: Some(Terminator::Ret {
                 value: Some(Operand::Reg(merged)),
@@ -1690,16 +1628,10 @@ fn uses_phi_as_value_leader_for_merge_expression() {
             insts: vec![
                 Inst::Phi {
                     dst: phi_sum,
-                    incoming: vec![
-                        PhiIncoming {
-                            pred: "then".into(),
-                            value: Operand::Reg(then_sum),
-                        },
-                        PhiIncoming {
-                            pred: "else".into(),
-                            value: Operand::Reg(else_sum),
-                        },
-                    ],
+                    incoming: PhiIncoming::from([
+                        ("then".into(), Operand::Reg(then_sum)),
+                        ("else".into(), Operand::Reg(else_sum)),
+                    ]),
                 },
                 Inst::Binary {
                     op: BinaryOp::Add,

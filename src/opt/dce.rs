@@ -155,11 +155,11 @@ fn transfer_required_inst(
         Inst::Phi { dst, incoming } => {
             let required = state.regs.remove(dst);
             if required {
-                for incoming in incoming {
-                    if let Operand::Reg(reg) = &incoming.value {
+                for (pred, value) in incoming {
+                    if let Operand::Reg(reg) = value {
                         state
                             .edge_regs
-                            .entry(incoming.pred.clone())
+                            .entry(pred.clone())
                             .or_default()
                             .insert(*reg);
                     }

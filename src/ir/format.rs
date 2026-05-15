@@ -67,11 +67,13 @@ impl fmt::Display for FormatInst<'_> {
         match self.0 {
             Inst::Phi { dst, incoming } => {
                 write!(f, "{dst} = phi ")?;
-                for (index, incoming) in incoming.iter().enumerate() {
+                let mut incoming = incoming.iter().collect::<Vec<_>>();
+                incoming.sort_by(|(lhs_pred, _), (rhs_pred, _)| lhs_pred.cmp(rhs_pred));
+                for (index, (pred, value)) in incoming.into_iter().enumerate() {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "[{}, {}]", incoming.value, incoming.pred)?;
+                    write!(f, "[{value}, {pred}]")?;
                 }
                 Ok(())
             }

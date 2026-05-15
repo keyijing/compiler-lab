@@ -18,8 +18,8 @@ pub(super) fn simplify_phis(program: &mut Program) -> bool {
                     continue;
                 };
                 let values = incoming
-                    .iter()
-                    .map(|incoming| canonical_operand(incoming.value.clone(), &replacements))
+                    .values()
+                    .map(|value| canonical_operand(value.clone(), &replacements))
                     .collect::<Vec<_>>();
                 let Some(value) = common_incoming_value(&values) else {
                     new_insts.push(inst);
@@ -67,8 +67,8 @@ fn common_incoming_value(values: &[Operand]) -> Option<Operand> {
 fn replace_inst_uses(inst: &mut Inst, replacements: &HashMap<VirtualReg, Operand>) {
     match inst {
         Inst::Phi { incoming, .. } => {
-            for incoming in incoming {
-                replace_operand(&mut incoming.value, replacements);
+            for value in incoming.values_mut() {
+                replace_operand(value, replacements);
             }
         }
         Inst::Move { src, .. } => {

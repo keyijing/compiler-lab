@@ -253,16 +253,9 @@ fn phi_edge_uses(successor_insts: &[Inst], predecessor_label: &str) -> Vec<Virtu
         let Inst::Phi { incoming, .. } = inst else {
             continue;
         };
-        uses.extend(incoming.iter().filter_map(|incoming| {
-            if incoming.pred == predecessor_label {
-                match &incoming.value {
-                    Operand::Reg(reg) => Some(*reg),
-                    Operand::Imm(_) => None,
-                }
-            } else {
-                None
-            }
-        }));
+        if let Some(Operand::Reg(reg)) = incoming.get(predecessor_label) {
+            uses.push(*reg);
+        }
     }
 
     uses

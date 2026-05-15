@@ -66,6 +66,8 @@ Each pass returns `true` when it changed the program. `pipeline.rs` keeps runnin
 
 After the fixed point, `verify.rs` checks optimizer invariants before the program is returned. The verifier checks block-label uniqueness, terminator presence, CFG validity, single-definition SSA shape, `Phi` predecessor consistency, and the backend-facing constraint that no `Phi` incoming copy remains on a conditional branch edge.
 
+`Phi` incoming values are represented as a map from predecessor label to operand. Optimization passes update that map directly when pruning unreachable predecessors, rewriting forwarding-block labels, propagating constants or value numbers through phi inputs, and building backend phi-copy edges. Any pass that needs stable presentation order sorts labels at the formatting or assertion boundary rather than relying on map iteration order.
+
 ## 4. Cleanup Passes
 
 Unreachable block removal starts at the first block in each function and follows `Block::successor_labels()`. Blocks not reached from entry are removed. `Phi` incoming entries whose predecessor blocks were removed are also dropped.

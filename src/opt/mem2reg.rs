@@ -294,11 +294,13 @@ fn block_phi_inst(
 
     let incoming = predecessors
         .iter()
-        .map(|predecessor| PhiIncoming {
-            pred: function.blocks[predecessor.0].label.clone(),
-            value: flow.blocks[predecessor].output.clone(),
+        .map(|predecessor| {
+            (
+                function.blocks[predecessor.0].label.clone(),
+                flow.blocks[predecessor].output.clone(),
+            )
         })
-        .collect::<Vec<_>>();
+        .collect::<PhiIncoming>();
     Some(Inst::Phi { dst: reg, incoming })
 }
 

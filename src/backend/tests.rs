@@ -114,17 +114,17 @@ fn emits_phi_edge_copies_as_parallel_assignments() {
                     insts: vec![
                         Inst::Phi {
                             dst: new_a,
-                            incoming: vec![PhiIncoming {
-                                pred: "entry".to_string(),
-                                value: Operand::Reg(old_a),
-                            }],
+                            incoming: PhiIncoming::from([(
+                                "entry".to_string(),
+                                Operand::Reg(old_a),
+                            )]),
                         },
                         Inst::Phi {
                             dst: new_b,
-                            incoming: vec![PhiIncoming {
-                                pred: "entry".to_string(),
-                                value: Operand::Reg(old_b),
-                            }],
+                            incoming: PhiIncoming::from([(
+                                "entry".to_string(),
+                                Operand::Reg(old_b),
+                            )]),
                         },
                     ],
                     terminator: Some(Terminator::Ret {

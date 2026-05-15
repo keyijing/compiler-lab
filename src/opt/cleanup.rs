@@ -23,7 +23,7 @@ pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
                 let Inst::Phi { incoming, .. } = inst else {
                     continue;
                 };
-                incoming.retain(|incoming| reachable.contains(&incoming.pred));
+                incoming.retain(|pred, _| reachable.contains(pred));
             }
         }
     }
@@ -225,9 +225,7 @@ fn can_remove(function: &Function, block_index: usize) -> bool {
         let Inst::Phi { incoming, .. } = inst else {
             return false;
         };
-        incoming
-            .iter()
-            .any(|incoming| incoming.pred == predecessors[0])
+        incoming.contains_key(&predecessors[0])
     })
 }
 
@@ -257,7 +255,7 @@ fn edge_has_phi_copy(function: &Function, pred: &str, succ: &str) -> bool {
         let Inst::Phi { incoming, .. } = inst else {
             return false;
         };
-        incoming.iter().any(|incoming| incoming.pred == pred)
+        incoming.contains_key(pred)
     })
 }
 
@@ -288,10 +286,8 @@ fn rewrite_phi_predecessor(function: &mut Function, target: &str, old_pred: &str
         let Inst::Phi { incoming, .. } = inst else {
             continue;
         };
-        for incoming in incoming {
-            if incoming.pred == old_pred {
-                incoming.pred = new_pred.to_string();
-            }
+        if let Some(value) = incoming.remove(old_pred) {
+            incoming.insert(new_pred.to_string(), value);
         }
     }
 }

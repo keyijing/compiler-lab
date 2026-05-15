@@ -94,23 +94,23 @@ fn verify_phis(function: &Function) -> Result<(), String> {
             };
 
             let mut incoming_preds = HashSet::new();
-            for incoming in incoming {
-                let Some(predecessor_position) = block_labels.get(incoming.pred.as_str()) else {
+            for pred in incoming.keys() {
+                let Some(predecessor_position) = block_labels.get(pred.as_str()) else {
                     return Err(format!(
                         "function `{}` phi `{dst}` in block `{}` references unknown predecessor `{}`",
-                        function.label, block.label, incoming.pred
+                        function.label, block.label, pred
                     ));
                 };
-                if !expected_preds.contains(incoming.pred.as_str()) {
+                if !expected_preds.contains(pred.as_str()) {
                     return Err(format!(
                         "function `{}` phi `{dst}` in block `{}` has non-predecessor incoming `{}`",
-                        function.label, block.label, incoming.pred
+                        function.label, block.label, pred
                     ));
                 }
-                if !incoming_preds.insert(incoming.pred.as_str()) {
+                if !incoming_preds.insert(pred.as_str()) {
                     return Err(format!(
                         "function `{}` phi `{dst}` in block `{}` has duplicate incoming `{}`",
-                        function.label, block.label, incoming.pred
+                        function.label, block.label, pred
                     ));
                 }
                 if matches!(
@@ -119,7 +119,7 @@ fn verify_phis(function: &Function) -> Result<(), String> {
                 ) {
                     return Err(format!(
                         "function `{}` phi `{dst}` in block `{}` still has a conditional-edge incoming from `{}`",
-                        function.label, block.label, incoming.pred
+                        function.label, block.label, pred
                     ));
                 }
             }

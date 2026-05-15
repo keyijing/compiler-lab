@@ -40,7 +40,14 @@ impl DataflowAnalysis for ConstAnalysis {
     type Inst = ConstState;
 
     fn entry_state(&self, function: &Function) -> Self::State {
-        entry_const_state(function)
+        let mut constants = ConstState::default();
+        for param in &function.params {
+            constants.insert(ConstKey::Reg(*param), ConstValue::NonConst);
+        }
+        for object in &function.objects {
+            constants.insert(ConstKey::Object(object.clone()), ConstValue::NonConst);
+        }
+        constants
     }
 
     fn predecessor_state(
@@ -50,11 +57,22 @@ impl DataflowAnalysis for ConstAnalysis {
         predecessor: BlockPosition,
         blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
     ) -> Self::State {
-        phi_edge_constants(
-            &function.blocks[block.0].insts,
-            &function.blocks[predecessor.0].label,
-            &blocks[&predecessor].output,
-        )
+        let predecessor_label = &function.blocks[predecessor.0].label;
+        let predecessor_output = &blocks[&predecessor].output;
+        let mut state = predecessor_output.clone();
+
+        for inst in &function.blocks[block.0].insts {
+            let Inst::Phi { dst, incoming } = inst else {
+                continue;
+            };
+            let value = incoming
+                .get(predecessor_label)
+                .map(|value| const_operand_value(value, predecessor_output))
+                .unwrap_or(ConstValue::Unknown);
+            set_const_value(&mut state, ConstKey::Reg(*dst), value);
+        }
+
+        state
     }
 
     fn merge_predecessors(&self, _block: &Block, predecessors: Vec<Self::State>) -> Self::State {
@@ -132,15 +150,15 @@ fn replace_inst_operands(
     match inst {
         Inst::Phi { incoming, .. } => {
             let mut changed = false;
-            for incoming in incoming {
-                let Some(predecessor_index) = labels.get(&incoming.pred).copied() else {
+            for (pred, value) in incoming {
+                let Some(predecessor_index) = labels.get(pred).copied() else {
                     continue;
                 };
                 let Some(predecessor) = dataflow.blocks.get(&BlockPosition(predecessor_index))
                 else {
                     continue;
                 };
-                changed |= replace_operand(&mut incoming.value, &predecessor.output);
+                changed |= replace_operand(value, &predecessor.output);
             }
             changed
         }
@@ -232,17 +250,6 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
     true
 }
 
-fn entry_const_state(function: &Function) -> ConstState {
-    let mut constants = ConstState::default();
-    for param in &function.params {
-        constants.insert(ConstKey::Reg(*param), ConstValue::NonConst);
-    }
-    for object in &function.objects {
-        constants.insert(ConstKey::Object(object.clone()), ConstValue::NonConst);
-    }
-    constants
-}
-
 fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {
     let keys = lhs
         .keys()
@@ -266,28 +273,6 @@ fn merge_const_values(lhs: ConstValue, rhs: ConstValue) -> ConstValue {
         (ConstValue::Const(lhs), ConstValue::Const(rhs)) if lhs == rhs => ConstValue::Const(lhs),
         _ => ConstValue::NonConst,
     }
-}
-
-fn phi_edge_constants(
-    successor_insts: &[Inst],
-    predecessor_label: &str,
-    predecessor_output: &ConstState,
-) -> ConstState {
-    let mut state = predecessor_output.clone();
-
-    for inst in successor_insts {
-        let Inst::Phi { dst, incoming } = inst else {
-            continue;
-        };
-        let value = incoming
-            .iter()
-            .find(|incoming| incoming.pred == predecessor_label)
-            .map(|incoming| const_operand_value(&incoming.value, predecessor_output))
-            .unwrap_or(ConstValue::Unknown);
-        set_const_value(&mut state, ConstKey::Reg(*dst), value);
-    }
-
-    state
 }
 
 fn transfer_const_inst(inst: &Inst, state: &mut ConstState) {

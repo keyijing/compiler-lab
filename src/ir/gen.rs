@@ -80,7 +80,7 @@ struct IrGenerator {
     scopes: Vec<HashMap<String, SymbolBinding>>,
     current_function: Option<FunctionBuilder>,
     current_return_type: Option<Type>,
-    current_bb: Option<String>,
+    current_bb: Option<IrBlock>,
     loop_stack: Vec<LoopContext>,
     next_bb_id: usize,
     next_object_id: u32,
@@ -212,8 +212,7 @@ impl IrGenerator {
         self.scopes.push(self.globals.clone());
 
         let entry = self.function_block_label("entry");
-        self.append_bb(entry.clone());
-        self.current_bb = Some(entry);
+        self.append_bb(entry);
         self.enter_scope();
 
         for param in &func.decl.params {
@@ -481,7 +480,6 @@ impl IrGenerator {
         self.lower_condition(condition, then_bb.clone(), else_bb.clone())?;
 
         self.append_bb(then_bb.clone());
-        self.current_bb = Some(then_bb);
         self.lower_stmt(then_branch)?;
         if self.current_bb.is_some() {
             self.emit_terminator(Terminator::Jump {
@@ -490,7 +488,6 @@ impl IrGenerator {
         }
 
         self.append_bb(else_bb.clone());
-        self.current_bb = Some(else_bb);
         self.lower_stmt(else_branch)?;
         if self.current_bb.is_some() {
             self.emit_terminator(Terminator::Jump {
@@ -498,8 +495,7 @@ impl IrGenerator {
             })?;
         }
 
-        self.append_bb(end_bb.clone());
-        self.current_bb = Some(end_bb);
+        self.append_bb(end_bb);
         Ok(())
     }
 
@@ -513,7 +509,6 @@ impl IrGenerator {
         })?;
 
         self.append_bb(cond_bb.clone());
-        self.current_bb = Some(cond_bb.clone());
         self.lower_condition(condition, body_bb.clone(), end_bb.clone())?;
 
         self.loop_stack.push(LoopContext {
@@ -521,7 +516,6 @@ impl IrGenerator {
             break_bb: end_bb.clone(),
         });
         self.append_bb(body_bb.clone());
-        self.current_bb = Some(body_bb);
         self.lower_stmt(body)?;
         if self.current_bb.is_some() {
             self.emit_terminator(Terminator::Jump {
@@ -530,8 +524,7 @@ impl IrGenerator {
         }
         self.loop_stack.pop();
 
-        self.append_bb(end_bb.clone());
-        self.current_bb = Some(end_bb);
+        self.append_bb(end_bb);
         Ok(())
     }
 
@@ -568,15 +561,13 @@ impl IrGenerator {
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalAnd => {
                 let rhs_bb = self.new_named_bb("land.rhs")?;
                 self.lower_condition(&binary.lhs, rhs_bb.clone(), false_bb.clone())?;
-                self.append_bb(rhs_bb.clone());
-                self.current_bb = Some(rhs_bb);
+                self.append_bb(rhs_bb);
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             ExprKind::Binary(binary) if binary.op == AstBinaryOp::LogicalOr => {
                 let rhs_bb = self.new_named_bb("lor.rhs")?;
                 self.lower_condition(&binary.lhs, true_bb.clone(), rhs_bb.clone())?;
-                self.append_bb(rhs_bb.clone());
-                self.current_bb = Some(rhs_bb);
+                self.append_bb(rhs_bb);
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
             _ => {
@@ -858,36 +849,23 @@ impl IrGenerator {
         }
 
         self.append_bb(rhs_bb.clone());
-        self.current_bb = Some(rhs_bb);
         self.lower_condition(rhs, true_bb.clone(), false_bb.clone())?;
 
         self.append_bb(true_bb.clone());
-        self.current_bb = Some(true_bb.clone());
         self.emit_terminator(Terminator::Jump {
             target: end_bb.clone(),
         })?;
 
         self.append_bb(false_bb.clone());
-        self.current_bb = Some(false_bb.clone());
         self.emit_terminator(Terminator::Jump {
             target: end_bb.clone(),
         })?;
 
-        self.append_bb(end_bb.clone());
-        self.current_bb = Some(end_bb);
+        self.append_bb(end_bb);
         let result = self.alloc_vreg();
         self.emit_inst(Inst::Phi {
             dst: result,
-            incoming: vec![
-                PhiIncoming {
-                    pred: true_bb,
-                    value: Operand::Imm(1),
-                },
-                PhiIncoming {
-                    pred: false_bb,
-                    value: Operand::Imm(0),
-                },
-            ],
+            incoming: PhiIncoming::from([(true_bb, Operand::Imm(1)), (false_bb, Operand::Imm(0))]),
         })?;
         Ok(TypedValue {
             ty: Type::bool(),
@@ -1062,43 +1040,27 @@ impl IrGenerator {
     }
 
     fn emit_inst(&mut self, inst: Inst) -> Result<(), IrError> {
-        let bb = self
-            .current_bb
-            .as_ref()
+        self.current_bb
+            .as_mut()
             .expect("current basic block must exist before emitting instructions")
-            .clone();
-        let function = self.current_func_mut();
-        let Some(block) = function.blocks.iter_mut().find(|block| block.label == bb) else {
-            return Err(IrError::lowering(
-                format!("missing current basic block `{bb}`"),
-                None,
-            ));
-        };
-        block.insts.push(inst);
+            .insts
+            .push(inst);
         Ok(())
     }
 
     fn emit_terminator(&mut self, terminator: Terminator) -> Result<(), IrError> {
-        let bb = self
+        let mut block = self
             .current_bb
-            .as_ref()
-            .expect("current basic block must exist before emitting terminators")
-            .clone();
-        let function = self.current_func_mut();
-        let Some(block) = function.blocks.iter_mut().find(|block| block.label == bb) else {
-            return Err(IrError::lowering(
-                format!("missing current basic block `{bb}`"),
-                None,
-            ));
-        };
+            .take()
+            .expect("current basic block must exist before emitting terminators");
         if block.terminator.is_some() {
             return Err(IrError::lowering(
-                format!("basic block `{bb}` already has a terminator"),
+                format!("basic block `{}` already has a terminator", block.label),
                 None,
             ));
         }
         block.terminator = Some(terminator);
-        self.current_bb = None;
+        self.current_func_mut().blocks.push(block);
         Ok(())
     }
 
@@ -1117,7 +1079,10 @@ impl IrGenerator {
     }
 
     fn append_bb(&mut self, label: String) {
-        self.current_func_mut().blocks.push(IrBlock {
+        if let Some(block) = self.current_bb.take() {
+            self.current_func_mut().blocks.push(block);
+        }
+        self.current_bb = Some(IrBlock {
             label,
             insts: Vec::new(),
             terminator: None,
