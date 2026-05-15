@@ -28,12 +28,242 @@ fn program_with_objects(objects: Vec<Object>, blocks: Vec<Block>) -> Program {
     }
 }
 
+fn program_with_functions(functions: Vec<Function>) -> Program {
+    Program {
+        globals: Vec::new(),
+        functions,
+    }
+}
+
 fn object(id: u32, name: &str) -> Object {
     Object {
         id,
         name: name.into(),
         size: 4,
     }
+}
+
+#[test]
+fn hoists_loop_invariant_pure_call() {
+    let pure_param = VirtualReg(1);
+    let pure_result = VirtualReg(2);
+    let limit = VirtualReg(10);
+    let index = VirtualReg(11);
+    let call_result = VirtualReg(12);
+    let next_index = VirtualReg(13);
+    let cond = VirtualReg(14);
+    let global_value = VirtualReg(15);
+    let pure_function = Function {
+        label: "pure".into(),
+        params: vec![pure_param],
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "pure_entry".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: pure_result,
+                lhs: Operand::Reg(pure_param),
+                rhs: Operand::Imm(2),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(pure_result)),
+            }),
+        }],
+    };
+    let main_function = Function {
+        label: "main".into(),
+        params: vec![limit],
+        objects: Vec::new(),
+        blocks: vec![
+            empty_jump("entry", "loop"),
+            Block {
+                label: "loop".into(),
+                insts: vec![
+                    Inst::Phi {
+                        dst: index,
+                        incoming: PhiIncoming::from([
+                            ("entry".into(), Operand::Imm(0)),
+                            ("body".into(), Operand::Reg(next_index)),
+                        ]),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Lt,
+                        dst: cond,
+                        lhs: Operand::Reg(index),
+                        rhs: Operand::Reg(limit),
+                    },
+                ],
+                terminator: Some(Terminator::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "body".into(),
+                    else_bb: "exit".into(),
+                }),
+            },
+            Block {
+                label: "body".into(),
+                insts: vec![
+                    Inst::Load {
+                        dst: global_value,
+                        src: LoadSource::Address(Address::Global("factor".into())),
+                    },
+                    Inst::Call {
+                        dst: Some(call_result),
+                        callee: "pure".into(),
+                        args: vec![Operand::Reg(global_value)],
+                    },
+                    Inst::Store {
+                        dst: Address::Global("sink".into()),
+                        src: Operand::Reg(call_result),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Add,
+                        dst: next_index,
+                        lhs: Operand::Reg(index),
+                        rhs: Operand::Imm(1),
+                    },
+                ],
+                terminator: Some(Terminator::Jump {
+                    target: "loop".into(),
+                }),
+            },
+            ret("exit", 0),
+        ],
+    };
+    let program = optimize_program(program_with_functions(vec![pure_function, main_function]));
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+
+    assert!(matches!(
+        main.blocks[0].insts.as_slice(),
+        [
+            Inst::Load {
+                dst,
+                src: LoadSource::Address(Address::Global(label)),
+            },
+            Inst::Call { callee, args, .. },
+        ] if *dst == global_value
+            && label == "factor"
+            && callee == "pure"
+            && args.as_slice() == [Operand::Reg(global_value)]
+    ));
+    let body = main
+        .blocks
+        .iter()
+        .find(|block| block.label == "body")
+        .unwrap();
+    assert!(
+        !body
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Call { callee, .. } if callee == "pure"))
+    );
+}
+
+#[test]
+fn does_not_hoist_loop_invariant_impure_call() {
+    let touch_result = VirtualReg(1);
+    let limit = VirtualReg(10);
+    let index = VirtualReg(11);
+    let call_result = VirtualReg(12);
+    let next_index = VirtualReg(13);
+    let cond = VirtualReg(14);
+    let touch_function = Function {
+        label: "touch".into(),
+        params: Vec::new(),
+        objects: Vec::new(),
+        blocks: vec![Block {
+            label: "touch_entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: touch_result,
+                    src: LoadSource::Imm(1),
+                },
+                Inst::Store {
+                    dst: Address::Global("side".into()),
+                    src: Operand::Reg(touch_result),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(touch_result)),
+            }),
+        }],
+    };
+    let main_function = Function {
+        label: "main".into(),
+        params: vec![limit],
+        objects: Vec::new(),
+        blocks: vec![
+            empty_jump("entry", "loop"),
+            Block {
+                label: "loop".into(),
+                insts: vec![
+                    Inst::Phi {
+                        dst: index,
+                        incoming: PhiIncoming::from([
+                            ("entry".into(), Operand::Imm(0)),
+                            ("body".into(), Operand::Reg(next_index)),
+                        ]),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Lt,
+                        dst: cond,
+                        lhs: Operand::Reg(index),
+                        rhs: Operand::Reg(limit),
+                    },
+                ],
+                terminator: Some(Terminator::Branch {
+                    cond: Operand::Reg(cond),
+                    then_bb: "body".into(),
+                    else_bb: "exit".into(),
+                }),
+            },
+            Block {
+                label: "body".into(),
+                insts: vec![
+                    Inst::Call {
+                        dst: Some(call_result),
+                        callee: "touch".into(),
+                        args: Vec::new(),
+                    },
+                    Inst::Store {
+                        dst: Address::Global("sink".into()),
+                        src: Operand::Reg(call_result),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Add,
+                        dst: next_index,
+                        lhs: Operand::Reg(index),
+                        rhs: Operand::Imm(1),
+                    },
+                ],
+                terminator: Some(Terminator::Jump {
+                    target: "loop".into(),
+                }),
+            },
+            ret("exit", 0),
+        ],
+    };
+    let program = optimize_program(program_with_functions(vec![touch_function, main_function]));
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.label == "main")
+        .unwrap();
+    let body = main
+        .blocks
+        .iter()
+        .find(|block| block.label == "body")
+        .unwrap();
+
+    assert!(main.blocks[0].insts.is_empty());
+    assert!(
+        body.insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Call { callee, .. } if callee == "touch"))
+    );
 }
 
 #[test]

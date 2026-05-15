@@ -23,6 +23,8 @@ src/opt/
 ├── constprop.rs
 ├── cse.rs
 ├── dce.rs
+├── licm.rs
+├── loops.rs
 ├── mem2reg.rs
 ├── mod.rs
 ├── phi.rs
@@ -41,10 +43,12 @@ Responsibilities:
 5. `phi.rs`: redundant `Phi` simplification and use replacement
 6. `simplify.rs`: local instruction simplification
 7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-8. `dce.rs`: dead code elimination over instruction lists
-9. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-10. `verify.rs`: internal optimizer invariant checking
-11. `tests.rs`: optimizer behavior tests
+8. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
+9. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
+10. `dce.rs`: dead code elimination over instruction lists
+11. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+12. `verify.rs`: internal optimizer invariant checking
+13. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -61,8 +65,9 @@ Responsibilities:
 9. simplify redundant `Phi` nodes exposed by constant propagation
 10. local instruction simplification
 11. value-numbered common subexpression elimination
-12. dead code elimination
-13. remove source objects no longer referenced by IR instructions
+12. loop-invariant code motion
+13. dead code elimination
+14. remove source objects no longer referenced by IR instructions
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -181,7 +186,17 @@ Commutative binary operations get a stable operand order after their operands ha
 
 When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and calls do not need alias-based kills in this pass.
 
-## 10. Dead Code Elimination
+## 10. Loop-Invariant Code Motion
+
+Loop-invariant code motion in `licm.rs` uses `loops.rs` to identify natural loops from CFG back edges and dominator information. The pass only moves instructions to an existing single-predecessor preheader when that preheader jumps directly to the loop header, preserving the existing structured loop shape.
+
+Natural-loop discovery first computes dominator sets for every block. Any edge `tail -> header` where `header` dominates `tail` is treated as a back edge. Starting from that back edge, `loops.rs` collects the natural loop by walking predecessors backward from `tail` until reaching `header`, then keeps the loop only when the header has exactly one predecessor outside the collected loop. That outside predecessor is the loop preheader used by LICM and later loop passes.
+
+The pass consumes the conservative pure-function set exposed by `ir::Program`. Stores, zeroing, direct memory loads, and calls to unknown or impure functions make a function impure; recursive functions remain pure when their bodies only call pure defined functions and perform pure arithmetic/control computation.
+
+Within each loop, LICM hoists invariant `Move`, immediate/label loads, `AddrOf`, `Binary`, and calls to pure functions. It also hoists direct object/global loads when the loop does not directly write the same object/global and does not contain impure calls. This catches cases such as loading a loop-invariant global scalar before a pure call while avoiding memory reads that can obviously be changed inside the loop.
+
+## 11. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
@@ -194,7 +209,7 @@ It then walks backward through virtual-register definitions and source-object me
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
 
-## 11. Current Gaps
+## 12. Current Gaps
 
 The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
 
@@ -203,9 +218,10 @@ The optimizer is intentionally conservative, and several existing passes still l
 3. Local simplification covers common identities but is not a complete algebraic simplifier.
 4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
 5. Mem2Reg only promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction.
-6. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
+6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
+7. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
-## 12. Roadmap
+## 13. Roadmap
 
 The next optimization work should proceed in small, verifiable steps:
 
@@ -214,5 +230,5 @@ The next optimization work should proceed in small, verifiable steps:
 3. Split copy propagation out from value-numbered CSE so move and phi cleanup can be simpler and more predictable.
 4. Add alias-safe direct-object load forwarding and stronger dead-store elimination for non-escaping objects.
 5. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
-6. Add loop-aware optimizations after a loop-tree utility exists, starting with loop-invariant code motion.
+6. Extend loop-aware optimizations with strength reduction and induction-variable simplification.
 7. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.

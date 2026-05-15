@@ -1,5 +1,5 @@
 use crate::ir::Program;
-use crate::opt::{cleanup, constprop, cse, dce, mem2reg, phi, simplify, verify};
+use crate::opt::{cleanup, constprop, cse, dce, licm, mem2reg, phi, simplify, verify};
 
 pub fn optimize_program(mut program: Program) -> Program {
     loop {
@@ -15,6 +15,7 @@ pub fn optimize_program(mut program: Program) -> Program {
         changed |= phi::simplify_phis(&mut program);
         changed |= simplify::simplify_instructions(&mut program);
         changed |= cse::eliminate_common_expressions(&mut program);
+        changed |= licm::hoist_loop_invariant_code(&mut program);
         changed |= dce::eliminate_dead_code(&mut program);
         changed |= cleanup::remove_unused_objects(&mut program);
         if !changed {

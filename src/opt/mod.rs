@@ -2,6 +2,8 @@ mod cleanup;
 mod constprop;
 mod cse;
 mod dce;
+mod licm;
+mod loops;
 mod mem2reg;
 mod phi;
 mod pipeline;

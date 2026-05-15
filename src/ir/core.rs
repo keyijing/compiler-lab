@@ -8,6 +8,42 @@ pub struct Program {
     pub functions: Vec<Function>,
 }
 
+impl Program {
+    pub fn pure_functions(&self) -> HashSet<String> {
+        let defined = self
+            .functions
+            .iter()
+            .map(|function| function.label.clone())
+            .collect::<HashSet<_>>();
+        let mut pure = defined.clone();
+
+        loop {
+            let old_len = pure.len();
+            let previous_pure = pure.clone();
+            pure.retain(|label| {
+                let Some(function) = self
+                    .functions
+                    .iter()
+                    .find(|function| function.label == *label)
+                else {
+                    return false;
+                };
+                function.blocks.iter().all(|block| {
+                    block
+                        .insts
+                        .iter()
+                        .all(|inst| inst.is_pure_for_effects(&defined, &previous_pure))
+                })
+            });
+            if pure.len() == old_len {
+                break;
+            }
+        }
+
+        pure
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Global {
     pub section: Section,
@@ -217,6 +253,22 @@ impl Inst {
         regs.sort();
         regs.dedup();
         regs
+    }
+
+    fn is_pure_for_effects(&self, defined: &HashSet<String>, pure: &HashSet<String>) -> bool {
+        match self {
+            Self::Store { .. } | Self::Zero { .. } => false,
+            Self::Load {
+                src: LoadSource::Address(_),
+                ..
+            } => false,
+            Self::Call { callee, .. } => defined.contains(callee) && pure.contains(callee),
+            Self::Phi { .. }
+            | Self::Move { .. }
+            | Self::Load { .. }
+            | Self::AddrOf { .. }
+            | Self::Binary { .. } => true,
+        }
     }
 }
 
