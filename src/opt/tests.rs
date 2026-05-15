@@ -2,7 +2,7 @@ use crate::ir::{
     Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Object, Operand, PhiIncoming,
     Program, Terminator, VirtualReg,
 };
-use crate::opt::{cleanup, optimize_program};
+use crate::opt::{cleanup, optimize_program, phi};
 
 fn program_with_blocks(blocks: Vec<Block>) -> Program {
     Program {
@@ -617,7 +617,7 @@ fn removes_unreachable_phi_incoming_values() {
     let live = VirtualReg(1);
     let dead = VirtualReg(2);
     let merged = VirtualReg(3);
-    let program = program_with_blocks(vec![
+    let mut program = program_with_blocks(vec![
         empty_jump("entry", "merge"),
         Block {
             label: "dead".into(),
@@ -640,6 +640,7 @@ fn removes_unreachable_phi_incoming_values() {
             }),
         },
     ]);
+    program.functions[0].params.push(live);
 
     let program = optimize_program(program);
 
@@ -1696,6 +1697,31 @@ fn propagates_same_constant_through_phi() {
             value: Some(Operand::Imm(7))
         })
     );
+}
+
+#[test]
+fn simplifies_phi_with_self_incoming_to_common_other_value() {
+    let source = VirtualReg(1);
+    let merged = VirtualReg(2);
+    let mut program = program_with_blocks(vec![Block {
+        label: "merge".into(),
+        insts: vec![Inst::Phi {
+            dst: merged,
+            incoming: PhiIncoming::from([
+                ("entry".into(), Operand::Reg(source)),
+                ("backedge".into(), Operand::Reg(merged)),
+            ]),
+        }],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(merged)),
+        }),
+    }]);
+
+    assert!(phi::simplify_phis(&mut program));
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [Inst::Move { dst, src }] if *dst == merged && *src == source
+    ));
 }
 
 #[test]

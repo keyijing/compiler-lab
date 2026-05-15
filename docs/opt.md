@@ -40,7 +40,7 @@ Responsibilities:
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
 4. `mem2reg.rs`: promotion of safe scalar source objects to SSA virtual registers
-5. `phi.rs`: redundant `Phi` simplification and use replacement
+5. `phi.rs`: redundant `Phi` simplification into ordinary copy or load instructions
 6. `simplify.rs`: local instruction simplification
 7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
 8. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
@@ -130,7 +130,9 @@ This pass does not remove entries from `Function::objects` directly. Later clean
 
 `phi.rs` removes redundant `Phi` nodes after other passes expose simpler SSA structure.
 
-When all incoming values for a phi are the same virtual register, the phi is removed and all uses of its destination are replaced by that register. When all incoming values are the same immediate, the phi is rewritten to a plain immediate load so later constant propagation and DCE can fold and remove it without forcing an immediate into IR positions that require a virtual register, such as memory address bases.
+When all non-self incoming values for a phi are the same virtual register, the phi is rewritten to a plain `Move` from that register to the phi destination. Incoming values equal to the phi destination are ignored when looking for a common value, so loop-carried phis such as `R2 = phi(R1, R2)` can collapse to `R2 = move R1`. The pass does not perform global use replacement itself; later value-numbered CSE and DCE remove redundant copies and update uses.
+
+When all non-self incoming values are the same immediate, the phi is rewritten to a plain immediate load so later constant propagation and DCE can fold and remove it without forcing an immediate into IR positions that require a virtual register, such as memory address bases.
 
 The pass runs before edge splitting so redundant phis do not create unnecessary split blocks, and again after constant propagation so same-constant phis can collapse in the same fixed-point iteration.
 
