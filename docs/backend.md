@@ -63,10 +63,12 @@ Current allocation strategy:
 
 1. `regalloc.rs` computes liveness for the function through the shared IR data-flow worklist.
 2. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
-3. Virtual registers are sorted by descending interference degree, with the virtual-register id as a stable tie-breaker.
-4. The allocator greedily assigns each virtual register to the first available physical register in priority order: `a0` through `a7`, then `t3` through `t6`, then `s0` through `s11`.
-5. A physical register is available only if no already-colored interference neighbor uses it, and no fixed physical-register node blocks that register.
-6. If no physical register is available, the virtual register is marked as spilled.
+3. `regalloc.rs` computes a spill cost for each virtual register from weighted uses and definitions. Blocks inside simple layout back-edges are treated as hotter than straight-line blocks.
+4. Virtual registers are sorted by descending spill-cost/degree priority, with interference degree and virtual-register id as stable tie-breakers.
+5. The allocator greedily assigns each virtual register to a physical register. Normal register priority is `a0` through `a7`, then `t3` through `t6`, then `s0` through `s11`.
+6. Move-like copies and ABI-fixed transfers bias register choice: ordinary `Move` instructions and virtual-register `Phi` incoming edges prefer the already allocated register of the copied value when that register is legal, while function parameters, call arguments, call results, and return values prefer their ABI `a` registers.
+7. A physical register is available only if no already-colored interference neighbor uses it, and no fixed physical-register node blocks that register.
+8. If no physical register is available, the virtual register is marked as spilled.
 
 The allocator records each virtual register as:
 
@@ -81,7 +83,7 @@ The interference graph is conservative:
 4. values live across a call interfere with caller-saved `a` and `t` physical-register nodes
 5. values that would be overwritten by fixed argument or return-register emission interfere with those physical-register nodes
 
-The liveness result comes from a register-allocation-specific analysis that calls the shared `ir::analyze_dataflow` worklist. `regalloc.rs` owns the liveness merge and block transfer rules, while `dataflow.rs` still owns CFG traversal and convergence. Register allocation consumes the function entry live set for parameter constraints and instruction-level `live_after` sets for definition interference; it does not add general pairwise edges between all values in every live set. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value.
+The liveness result comes from a register-allocation-specific analysis that calls the shared `ir::analyze_dataflow` worklist. `regalloc.rs` owns the liveness merge and block transfer rules, while `dataflow.rs` still owns CFG traversal and convergence. Register allocation consumes the function entry live set for parameter constraints and instruction-level `live_after` sets for definition interference; it does not add general pairwise edges between all values in every live set. `Phi` incoming operands are treated as edge uses on the predecessor-to-successor CFG edge, so a value used by a `Phi` is live out of only the predecessor block that supplies that incoming value. Those same `Phi` edge operands also feed move preferences, which can eliminate backend phi-copy traffic when the values do not interfere.
 
 The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t3-t6` for ordinary values, but it blocks them for virtual registers live across calls. The emitter reserves `t0`, `t1`, and `t2` as internal scratch registers, so those registers are not part of `ALLOCATABLE_REGS` and are never assigned to `VirtualReg` values. The `s` registers are callee-saved, and the frame pass saves/restores only the `s` registers actually used by a function.
 

@@ -203,7 +203,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 3. Local simplification covers common identities but is not a complete algebraic simplifier.
 4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
 5. Mem2Reg only promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction.
-6. The backend still relies on later assembly peephole cleanup and register allocation does not coalesce moves, so some phi and copy traffic can survive until code generation.
+6. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
 ## 12. Roadmap
 
@@ -215,4 +215,4 @@ The next optimization work should proceed in small, verifiable steps:
 4. Add alias-safe direct-object load forwarding and stronger dead-store elimination for non-escaping objects.
 5. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
 6. Add loop-aware optimizations after a loop-tree utility exists, starting with loop-invariant code motion.
-7. Improve register allocation with move coalescing and spill-cost heuristics, reducing the amount of backend phi-copy traffic that reaches assembly.
+7. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.

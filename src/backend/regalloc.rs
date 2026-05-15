@@ -4,7 +4,7 @@ use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
     Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition, Operand,
-    Program, VirtualReg, analyze_dataflow,
+    Program, Terminator, VirtualReg, analyze_dataflow,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -114,14 +114,11 @@ pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendEr
 
 fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendError> {
     let liveness = analyze_liveness(function)?;
-    let graph = build_interference(function, liveness);
+    let graph = build_interference(function, &liveness);
+    let spill_costs = compute_spill_costs(function);
+    let move_preferences = collect_move_preferences(function);
     let mut regs = function.virtual_regs().into_iter().collect::<Vec<_>>();
-    regs.sort_by(|lhs, rhs| {
-        graph
-            .degree(InterferenceNode::Virtual(*rhs))
-            .cmp(&graph.degree(InterferenceNode::Virtual(*lhs)))
-            .then_with(|| lhs.index().cmp(&rhs.index()))
-    });
+    regs.sort_by(|lhs, rhs| compare_allocation_priority(*lhs, *rhs, &graph, &spill_costs));
 
     let mut locations = HashMap::new();
     for reg in regs {
@@ -138,7 +135,7 @@ fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendE
                 },
             })
             .collect::<HashSet<_>>();
-        let location = ALLOCATABLE_REGS
+        let location = candidate_registers(reg, &locations, &move_preferences)
             .into_iter()
             .find(|candidate| !neighbor_phys.contains(candidate))
             .map_or(RegLocation::Spill, RegLocation::Phys);
@@ -197,10 +194,15 @@ impl DataflowAnalysis for LivenessAnalysis {
         blocks: &HashMap<BlockPosition, BlockState<Self::State>>,
     ) -> Self::State {
         let mut state = blocks[&successor].input.clone();
-        state.extend(phi_edge_uses(
-            &function.blocks[successor.0].insts,
-            &function.blocks[block.0].label,
-        ));
+        let predecessor_label = &function.blocks[block.0].label;
+        for inst in &function.blocks[successor.0].insts {
+            let Inst::Phi { incoming, .. } = inst else {
+                continue;
+            };
+            if let Some(Operand::Reg(reg)) = incoming.get(predecessor_label) {
+                state.insert(*reg);
+            }
+        }
         state
     }
 
@@ -246,23 +248,7 @@ impl DataflowAnalysis for LivenessAnalysis {
     }
 }
 
-fn phi_edge_uses(successor_insts: &[Inst], predecessor_label: &str) -> Vec<VirtualReg> {
-    let mut uses = Vec::new();
-
-    for inst in successor_insts {
-        let Inst::Phi { incoming, .. } = inst else {
-            continue;
-        };
-        if let Some(Operand::Reg(reg)) = incoming.get(predecessor_label) {
-            uses.push(*reg);
-        }
-    }
-
-    uses
-}
-
-fn build_interference(function: &Function, liveness: LivenessAfter) -> InterferenceGraph {
-    let LivenessAfter { entry, insts } = liveness;
+fn build_interference(function: &Function, liveness: &LivenessAfter) -> InterferenceGraph {
     let mut graph = InterferenceGraph::default();
     for reg in ALLOCATABLE_REGS {
         graph.add_node(InterferenceNode::Phys(reg));
@@ -270,12 +256,13 @@ fn build_interference(function: &Function, liveness: LivenessAfter) -> Interfere
     for reg in function.virtual_regs() {
         graph.add_node(InterferenceNode::Virtual(reg));
     }
-    add_param_interference(function, entry, &mut graph);
+    add_param_interference(function, liveness.entry.clone(), &mut graph);
 
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
             let position = InstPosition(block_index, inst_index);
-            let live_after = insts
+            let live_after = liveness
+                .insts
                 .get(&position)
                 .map(|live_after| live_after.clone())
                 .unwrap_or_default();
@@ -340,25 +327,21 @@ fn add_fixed_register_interference(
                     }
                 }
             }
-            add_call_arg_interference(args, graph);
-        }
-        _ => {}
-    }
-}
-
-fn add_call_arg_interference(args: &[Operand], graph: &mut InterferenceGraph) {
-    for (index, arg) in args.iter().enumerate() {
-        let Operand::Reg(arg) = arg else {
-            continue;
-        };
-        for (arg_index, arg_reg) in ARG_REGS.iter().copied().enumerate().take(args.len()) {
-            if index != arg_index {
-                graph.add_edge(
-                    InterferenceNode::Virtual(*arg),
-                    InterferenceNode::Phys(arg_reg),
-                );
+            for (index, arg) in args.iter().enumerate() {
+                let Operand::Reg(arg) = arg else {
+                    continue;
+                };
+                for (arg_index, arg_reg) in ARG_REGS.iter().copied().enumerate().take(args.len()) {
+                    if index != arg_index {
+                        graph.add_edge(
+                            InterferenceNode::Virtual(*arg),
+                            InterferenceNode::Phys(arg_reg),
+                        );
+                    }
+                }
             }
         }
+        _ => {}
     }
 }
 
@@ -390,4 +373,257 @@ impl InterferenceGraph {
     fn degree(&self, node: InterferenceNode) -> usize {
         self.edges.get(&node).map_or(0, HashSet::len)
     }
+}
+
+type SpillCosts = HashMap<VirtualReg, u32>;
+
+fn compute_spill_costs(function: &Function) -> SpillCosts {
+    let block_weights = compute_block_weights(function);
+    let label_to_index = function.block_labels();
+    let mut costs = function
+        .virtual_regs()
+        .into_iter()
+        .map(|reg| (reg, 1))
+        .collect::<SpillCosts>();
+
+    for param in &function.params {
+        add_spill_cost(
+            &mut costs,
+            *param,
+            block_weights.first().copied().unwrap_or(1),
+        );
+    }
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let block_weight = block_weights[block_index];
+        for inst in &block.insts {
+            match inst {
+                Inst::Phi { dst, incoming } => {
+                    add_spill_cost(&mut costs, *dst, block_weight);
+                    for (pred, value) in incoming {
+                        let Operand::Reg(reg) = value else {
+                            continue;
+                        };
+                        let weight = label_to_index
+                            .get(pred.as_str())
+                            .map_or(block_weight, |index| block_weights[*index]);
+                        add_spill_cost(&mut costs, *reg, weight);
+                    }
+                }
+                _ => {
+                    for reg in inst.defs() {
+                        add_spill_cost(&mut costs, reg, block_weight);
+                    }
+                    for reg in inst.uses() {
+                        add_spill_cost(&mut costs, reg, block_weight);
+                    }
+                }
+            }
+        }
+
+        if let Some(terminator) = &block.terminator {
+            for reg in terminator.uses() {
+                add_spill_cost(&mut costs, reg, block_weight);
+            }
+        }
+    }
+
+    costs
+}
+
+fn add_spill_cost(costs: &mut SpillCosts, reg: VirtualReg, weight: u32) {
+    let cost = costs.entry(reg).or_insert(1);
+    *cost = cost.saturating_add(weight);
+}
+
+fn compare_allocation_priority(
+    lhs: VirtualReg,
+    rhs: VirtualReg,
+    graph: &InterferenceGraph,
+    spill_costs: &SpillCosts,
+) -> std::cmp::Ordering {
+    let lhs_cost = u64::from(spill_costs.get(&lhs).copied().unwrap_or(1).max(1));
+    let rhs_cost = u64::from(spill_costs.get(&rhs).copied().unwrap_or(1).max(1));
+    let lhs_degree = graph_degree_score(graph, lhs);
+    let rhs_degree = graph_degree_score(graph, rhs);
+    let lhs_score = lhs_cost.saturating_mul(rhs_degree);
+    let rhs_score = rhs_cost.saturating_mul(lhs_degree);
+
+    match lhs_score.cmp(&rhs_score) {
+        std::cmp::Ordering::Greater => std::cmp::Ordering::Less,
+        std::cmp::Ordering::Less => std::cmp::Ordering::Greater,
+        std::cmp::Ordering::Equal => graph
+            .degree(InterferenceNode::Virtual(rhs))
+            .cmp(&graph.degree(InterferenceNode::Virtual(lhs)))
+            .then_with(|| lhs.index().cmp(&rhs.index())),
+    }
+}
+
+fn graph_degree_score(graph: &InterferenceGraph, reg: VirtualReg) -> u64 {
+    u64::try_from(graph.degree(InterferenceNode::Virtual(reg)))
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
+fn compute_block_weights(function: &Function) -> Vec<u32> {
+    let mut loop_depths = vec![0_u32; function.blocks.len()];
+    let labels = function.block_labels();
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for successor in block.successor_labels() {
+            let Some(&successor_index) = labels.get(successor) else {
+                continue;
+            };
+            if successor_index <= block_index {
+                for depth in &mut loop_depths[successor_index..=block_index] {
+                    *depth = depth.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    loop_depths
+        .into_iter()
+        .map(|depth| 10_u32.saturating_pow(depth))
+        .collect()
+}
+
+type MovePreferences = HashMap<VirtualReg, HashMap<MovePreference, u32>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MovePreference {
+    Virtual(VirtualReg),
+    Phys(Reg),
+}
+
+fn collect_move_preferences(function: &Function) -> MovePreferences {
+    let block_weights = compute_block_weights(function);
+    let label_to_index = function.block_labels();
+    let mut preferences = MovePreferences::new();
+    let entry_weight = block_weights.first().copied().unwrap_or(1);
+
+    for (index, param) in function.params.iter().copied().enumerate() {
+        if let Some(arg_reg) = ARG_REGS.get(index).copied() {
+            add_phys_preference(&mut preferences, param, arg_reg, entry_weight);
+        }
+    }
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let block_weight = block_weights[block_index];
+        for inst in &block.insts {
+            match inst {
+                Inst::Move { dst, src } => {
+                    add_move_preference(&mut preferences, *dst, *src, block_weight);
+                }
+                Inst::Phi { dst, incoming } => {
+                    for (pred, value) in incoming {
+                        let Operand::Reg(src) = value else {
+                            continue;
+                        };
+                        let weight = label_to_index
+                            .get(pred.as_str())
+                            .map_or(block_weight, |index| block_weights[*index]);
+                        add_move_preference(&mut preferences, *dst, *src, weight);
+                    }
+                }
+                Inst::Call { dst, args, .. } => {
+                    for (index, arg) in args.iter().enumerate() {
+                        let Some(arg_reg) = ARG_REGS.get(index).copied() else {
+                            continue;
+                        };
+                        let Operand::Reg(reg) = arg else {
+                            continue;
+                        };
+                        add_phys_preference(&mut preferences, *reg, arg_reg, block_weight);
+                    }
+                    if let Some(dst) = dst {
+                        add_phys_preference(&mut preferences, *dst, Reg::A0, block_weight);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(Terminator::Ret {
+            value: Some(Operand::Reg(reg)),
+        }) = &block.terminator
+        {
+            add_phys_preference(&mut preferences, *reg, Reg::A0, block_weight);
+        }
+    }
+
+    preferences
+}
+
+fn add_move_preference(
+    preferences: &mut MovePreferences,
+    lhs: VirtualReg,
+    rhs: VirtualReg,
+    weight: u32,
+) {
+    if lhs == rhs {
+        return;
+    }
+    add_preference_edge(preferences, lhs, MovePreference::Virtual(rhs), weight);
+    add_preference_edge(preferences, rhs, MovePreference::Virtual(lhs), weight);
+}
+
+fn add_phys_preference(preferences: &mut MovePreferences, reg: VirtualReg, phys: Reg, weight: u32) {
+    add_preference_edge(preferences, reg, MovePreference::Phys(phys), weight);
+}
+
+fn add_preference_edge(
+    preferences: &mut MovePreferences,
+    reg: VirtualReg,
+    preference: MovePreference,
+    weight: u32,
+) {
+    let weight_slot = preferences
+        .entry(reg)
+        .or_default()
+        .entry(preference)
+        .or_default();
+    *weight_slot = weight_slot.saturating_add(weight);
+}
+
+fn candidate_registers(
+    reg: VirtualReg,
+    locations: &HashMap<VirtualReg, RegLocation>,
+    move_preferences: &MovePreferences,
+) -> Vec<Reg> {
+    let mut candidates = ALLOCATABLE_REGS.to_vec();
+    let preferences = move_preferences.get(&reg);
+    candidates.sort_by(|lhs, rhs| {
+        preference_score(*rhs, preferences, locations)
+            .cmp(&preference_score(*lhs, preferences, locations))
+            .then_with(|| reg_priority(*lhs).cmp(&reg_priority(*rhs)))
+    });
+    candidates
+}
+
+fn preference_score(
+    candidate: Reg,
+    preferences: Option<&HashMap<MovePreference, u32>>,
+    locations: &HashMap<VirtualReg, RegLocation>,
+) -> u32 {
+    preferences.map_or(0, |preferences| {
+        preferences
+            .iter()
+            .filter_map(|(preference, weight)| match preference {
+                MovePreference::Phys(phys) if *phys == candidate => Some(*weight),
+                MovePreference::Virtual(reg) => match locations.get(reg) {
+                    Some(RegLocation::Phys(assigned)) if *assigned == candidate => Some(*weight),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .fold(0_u32, u32::saturating_add)
+    })
+}
+
+fn reg_priority(reg: Reg) -> usize {
+    ALLOCATABLE_REGS
+        .iter()
+        .position(|candidate| *candidate == reg)
+        .unwrap_or(ALLOCATABLE_REGS.len())
 }

@@ -1266,6 +1266,263 @@ fn backend_uses_callee_saved_registers_for_values_live_across_calls() {
 }
 
 #[test]
+fn backend_coalesces_non_interfering_move() {
+    let copied = VirtualReg(10);
+    let moved = VirtualReg(0);
+    let mut insts = vec![
+        Inst::Load {
+            dst: copied,
+            src: LoadSource::Imm(1),
+        },
+        Inst::Call {
+            dst: None,
+            callee: "touch".to_string(),
+            args: Vec::new(),
+        },
+    ];
+    insts.extend((0..64).map(|_| Inst::Store {
+        dst: Address::Global("sink".to_string()),
+        src: Operand::Reg(copied),
+    }));
+    insts.push(Inst::Move {
+        dst: moved,
+        src: copied,
+    });
+    insts.push(Inst::Store {
+        dst: Address::Global("sink".to_string()),
+        src: Operand::Reg(moved),
+    });
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts,
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Imm(0)),
+                }),
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(
+        main.location(copied).unwrap(),
+        main.location(moved).unwrap()
+    );
+}
+
+#[test]
+fn backend_coalesces_phi_edge_copy() {
+    let incoming = VirtualReg(10);
+    let phi = VirtualReg(0);
+    let mut entry_insts = vec![
+        Inst::Load {
+            dst: incoming,
+            src: LoadSource::Imm(1),
+        },
+        Inst::Call {
+            dst: None,
+            callee: "touch".to_string(),
+            args: Vec::new(),
+        },
+    ];
+    entry_insts.extend((0..64).map(|_| Inst::Store {
+        dst: Address::Global("sink".to_string()),
+        src: Operand::Reg(incoming),
+    }));
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: "entry".to_string(),
+                    insts: entry_insts,
+                    terminator: Some(Terminator::Jump {
+                        target: "merge".to_string(),
+                    }),
+                },
+                Block {
+                    label: "merge".to_string(),
+                    insts: vec![
+                        Inst::Phi {
+                            dst: phi,
+                            incoming: PhiIncoming::from([(
+                                "entry".to_string(),
+                                Operand::Reg(incoming),
+                            )]),
+                        },
+                        Inst::Store {
+                            dst: Address::Global("sink".to_string()),
+                            src: Operand::Reg(phi),
+                        },
+                    ],
+                    terminator: Some(Terminator::Ret {
+                        value: Some(Operand::Imm(0)),
+                    }),
+                },
+            ],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(
+        main.location(incoming).unwrap(),
+        main.location(phi).unwrap()
+    );
+}
+
+#[test]
+fn backend_prefers_call_arg_register_over_move_partner() {
+    let source = VirtualReg(10);
+    let arg = VirtualReg(0);
+    let insts = vec![
+        Inst::Load {
+            dst: source,
+            src: LoadSource::Imm(1),
+        },
+        Inst::Call {
+            dst: None,
+            callee: "keep_source_across_call".to_string(),
+            args: Vec::new(),
+        },
+        Inst::Move {
+            dst: arg,
+            src: source,
+        },
+        Inst::Call {
+            dst: None,
+            callee: "take_arg".to_string(),
+            args: vec![Operand::Reg(arg)],
+        },
+    ];
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts,
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(source)),
+                }),
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(main.location(source).unwrap(), RegLocation::Phys(Reg::S0));
+    assert_eq!(main.location(arg).unwrap(), RegLocation::Phys(Reg::A0));
+}
+
+#[test]
+fn backend_prefers_return_register_over_move_partner() {
+    let source = VirtualReg(10);
+    let returned = VirtualReg(0);
+    let insts = vec![
+        Inst::Load {
+            dst: source,
+            src: LoadSource::Imm(1),
+        },
+        Inst::Call {
+            dst: None,
+            callee: "keep_source_across_call".to_string(),
+            args: Vec::new(),
+        },
+        Inst::Move {
+            dst: returned,
+            src: source,
+        },
+    ];
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts,
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(returned)),
+                }),
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_eq!(main.location(source).unwrap(), RegLocation::Phys(Reg::S0));
+    assert_eq!(main.location(returned).unwrap(), RegLocation::Phys(Reg::A0));
+}
+
+#[test]
+fn backend_spill_heuristic_keeps_hot_value_in_register() {
+    let values = (0..25).map(VirtualReg).collect::<Vec<_>>();
+    let hot = values[24];
+    let mut next = 25;
+    let mut insts = values
+        .iter()
+        .copied()
+        .map(|dst| Inst::Load {
+            dst,
+            src: LoadSource::Imm(dst.index() as i32),
+        })
+        .collect::<Vec<_>>();
+    insts.extend((0..96).map(|_| Inst::Store {
+        dst: Address::Global("sink".to_string()),
+        src: Operand::Reg(hot),
+    }));
+    let mut acc = values[0];
+    for rhs in values.iter().copied().skip(1) {
+        let dst = VirtualReg(next);
+        next += 1;
+        insts.push(Inst::Binary {
+            op: BinaryOp::Add,
+            dst,
+            lhs: Operand::Reg(acc),
+            rhs: Operand::Reg(rhs),
+        });
+        acc = dst;
+    }
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts,
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(acc)),
+                }),
+            }],
+        }],
+    };
+
+    let allocation = generate_allocated_program(&ir).unwrap();
+    let main = allocation.functions.get("main").unwrap();
+
+    assert_ne!(main.location(hot).unwrap(), RegLocation::Spill);
+}
+
+#[test]
 fn backend_blocks_stack_call_args_from_arg_registers() {
     let stack_arg = VirtualReg(0);
     let mut args = (1..=8).map(Operand::Imm).collect::<Vec<_>>();
