@@ -7,6 +7,7 @@ pub fn optimize_program(mut program: Program) -> Program {
         changed |= cleanup::remove_unreachable_blocks(&mut program);
         changed |= cleanup::remove_empty_blocks(&mut program);
         changed |= cleanup::simplify_trivial_branches(&mut program);
+        changed |= cleanup::merge_linear_blocks(&mut program);
         changed |= mem2reg::promote_memory_to_registers(&mut program);
         changed |= phi::simplify_phis(&mut program);
         changed |= cleanup::split_phi_edges(&mut program);
@@ -15,6 +16,7 @@ pub fn optimize_program(mut program: Program) -> Program {
         changed |= simplify::simplify_instructions(&mut program);
         changed |= cse::eliminate_common_expressions(&mut program);
         changed |= dce::eliminate_dead_code(&mut program);
+        changed |= cleanup::remove_unused_objects(&mut program);
         if !changed {
             break;
         }

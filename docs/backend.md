@@ -104,7 +104,7 @@ Spilled virtual registers are not assigned stack slots by the allocator itself. 
 5. stack slots for spilled virtual registers
 6. stack slots for used callee-saved registers
 
-Before assigning source-object stack slots, the frame pass scans the remaining IR instructions and only keeps objects still referenced by direct object loads, stores, zeroing, or address materialization. Objects left behind in `Function::objects` after optimization do not reserve stack space.
+The optimizer prunes `Function::objects` entries that no remaining IR instruction references. Frame layout therefore assigns stack slots to the source objects still listed on the function instead of repeating object-liveness filtering in the backend.
 
 Function parameters are moved from ABI locations (`a0-a7` or caller stack slots) into their allocated virtual-register location before the body blocks execute.
 

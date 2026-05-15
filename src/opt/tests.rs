@@ -2,7 +2,7 @@ use crate::ir::{
     Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Object, Operand, PhiIncoming,
     Program, Terminator, VirtualReg,
 };
-use crate::opt::optimize_program;
+use crate::opt::{cleanup, optimize_program};
 
 fn program_with_blocks(blocks: Vec<Block>) -> Program {
     Program {
@@ -34,6 +34,84 @@ fn object(id: u32, name: &str) -> Object {
         name: name.into(),
         size: 4,
     }
+}
+
+#[test]
+fn cleanup_removes_objects_not_referenced_by_insts() {
+    let unused = object(1, "unused");
+    let loaded = object(2, "loaded");
+    let addressed = object(3, "addressed");
+    let stored = object(4, "stored");
+    let zeroed = object(5, "zeroed");
+    let load_reg = VirtualReg(1);
+    let address_reg = VirtualReg(2);
+    let mut program = program_with_objects(
+        vec![
+            unused.clone(),
+            loaded.clone(),
+            addressed.clone(),
+            stored.clone(),
+            zeroed.clone(),
+        ],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: load_reg,
+                    src: LoadSource::Address(Address::Object(loaded.clone())),
+                },
+                Inst::AddrOf {
+                    dst: address_reg,
+                    src: addressed.clone(),
+                },
+                Inst::Store {
+                    dst: Address::Object(stored.clone()),
+                    src: Operand::Imm(1),
+                },
+                Inst::Zero {
+                    dst: Address::Object(zeroed.clone()),
+                    size: 4,
+                },
+            ],
+            terminator: Some(Terminator::Ret { value: None }),
+        }],
+    );
+
+    assert!(cleanup::remove_unused_objects(&mut program));
+
+    assert_eq!(
+        program.functions[0].objects,
+        vec![loaded, addressed, stored, zeroed]
+    );
+}
+
+#[test]
+fn optimize_removes_objects_after_mem2reg_eliminates_references() {
+    let scalar = object(1, "x");
+    let value = VirtualReg(1);
+    let program = program_with_objects(
+        vec![scalar.clone()],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Object(scalar.clone()),
+                    src: Operand::Imm(9),
+                },
+                Inst::Load {
+                    dst: value,
+                    src: LoadSource::Address(Address::Object(scalar)),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(value)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+
+    assert!(program.functions[0].objects.is_empty());
 }
 
 fn empty_jump(label: &str, target: &str) -> Block {
@@ -72,12 +150,12 @@ fn removes_empty_blocks() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "next"]
+        vec!["entry"]
     );
     assert_eq!(
         blocks[0].terminator,
-        Some(Terminator::Jump {
-            target: "next".into()
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(0))
         })
     );
 }
@@ -89,6 +167,199 @@ fn keeps_entry_block_even_when_empty_jump() {
     let program = optimize_program(program);
 
     assert_eq!(program.functions[0].blocks[0].label, "entry");
+    assert_eq!(program.functions[0].blocks.len(), 1);
+}
+
+#[test]
+fn merges_entry_with_unique_successor_branch() {
+    let cond = VirtualReg(1);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "next"),
+        Block {
+            label: "next".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        ret("then", 1),
+        ret("else", 0),
+    ]);
+    program.functions[0].params.push(cond);
+
+    let program = optimize_program(program);
+    let blocks = &program.functions[0].blocks;
+
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "then", "else"]
+    );
+    assert_eq!(
+        blocks[0].terminator,
+        Some(Terminator::Branch {
+            cond: Operand::Reg(cond),
+            then_bb: "then".into(),
+            else_bb: "else".into(),
+        })
+    );
+}
+
+#[test]
+fn merges_linear_block_with_instructions_and_return() {
+    let value = VirtualReg(1);
+    let program = program_with_blocks(vec![
+        empty_jump("entry", "body"),
+        Block {
+            label: "body".into(),
+            insts: vec![Inst::Load {
+                dst: value,
+                src: LoadSource::Imm(4),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(value)),
+            }),
+        },
+    ]);
+
+    let program = optimize_program(program);
+    let blocks = &program.functions[0].blocks;
+
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry"]
+    );
+    assert_eq!(
+        blocks[0].terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(4))
+        })
+    );
+}
+
+#[test]
+fn rewrites_successor_phi_when_merging_linear_block() {
+    let cond = VirtualReg(1);
+    let merged = VirtualReg(2);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "body"),
+        Block {
+            label: "body".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: Operand::Reg(cond),
+                then_bb: "merge".into(),
+                else_bb: "side".into(),
+            }),
+        },
+        empty_jump("side", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: PhiIncoming::from([
+                    ("body".into(), Operand::Imm(1)),
+                    ("side".into(), Operand::Imm(2)),
+                ]),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+    program.functions[0].params.push(cond);
+
+    assert!(cleanup::merge_linear_blocks(&mut program));
+
+    let blocks = &program.functions[0].blocks;
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "side", "merge"]
+    );
+    assert_eq!(
+        blocks[0].terminator,
+        Some(Terminator::Branch {
+            cond: Operand::Reg(cond),
+            then_bb: "merge".into(),
+            else_bb: "side".into(),
+        })
+    );
+    let Inst::Phi { incoming, .. } = &blocks[2].insts[0] else {
+        panic!("expected phi");
+    };
+    assert_eq!(incoming.get("entry"), Some(&Operand::Imm(1)));
+    assert_eq!(incoming.get("side"), Some(&Operand::Imm(2)));
+    assert!(!incoming.contains_key("body"));
+}
+
+#[test]
+fn does_not_merge_linear_block_that_contains_phi() {
+    let merged = VirtualReg(1);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: PhiIncoming::from([("entry".into(), Operand::Imm(1))]),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    assert!(!cleanup::merge_linear_blocks(&mut program));
+    assert_eq!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "merge"]
+    );
+}
+
+#[test]
+fn does_not_merge_when_successor_phi_would_get_duplicate_incoming() {
+    let merged = VirtualReg(1);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "body"),
+        empty_jump("body", "merge"),
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Phi {
+                dst: merged,
+                incoming: PhiIncoming::from([
+                    ("entry".into(), Operand::Imm(1)),
+                    ("body".into(), Operand::Imm(2)),
+                ]),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged)),
+            }),
+        },
+    ]);
+
+    assert!(!cleanup::merge_linear_blocks(&mut program));
+    assert_eq!(
+        program.functions[0]
+            .blocks
+            .iter()
+            .map(|block| block.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["entry", "body", "merge"]
+    );
 }
 
 #[test]
@@ -107,7 +378,7 @@ fn removes_unreachable_blocks() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "next"]
+        vec!["entry"]
     );
 }
 
@@ -142,14 +413,10 @@ fn removes_unreachable_phi_incoming_values() {
 
     let program = optimize_program(program);
 
-    let merge = program.functions[0]
-        .blocks
-        .iter()
-        .find(|block| block.label == "merge")
-        .unwrap();
-    assert!(merge.insts.is_empty());
+    let entry = &program.functions[0].blocks[0];
+    assert!(entry.insts.is_empty());
     assert_eq!(
-        merge.terminator,
+        entry.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Reg(live))
         })
@@ -182,11 +449,11 @@ fn rewrites_phi_predecessor_for_single_pred_empty_jump() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "merge"]
+        vec!["entry"]
     );
-    assert!(blocks[1].insts.is_empty());
+    assert!(blocks[0].insts.is_empty());
     assert_eq!(
-        blocks[1].terminator,
+        blocks[0].terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Imm(7))
         })
@@ -229,10 +496,10 @@ fn keeps_multi_pred_empty_jump_before_phi_target() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "merge"]
+        vec!["entry"]
     );
     assert_eq!(
-        program.functions[0].blocks[1].terminator,
+        program.functions[0].blocks[0].terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Imm(0))
         })
@@ -293,7 +560,7 @@ fn loops_until_dce_exposes_empty_blocks() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "exit"]
+        vec!["entry"]
     );
 }
 
@@ -1190,15 +1457,11 @@ fn propagates_same_constant_through_phi() {
     ]);
 
     let program = optimize_program(program);
-    let merge = program.functions[0]
-        .blocks
-        .iter()
-        .find(|block| block.label == "merge")
-        .unwrap();
+    let entry = &program.functions[0].blocks[0];
 
-    assert!(merge.insts.is_empty());
+    assert!(entry.insts.is_empty());
     assert_eq!(
-        merge.terminator,
+        entry.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Imm(7))
         })
@@ -1280,12 +1543,12 @@ fn simplifies_constant_branches_and_removes_dead_side() {
             .iter()
             .map(|block| block.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["entry", "else"]
+        vec!["entry"]
     );
     assert_eq!(
         program.functions[0].blocks[0].terminator,
-        Some(Terminator::Jump {
-            target: "else".into()
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(2))
         })
     );
 }
@@ -1311,8 +1574,8 @@ fn simplifies_branch_with_matching_targets() {
 
     assert_eq!(
         program.functions[0].blocks[0].terminator,
-        Some(Terminator::Jump {
-            target: "exit".into()
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(0))
         })
     );
 }
@@ -1405,19 +1668,13 @@ fn eliminates_common_binary_expression_across_blocks() {
         .iter()
         .find(|block| block.label == "entry")
         .unwrap();
-    let next = program.functions[0]
-        .blocks
-        .iter()
-        .find(|block| block.label == "next")
-        .unwrap();
 
     assert!(matches!(
         entry.insts.as_slice(),
         [Inst::Binary { dst, .. }] if *dst == first
     ));
-    assert!(next.insts.is_empty());
     assert_eq!(
-        next.terminator,
+        entry.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Reg(first))
         })
@@ -1724,14 +1981,10 @@ fn keeps_merge_expression_when_predecessor_leaders_differ() {
     program.functions[0].params.extend([cond, lhs, rhs]);
 
     let program = optimize_program(program);
-    let merge = program.functions[0]
-        .blocks
-        .iter()
-        .find(|block| block.label == "merge")
-        .unwrap();
+    let entry = &program.functions[0].blocks[0];
 
     assert!(matches!(
-        merge.insts.as_slice(),
+        entry.insts.as_slice(),
         [Inst::Binary {
             op: BinaryOp::Add,
             dst,
@@ -1739,7 +1992,7 @@ fn keeps_merge_expression_when_predecessor_leaders_differ() {
         }] if *dst == merged_sum
     ));
     assert_eq!(
-        merge.terminator,
+        entry.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Reg(merged_sum))
         })

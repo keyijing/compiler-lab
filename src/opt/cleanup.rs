@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{Block, Function, Inst, Program, Terminator};
+use crate::ir::{Address, Block, Function, Inst, LoadSource, Object, Program, Terminator};
 
 pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
     let mut changed = false;
@@ -28,6 +28,52 @@ pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
         }
     }
     changed
+}
+
+pub(super) fn remove_unused_objects(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        let used_objects = collect_used_objects(function);
+        let old_len = function.objects.len();
+        function
+            .objects
+            .retain(|object| used_objects.contains(object));
+        changed |= function.objects.len() != old_len;
+    }
+    changed
+}
+
+fn collect_used_objects(function: &Function) -> HashSet<Object> {
+    let mut objects = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Load {
+                    src: LoadSource::Address(Address::Object(object)),
+                    ..
+                }
+                | Inst::AddrOf { src: object, .. }
+                | Inst::Store {
+                    dst: Address::Object(object),
+                    ..
+                }
+                | Inst::Zero {
+                    dst: Address::Object(object),
+                    ..
+                } => {
+                    objects.insert(object.clone());
+                }
+                Inst::Load { .. }
+                | Inst::Move { .. }
+                | Inst::Store { .. }
+                | Inst::Zero { .. }
+                | Inst::Phi { .. }
+                | Inst::Binary { .. }
+                | Inst::Call { .. } => {}
+            }
+        }
+    }
+    objects
 }
 
 fn reachable_block_labels(function: &Function) -> HashSet<String> {
@@ -108,6 +154,22 @@ pub(super) fn simplify_trivial_branches(program: &mut Program) -> bool {
     changed
 }
 
+pub(super) fn merge_linear_blocks(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        loop {
+            let Some((predecessor_index, target_index)) = find_linear_merge_candidate(function)
+            else {
+                break;
+            };
+
+            merge_linear_block(function, predecessor_index, target_index);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(super) fn split_phi_edges(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
@@ -173,6 +235,84 @@ pub(super) fn split_phi_edges(program: &mut Program) -> bool {
     changed
 }
 
+fn find_linear_merge_candidate(function: &Function) -> Option<(usize, usize)> {
+    (0..function.blocks.len()).find_map(|predecessor_index| {
+        let predecessor = &function.blocks[predecessor_index];
+        let Some(Terminator::Jump { target }) = &predecessor.terminator else {
+            return None;
+        };
+        let target_index = function
+            .blocks
+            .iter()
+            .position(|block| block.label == *target)?;
+        can_merge_linear_block(function, predecessor_index, target_index)
+            .then_some((predecessor_index, target_index))
+    })
+}
+
+fn can_merge_linear_block(
+    function: &Function,
+    predecessor_index: usize,
+    target_index: usize,
+) -> bool {
+    if target_index == 0 || predecessor_index == target_index {
+        return false;
+    }
+
+    let predecessor = &function.blocks[predecessor_index];
+    let target = &function.blocks[target_index];
+    if target
+        .insts
+        .iter()
+        .any(|inst| matches!(inst, Inst::Phi { .. }))
+    {
+        return false;
+    }
+    if target
+        .successor_labels()
+        .into_iter()
+        .any(|label| label == target.label)
+    {
+        return false;
+    }
+
+    let predecessors = predecessors_of(function, &target.label);
+    if predecessors.len() != 1 || predecessors[0] != predecessor.label {
+        return false;
+    }
+
+    target.successor_labels().into_iter().all(|successor| {
+        can_rewrite_phi_predecessor(function, successor, &target.label, &predecessor.label)
+    })
+}
+
+fn merge_linear_block(function: &mut Function, predecessor_index: usize, target_index: usize) {
+    let predecessor_label = function.blocks[predecessor_index].label.clone();
+    let target_label = function.blocks[target_index].label.clone();
+    let successors = function.blocks[target_index]
+        .successor_labels()
+        .into_iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let target_insts = std::mem::take(&mut function.blocks[target_index].insts);
+    let target_terminator = function.blocks[target_index].terminator.take();
+
+    function.blocks.remove(target_index);
+    let predecessor_index = if predecessor_index > target_index {
+        predecessor_index - 1
+    } else {
+        predecessor_index
+    };
+    function.blocks[predecessor_index]
+        .insts
+        .extend(target_insts);
+    function.blocks[predecessor_index].terminator = target_terminator;
+
+    for successor in successors {
+        rewrite_phi_predecessor(function, &successor, &target_label, &predecessor_label);
+    }
+}
+
 fn can_remove(function: &Function, block_index: usize) -> bool {
     let block = &function.blocks[block_index];
     if !block.insts.is_empty() {
@@ -226,6 +366,24 @@ fn can_remove(function: &Function, block_index: usize) -> bool {
             return false;
         };
         incoming.contains_key(&predecessors[0])
+    })
+}
+
+fn can_rewrite_phi_predecessor(
+    function: &Function,
+    target: &str,
+    old_pred: &str,
+    new_pred: &str,
+) -> bool {
+    let Some(target_block) = function.blocks.iter().find(|block| block.label == target) else {
+        return false;
+    };
+
+    target_block.insts.iter().all(|inst| {
+        let Inst::Phi { incoming, .. } = inst else {
+            return true;
+        };
+        !incoming.contains_key(old_pred) || !incoming.contains_key(new_pred)
     })
 }
 

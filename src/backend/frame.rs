@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::backend::regalloc::{FunctionAllocation, RegLocation};
-use crate::ir::{Address, Function, Inst, LoadSource, Object, VirtualReg};
+use crate::ir::{Function, Inst, Object, VirtualReg};
 
 #[derive(Clone, Copy, Debug)]
 pub struct StackSlot {
@@ -43,12 +43,7 @@ pub fn layout_frame(
         .map_err(|_| BackendError::lowering("stack argument area is too large"))?;
     offset += outgoing_arg_area;
 
-    let used_objects = collect_used_objects(function);
-    for object in function
-        .objects
-        .iter()
-        .filter(|object| used_objects.contains(*object))
-    {
+    for object in &function.objects {
         offset = align_up(offset, 4);
         frame.object_slots.insert(
             object.clone(),
@@ -108,39 +103,6 @@ pub fn layout_frame(
     Ok(frame)
 }
 
-fn collect_used_objects(function: &Function) -> HashSet<Object> {
-    let mut objects = HashSet::new();
-    for block in &function.blocks {
-        for inst in &block.insts {
-            match inst {
-                Inst::Load {
-                    src: LoadSource::Address(Address::Object(object)),
-                    ..
-                }
-                | Inst::AddrOf { src: object, .. }
-                | Inst::Store {
-                    dst: Address::Object(object),
-                    ..
-                }
-                | Inst::Zero {
-                    dst: Address::Object(object),
-                    ..
-                } => {
-                    objects.insert(object.clone());
-                }
-                Inst::Load { .. }
-                | Inst::Move { .. }
-                | Inst::Store { .. }
-                | Inst::Zero { .. }
-                | Inst::Phi { .. }
-                | Inst::Binary { .. }
-                | Inst::Call { .. } => {}
-            }
-        }
-    }
-    objects
-}
-
 fn align_up(value: usize, align: usize) -> usize {
     let remainder = value % align;
     if remainder == 0 {
@@ -154,10 +116,10 @@ fn align_up(value: usize, align: usize) -> usize {
 mod tests {
     use super::*;
 
-    use crate::ir::{Block, Operand};
+    use crate::ir::{Address, Block, Operand};
 
     #[test]
-    fn layout_frame_skips_objects_not_referenced_by_insts() {
+    fn layout_frame_allocates_listed_objects() {
         let unused = Object {
             id: 0,
             name: "unused".to_string(),
@@ -184,8 +146,8 @@ mod tests {
 
         let frame = layout_frame(&function, &FunctionAllocation::default()).unwrap();
 
-        assert!(!frame.object_slots.contains_key(&unused));
-        assert_eq!(frame.object_slots.get(&used).unwrap().offset, 0);
-        assert_eq!(frame.size, 16);
+        assert_eq!(frame.object_slots.get(&unused).unwrap().offset, 0);
+        assert_eq!(frame.object_slots.get(&used).unwrap().offset, 1024);
+        assert_eq!(frame.size, 1040);
     }
 }

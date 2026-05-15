@@ -53,14 +53,16 @@ Responsibilities:
 1. remove unreachable blocks
 2. remove empty blocks that only forward through an unconditional `Jump`
 3. simplify branches whose true and false successors are the same block
-4. promote safe scalar source objects to SSA virtual registers
-5. simplify redundant `Phi` nodes exposed by promotion or cleanup
-6. split conditional edges that feed `Phi` nodes
-7. constant propagation and folding
-8. simplify redundant `Phi` nodes exposed by constant propagation
-9. local instruction simplification
-10. value-numbered common subexpression elimination
-11. dead code elimination
+4. merge linear single-predecessor blocks
+5. promote safe scalar source objects to SSA virtual registers
+6. simplify redundant `Phi` nodes exposed by promotion or cleanup
+7. split conditional edges that feed `Phi` nodes
+8. constant propagation and folding
+9. simplify redundant `Phi` nodes exposed by constant propagation
+10. local instruction simplification
+11. value-numbered common subexpression elimination
+12. dead code elimination
+13. remove source objects no longer referenced by IR instructions
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -86,6 +88,10 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 The cleanup module also splits conditional edges that feed `Phi` nodes. A branch edge like `B -> C` becomes `B -> S -> C`, and `Phi` incoming predecessor labels are updated from `B` to `S`. This keeps backend phi copies on unconditional jump edges.
 
 Cleanup also normalizes branches whose true and false targets are the same block into a plain `Jump`. This runs after empty-block removal because forwarding-block rewrites can turn two distinct branch targets into the same target. Running this normalization before mem2reg keeps phi placement from seeing duplicate logical predecessor edges.
+
+Cleanup also merges linear blocks shaped like `A: jump B` when `B` has exactly one predecessor, does not contain `Phi` nodes, and can be removed without creating duplicate successor `Phi` incoming entries. The merged block keeps `A`'s label, appends `B`'s instructions, adopts `B`'s terminator, and rewrites successor `Phi` incoming predecessor labels from `B` to `A` when needed.
+
+Cleanup also prunes `Function::objects` entries that no remaining instruction references through direct object loads, stores, zeros, or `AddrOf`. This keeps optimized IR object lists aligned with backend frame layout instead of making frame layout rediscover unused source objects.
 
 ## 5. Constant Propagation
 
@@ -113,7 +119,7 @@ At multi-predecessor block entries, the data-flow merge uses a preallocated `Phi
 
 Because phi placement is data-flow based rather than dominance-frontier/liveness pruned, mem2reg can create phi nodes at multi-predecessor blocks where a pruned SSA construction would not. Later phi simplification, DCE, and fixed-point cleanup remove many of them, but some extra phi/copy traffic can survive when the merged value is still live and the backend cannot coalesce the resulting moves.
 
-This pass does not remove entries from `Function::objects`; unused stack objects are skipped later by frame layout. An optimized IR dump can therefore still list source objects that no instruction references.
+This pass does not remove entries from `Function::objects` directly. Later cleanup prunes source objects that no remaining IR instruction references, so optimized IR dumps do not list stack objects that frame layout will never allocate.
 
 ## 7. Phi Simplification
 
@@ -192,7 +198,7 @@ After the required set is known, `dce.rs` removes every unmarked instruction in 
 
 The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
 
-1. CFG cleanup removes unreachable and forwarding blocks, but it still does not do full jump threading, branch-to-branch simplification, or general linear block merging.
+1. CFG cleanup removes unreachable, forwarding, and simple linear blocks, but it still does not do full jump threading or branch-to-branch simplification.
 2. Constant propagation is path-insensitive. It can fold branches after constants are proven, but it does not combine reachability and constants the way sparse conditional constant propagation would.
 3. Local simplification covers common identities but is not a complete algebraic simplifier.
 4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
@@ -203,7 +209,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 
 The next optimization work should proceed in small, verifiable steps:
 
-1. Strengthen CFG cleanup with jump threading and linear block merging, while preserving the backend constraint that phi copies sit on unconditional jump edges.
+1. Strengthen CFG cleanup with jump threading and branch-to-branch simplification, while preserving the backend constraint that phi copies sit on unconditional jump edges.
 2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
 3. Split copy propagation out from value-numbered CSE so move and phi cleanup can be simpler and more predictable.
 4. Add alias-safe direct-object load forwarding and stronger dead-store elimination for non-escaping objects.
