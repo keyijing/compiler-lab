@@ -9,8 +9,8 @@ use crate::backend::{
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, Program, Terminator,
-    VirtualReg, generate_program_with_analysis,
+    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, PhiIncoming, Program,
+    Terminator, VirtualReg, generate_program_with_analysis,
 };
 use crate::opt::optimize_program;
 use crate::sema::analyze_comp_unit;
@@ -78,6 +78,83 @@ fn lower_mem2reg_phi_on_conditional_edge_to_riscv() {
 
     assert!(asm.contains("main_phi_edge.0"));
     assert!(asm.contains("ret"));
+}
+
+#[test]
+fn emits_phi_edge_copies_as_parallel_assignments() {
+    let old_a = VirtualReg(1);
+    let old_b = VirtualReg(2);
+    let new_a = VirtualReg(3);
+    let new_b = VirtualReg(4);
+    let program = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: "entry".to_string(),
+                    insts: vec![
+                        Inst::Load {
+                            dst: old_a,
+                            src: LoadSource::Imm(1),
+                        },
+                        Inst::Load {
+                            dst: old_b,
+                            src: LoadSource::Imm(2),
+                        },
+                    ],
+                    terminator: Some(Terminator::Jump {
+                        target: "header".to_string(),
+                    }),
+                },
+                Block {
+                    label: "header".to_string(),
+                    insts: vec![
+                        Inst::Phi {
+                            dst: new_a,
+                            incoming: vec![PhiIncoming {
+                                pred: "entry".to_string(),
+                                value: Operand::Reg(old_a),
+                            }],
+                        },
+                        Inst::Phi {
+                            dst: new_b,
+                            incoming: vec![PhiIncoming {
+                                pred: "entry".to_string(),
+                                value: Operand::Reg(old_b),
+                            }],
+                        },
+                    ],
+                    terminator: Some(Terminator::Ret {
+                        value: Some(Operand::Reg(new_a)),
+                    }),
+                },
+            ],
+        }],
+    };
+    let allocations = AllocatedProgram {
+        functions: HashMap::from([(
+            "main".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (old_a, RegLocation::Phys(Reg::A1)),
+                    (old_b, RegLocation::Phys(Reg::A0)),
+                    (new_a, RegLocation::Phys(Reg::A0)),
+                    (new_b, RegLocation::Phys(Reg::A1)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&program, &allocations)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("mv t0, a1\n  mv a1, a0\n  mv a0, t0"));
 }
 
 #[test]

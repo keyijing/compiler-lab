@@ -25,6 +25,18 @@ const JUMP_RANGE_BYTES: i32 = 1_048_576;
 
 type PhiCopies = HashMap<(String, String), Vec<(VirtualReg, Operand)>>;
 
+#[derive(Clone, Debug)]
+enum PhiCopySrc {
+    Operand(Operand),
+    Temp(Reg),
+}
+
+#[derive(Clone, Debug)]
+struct PhiCopy {
+    dst: VirtualReg,
+    src: PhiCopySrc,
+}
+
 pub fn emit_asm_program(
     program: &Program,
     allocations: &AllocatedProgram,
@@ -131,7 +143,7 @@ impl FunctionEmitter<'_> {
             emit_add_imm(&mut prologue, Reg::Sp, Reg::Sp, -self.frame.size);
         }
         if let Some(slot) = self.frame.ra_slot {
-            self.store_stack(&mut prologue, Reg::Ra, slot.offset)?;
+            self.store_stack(&mut prologue, Reg::Ra, slot.offset, &[])?;
         }
         for reg in &self.allocation.used_callee_saved {
             let slot = self
@@ -140,19 +152,20 @@ impl FunctionEmitter<'_> {
                 .get(reg)
                 .copied()
                 .ok_or_else(|| BackendError::lowering("missing saved-register stack slot"))?;
-            self.store_stack(&mut prologue, *reg, slot.offset)?;
+            self.store_stack(&mut prologue, *reg, slot.offset, &[])?;
         }
         for (index, param) in self.function.params.iter().copied().enumerate() {
             if index < ARG_REGS.len() {
-                self.store_vreg(&mut prologue, ARG_REGS[index], param)?;
+                self.store_vreg(&mut prologue, ARG_REGS[index], param, &[])?;
             } else {
                 let dst = self.select_reg_for_vreg(param)?;
                 self.load_stack(
                     &mut prologue,
                     dst,
                     self.frame.size + ((index - ARG_REGS.len()) as i32) * 4,
+                    &[],
                 )?;
-                self.store_vreg(&mut prologue, dst, param)?;
+                self.store_vreg(&mut prologue, dst, param, &[])?;
             }
         }
         Ok(prologue)
@@ -167,10 +180,10 @@ impl FunctionEmitter<'_> {
                 .get(reg)
                 .copied()
                 .ok_or_else(|| BackendError::lowering("missing saved-register stack slot"))?;
-            self.load_stack(&mut epilogue, *reg, slot.offset)?;
+            self.load_stack(&mut epilogue, *reg, slot.offset, &[])?;
         }
         if let Some(slot) = self.frame.ra_slot {
-            self.load_stack(&mut epilogue, Reg::Ra, slot.offset)?;
+            self.load_stack(&mut epilogue, Reg::Ra, slot.offset, &[])?;
         }
         if self.frame.size != 0 {
             emit_add_imm(&mut epilogue, Reg::Sp, Reg::Sp, self.frame.size);
@@ -203,8 +216,8 @@ impl FunctionEmitter<'_> {
             Inst::Phi { .. } => Ok(()),
             Inst::Move { dst, src } => {
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
-                let src_reg = self.load_operand(out, &Operand::Reg(*src), Some(dst_reg))?;
-                self.store_vreg(out, src_reg, *dst)
+                let src_reg = self.load_operand(out, &Operand::Reg(*src), Some(dst_reg), &[])?;
+                self.store_vreg(out, src_reg, *dst, &[])
             }
             Inst::Load { dst, src } => {
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
@@ -226,7 +239,7 @@ impl FunctionEmitter<'_> {
                         label: label.clone(),
                     }),
                 }
-                self.store_vreg(out, dst_reg, *dst)
+                self.store_vreg(out, dst_reg, *dst, &[])
             }
             Inst::AddrOf { dst, src } => {
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
@@ -237,10 +250,10 @@ impl FunctionEmitter<'_> {
                     .copied()
                     .ok_or_else(|| BackendError::lowering("missing stack object slot"))?;
                 emit_add_imm(out, dst_reg, Reg::Sp, slot.offset);
-                self.store_vreg(out, dst_reg, *dst)
+                self.store_vreg(out, dst_reg, *dst, &[])
             }
             Inst::Store { dst, src } => {
-                let src_reg = self.load_operand(out, src, None)?;
+                let src_reg = self.load_operand(out, src, None, &[])?;
                 let preserved = [src_reg];
                 let addr = self.lower_address(out, dst, &preserved)?;
                 out.push(AsmInst::Sw {
@@ -254,17 +267,17 @@ impl FunctionEmitter<'_> {
             Inst::Binary { op, dst, lhs, rhs } => self.emit_binary_inst(out, *op, *dst, lhs, rhs),
             Inst::Call { dst, callee, args } => {
                 for (index, arg) in args.iter().enumerate().take(ARG_REGS.len()) {
-                    self.load_operand(out, arg, Some(ARG_REGS[index]))?;
+                    self.load_operand(out, arg, Some(ARG_REGS[index]), &[])?;
                 }
                 for (index, arg) in args.iter().enumerate().skip(ARG_REGS.len()) {
-                    let arg_reg = self.load_operand(out, arg, None)?;
-                    self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4)?;
+                    let arg_reg = self.load_operand(out, arg, None, &[])?;
+                    self.store_stack(out, arg_reg, ((index - ARG_REGS.len()) as i32) * 4, &[])?;
                 }
                 out.push(AsmInst::Call {
                     label: callee.clone(),
                 });
                 if let Some(dst) = dst {
-                    self.store_vreg(out, Reg::A0, *dst)?;
+                    self.store_vreg(out, Reg::A0, *dst, &[])?;
                 }
                 Ok(())
             }
@@ -296,7 +309,7 @@ impl FunctionEmitter<'_> {
                         "phi copies on conditional edges require edge splitting",
                     ));
                 }
-                let cond_reg = self.load_operand(out, cond, None)?;
+                let cond_reg = self.load_operand(out, cond, None, &[])?;
                 out.push(AsmInst::Bnez {
                     rs: cond_reg,
                     label: then_bb.clone(),
@@ -315,7 +328,7 @@ impl FunctionEmitter<'_> {
             }
             Terminator::Ret { value } => {
                 if let Some(value) = value.as_ref() {
-                    self.load_operand(out, value, Some(Reg::A0))?;
+                    self.load_operand(out, value, Some(Reg::A0), &[])?;
                 }
                 out.push(AsmInst::J {
                     label: self.exit_label.clone(),
@@ -334,15 +347,99 @@ impl FunctionEmitter<'_> {
         let Some(edge_copies) = self.phi_copies.get(&(pred.to_string(), succ.to_string())) else {
             return Ok(());
         };
+        let mut pending = Vec::new();
         for (dst, src) in edge_copies {
-            let preferred_dst = match self.allocation.location(*dst)? {
-                RegLocation::Phys(reg) => Some(reg),
-                RegLocation::Spill => None,
+            let is_self = match src {
+                Operand::Reg(src) => {
+                    match (
+                        self.allocation.location(*dst)?,
+                        self.allocation.location(*src)?,
+                    ) {
+                        (RegLocation::Phys(dst), RegLocation::Phys(src)) => dst == src,
+                        (RegLocation::Spill, RegLocation::Spill) => dst == src,
+                        _ => false,
+                    }
+                }
+                Operand::Imm(_) => false,
             };
-            let src_reg = self.load_operand(out, src, preferred_dst)?;
-            self.store_vreg(out, src_reg, *dst)?;
+            if is_self {
+                continue;
+            }
+            pending.push(PhiCopy {
+                dst: *dst,
+                src: PhiCopySrc::Operand(src.clone()),
+            });
+        }
+
+        while !pending.is_empty() {
+            let mut ready = None;
+            for (index, copy) in pending.iter().enumerate() {
+                let RegLocation::Phys(dst) = self.allocation.location(copy.dst)? else {
+                    ready = Some(index);
+                    break;
+                };
+                if !pending.iter().try_fold(false, |used, pending_copy| {
+                    if used {
+                        Ok(true)
+                    } else {
+                        self.phi_copy_source_reg(&pending_copy.src)
+                            .map(|src| src == Some(dst))
+                    }
+                })? {
+                    ready = Some(index);
+                    break;
+                }
+            }
+            if let Some(index) = ready {
+                let copy = pending.remove(index);
+                let preserved = phi_copy_temps(&pending);
+                self.emit_phi_copy(out, copy, &preserved)?;
+                continue;
+            }
+
+            let mut cycle_src = None;
+            for (index, copy) in pending.iter().enumerate() {
+                if let Some(src) = self.phi_copy_source_reg(&copy.src)? {
+                    cycle_src = Some((index, src));
+                    break;
+                }
+            }
+            let (index, src) = cycle_src
+                .ok_or_else(|| BackendError::lowering("could not resolve phi copy cycle"))?;
+            let temp = choose_scratch(&phi_copy_temps(&pending));
+            out.push(AsmInst::Mv { rd: temp, rs: src });
+            pending[index].src = PhiCopySrc::Temp(temp);
         }
         Ok(())
+    }
+
+    fn emit_phi_copy(
+        &self,
+        out: &mut Vec<AsmInst>,
+        copy: PhiCopy,
+        preserved: &[Reg],
+    ) -> Result<(), BackendError> {
+        let src = match copy.src {
+            PhiCopySrc::Operand(operand) => {
+                let preferred_dst = match self.allocation.location(copy.dst)? {
+                    RegLocation::Phys(reg) => Some(reg),
+                    RegLocation::Spill => None,
+                };
+                self.load_operand(out, &operand, preferred_dst, preserved)?
+            }
+            PhiCopySrc::Temp(reg) => reg,
+        };
+        self.store_vreg(out, src, copy.dst, preserved)
+    }
+
+    fn phi_copy_source_reg(&self, src: &PhiCopySrc) -> Result<Option<Reg>, BackendError> {
+        match src {
+            PhiCopySrc::Operand(Operand::Reg(reg)) => match self.allocation.location(*reg)? {
+                RegLocation::Phys(reg) => Ok(Some(reg)),
+                RegLocation::Spill => Ok(None),
+            },
+            PhiCopySrc::Operand(Operand::Imm(_)) | PhiCopySrc::Temp(_) => Ok(None),
+        }
     }
 
     fn emit_binary_inst(
@@ -355,20 +452,20 @@ impl FunctionEmitter<'_> {
     ) -> Result<(), BackendError> {
         let dst_reg = self.select_reg_for_vreg(dst)?;
         if let Some((src, imm)) = commutative_imm_operand(op, lhs, rhs) {
-            let src_reg = self.load_operand(out, src, None)?;
+            let src_reg = self.load_operand(out, src, None, &[])?;
             emit_commutative_binary_imm(op, out, dst_reg, src_reg, imm);
-            return self.store_vreg(out, dst_reg, dst);
+            return self.store_vreg(out, dst_reg, dst, &[]);
         }
         if let Some(imm) = rhs_imm_operand(op, rhs) {
-            let lhs_reg = self.load_operand(out, lhs, None)?;
+            let lhs_reg = self.load_operand(out, lhs, None, &[])?;
             emit_rhs_binary_imm(op, out, dst_reg, lhs_reg, imm);
-            return self.store_vreg(out, dst_reg, dst);
+            return self.store_vreg(out, dst_reg, dst, &[]);
         }
 
         let lhs_reg = self.load_binary_operand(out, lhs, &[dst_reg])?;
         let rhs_reg = self.load_binary_operand(out, rhs, &[dst_reg, lhs_reg])?;
         emit_binary(op, out, dst_reg, lhs_reg, rhs_reg);
-        self.store_vreg(out, dst_reg, dst)
+        self.store_vreg(out, dst_reg, dst, &[])
     }
 
     fn emit_zero_memory(
@@ -429,6 +526,7 @@ impl FunctionEmitter<'_> {
         out: &mut Vec<AsmInst>,
         operand: &Operand,
         dst: Option<Reg>,
+        preserved: &[Reg],
     ) -> Result<Reg, BackendError> {
         match operand {
             Operand::Reg(reg) => match self.allocation.location(*reg)? {
@@ -443,11 +541,11 @@ impl FunctionEmitter<'_> {
                     }
                 }
                 RegLocation::Spill => {
-                    let dst = dst.unwrap_or_else(|| choose_scratch(&[]));
+                    let dst = dst.unwrap_or_else(|| choose_scratch(preserved));
                     let slot = self.frame.reg_slots.get(reg).copied().ok_or_else(|| {
                         BackendError::lowering(format!("missing spill slot for `{reg}`"))
                     })?;
-                    self.load_stack(out, dst, slot.offset)?;
+                    self.load_stack(out, dst, slot.offset, preserved)?;
                     Ok(dst)
                 }
             },
@@ -458,7 +556,7 @@ impl FunctionEmitter<'_> {
                         if *value == 0 {
                             Reg::Zero
                         } else {
-                            choose_scratch(&[])
+                            choose_scratch(preserved)
                         }
                     }
                 };
@@ -481,13 +579,13 @@ impl FunctionEmitter<'_> {
     ) -> Result<Reg, BackendError> {
         if let Operand::Reg(reg) = operand {
             if let RegLocation::Phys(_) = self.allocation.location(*reg)? {
-                return self.load_operand(out, operand, None);
+                return self.load_operand(out, operand, None, &[]);
             }
         }
         if matches!(operand, Operand::Imm(0)) {
-            return self.load_operand(out, operand, None);
+            return self.load_operand(out, operand, None, &[]);
         }
-        self.load_operand(out, operand, Some(choose_scratch(avoid)))
+        self.load_operand(out, operand, Some(choose_scratch(avoid)), avoid)
     }
 
     fn select_reg_for_vreg(&self, reg: VirtualReg) -> Result<Reg, BackendError> {
@@ -582,12 +680,18 @@ impl FunctionEmitter<'_> {
         }
     }
 
-    fn load_stack(&self, out: &mut Vec<AsmInst>, rd: Reg, offset: i32) -> Result<(), BackendError> {
+    fn load_stack(
+        &self,
+        out: &mut Vec<AsmInst>,
+        rd: Reg,
+        offset: i32,
+        preserved: &[Reg],
+    ) -> Result<(), BackendError> {
         let addr = AddressOperand {
             imm: offset,
             base: Reg::Sp,
         };
-        let addr = self.ensure_imm_i12(out, addr, &[]);
+        let addr = self.ensure_imm_i12(out, addr, preserved);
         out.push(AsmInst::Lw {
             rd,
             offset: addr.imm,
@@ -601,8 +705,10 @@ impl FunctionEmitter<'_> {
         out: &mut Vec<AsmInst>,
         rs: Reg,
         offset: i32,
+        preserved: &[Reg],
     ) -> Result<(), BackendError> {
-        let preserved = [rs];
+        let mut preserved = preserved.to_vec();
+        preserved.push(rs);
         let addr = AddressOperand {
             imm: offset,
             base: Reg::Sp,
@@ -621,6 +727,7 @@ impl FunctionEmitter<'_> {
         out: &mut Vec<AsmInst>,
         src: Reg,
         vreg: VirtualReg,
+        preserved: &[Reg],
     ) -> Result<(), BackendError> {
         match self.allocation.location(vreg)? {
             RegLocation::Phys(dst) => {
@@ -633,7 +740,7 @@ impl FunctionEmitter<'_> {
                 let slot = self.frame.reg_slots.get(&vreg).copied().ok_or_else(|| {
                     BackendError::lowering(format!("missing spill slot for `{vreg}`"))
                 })?;
-                self.store_stack(out, src, slot.offset)?;
+                self.store_stack(out, src, slot.offset, preserved)?;
                 Ok(())
             }
         }
@@ -1004,6 +1111,19 @@ fn emit_add_imm(out: &mut Vec<AsmInst>, rd: Reg, rs: Reg, imm: i32) {
             rs2: addr,
         });
     }
+}
+
+fn phi_copy_temps(copies: &[PhiCopy]) -> Vec<Reg> {
+    let mut temps = Vec::new();
+    for copy in copies {
+        let PhiCopySrc::Temp(temp) = copy.src else {
+            continue;
+        };
+        if !temps.contains(&temp) {
+            temps.push(temp);
+        }
+    }
+    temps
 }
 
 fn choose_scratch(avoid: &[Reg]) -> Reg {
