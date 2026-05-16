@@ -66,8 +66,9 @@ Responsibilities:
 10. local instruction simplification
 11. value-numbered common subexpression elimination
 12. loop-invariant code motion
-13. dead code elimination
-14. remove source objects no longer referenced by IR instructions
+13. fold single-use comparison values into branch conditions
+14. dead code elimination
+15. remove source objects no longer referenced by IR instructions
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -93,6 +94,8 @@ The pass is conservative around `Phi` targets. If removing an empty block would 
 The cleanup module also splits conditional edges that feed `Phi` nodes. A branch edge like `B -> C` becomes `B -> S -> C`, and `Phi` incoming predecessor labels are updated from `B` to `S`. This keeps backend phi copies on unconditional jump edges.
 
 Cleanup also normalizes branches whose true and false targets are the same block into a plain `Jump`. This runs after empty-block removal because forwarding-block rewrites can turn two distinct branch targets into the same target. Running this normalization before mem2reg keeps phi placement from seeing duplicate logical predecessor edges.
+
+Cleanup also folds a comparison instruction used only by a truthy branch into the branch's two-operand comparison condition, removing the now-redundant comparison instruction. It leaves the comparison value in place when any other instruction, return, branch, or phi incoming still needs the 0/1 result.
 
 Cleanup also merges linear blocks shaped like `A: jump B` when `B` has exactly one predecessor, does not contain `Phi` nodes, and can be removed without creating duplicate successor `Phi` incoming entries. The merged block keeps `A`'s label, appends `B`'s instructions, adopts `B`'s terminator, and rewrites successor `Phi` incoming predecessor labels from `B` to `A` when needed.
 

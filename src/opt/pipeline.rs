@@ -16,6 +16,7 @@ pub fn optimize_program(mut program: Program) -> Program {
         changed |= simplify::simplify_instructions(&mut program);
         changed |= cse::eliminate_common_expressions(&mut program);
         changed |= licm::hoist_loop_invariant_code(&mut program);
+        changed |= cleanup::fold_compare_branches(&mut program);
         changed |= dce::eliminate_dead_code(&mut program);
         changed |= cleanup::remove_unused_objects(&mut program);
         if !changed {

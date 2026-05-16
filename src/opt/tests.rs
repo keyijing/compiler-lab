@@ -1,6 +1,6 @@
 use crate::ir::{
-    Address, BinaryOp, Block, BranchCond, Function, Inst, LoadSource, Mem, Object, Operand,
-    PhiIncoming, Program, Terminator, VirtualReg,
+    Address, BinaryOp, Block, BranchCond, CompareOp, Function, Inst, LoadSource, Mem, Object,
+    Operand, PhiIncoming, Program, Terminator, VirtualReg,
 };
 use crate::opt::{cleanup, optimize_program, phi};
 
@@ -1834,6 +1834,98 @@ fn simplifies_branch_with_matching_targets() {
             value: Some(Operand::Imm(0))
         })
     );
+}
+
+#[test]
+fn folds_single_use_compare_into_branch_condition() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let cond = VirtualReg(3);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Lt,
+                dst: cond,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        ret("then", 1),
+        ret("else", 0),
+    ]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    assert!(cleanup::fold_compare_branches(&mut program));
+
+    assert!(program.functions[0].blocks[0].insts.is_empty());
+    assert_eq!(
+        program.functions[0].blocks[0].terminator,
+        Some(Terminator::Branch {
+            cond: BranchCond::Compare {
+                op: CompareOp::Lt,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            },
+            then_bb: "then".into(),
+            else_bb: "else".into(),
+        })
+    );
+}
+
+#[test]
+fn keeps_compare_value_when_branch_result_has_other_uses() {
+    let lhs = VirtualReg(1);
+    let rhs = VirtualReg(2);
+    let cond = VirtualReg(3);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Eq,
+                dst: cond,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        Block {
+            label: "then".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(cond)),
+            }),
+        },
+        ret("else", 0),
+    ]);
+    program.functions[0].params.extend([lhs, rhs]);
+
+    assert!(!cleanup::fold_compare_branches(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].terminator,
+        Some(Terminator::Branch {
+            cond: BranchCond::Truthy(Operand::Reg(reg)),
+            ..
+        }) if reg == cond
+    ));
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [Inst::Binary {
+            op: BinaryOp::Eq,
+            dst,
+            ..
+        }] if *dst == cond
+    ));
 }
 
 #[test]

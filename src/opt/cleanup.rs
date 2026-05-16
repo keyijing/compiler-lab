@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{Address, Block, Function, Inst, LoadSource, Object, Program, Terminator};
+use crate::ir::{
+    Address, BinaryOp, Block, BranchCond, CompareOp, Function, Inst, LoadSource, Object, Operand,
+    Program, Terminator, VirtualReg,
+};
 
 pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
     let mut changed = false;
@@ -28,52 +31,6 @@ pub(super) fn remove_unreachable_blocks(program: &mut Program) -> bool {
         }
     }
     changed
-}
-
-pub(super) fn remove_unused_objects(program: &mut Program) -> bool {
-    let mut changed = false;
-    for function in &mut program.functions {
-        let used_objects = collect_used_objects(function);
-        let old_len = function.objects.len();
-        function
-            .objects
-            .retain(|object| used_objects.contains(object));
-        changed |= function.objects.len() != old_len;
-    }
-    changed
-}
-
-fn collect_used_objects(function: &Function) -> HashSet<Object> {
-    let mut objects = HashSet::new();
-    for block in &function.blocks {
-        for inst in &block.insts {
-            match inst {
-                Inst::Load {
-                    src: LoadSource::Address(Address::Object(object)),
-                    ..
-                }
-                | Inst::AddrOf { src: object, .. }
-                | Inst::Store {
-                    dst: Address::Object(object),
-                    ..
-                }
-                | Inst::Zero {
-                    dst: Address::Object(object),
-                    ..
-                } => {
-                    objects.insert(object.clone());
-                }
-                Inst::Load { .. }
-                | Inst::Move { .. }
-                | Inst::Store { .. }
-                | Inst::Zero { .. }
-                | Inst::Phi { .. }
-                | Inst::Binary { .. }
-                | Inst::Call { .. } => {}
-            }
-        }
-    }
-    objects
 }
 
 fn reachable_block_labels(function: &Function) -> HashSet<String> {
@@ -132,6 +89,62 @@ pub(super) fn remove_empty_blocks(program: &mut Program) -> bool {
     changed
 }
 
+fn can_remove(function: &Function, block_index: usize) -> bool {
+    let block = &function.blocks[block_index];
+    if !block.insts.is_empty() {
+        return false;
+    }
+
+    let Some(Terminator::Jump { target }) = &block.terminator else {
+        return false;
+    };
+    if target == &block.label {
+        return false;
+    }
+
+    let Some(target_block) = function
+        .blocks
+        .iter()
+        .find(|candidate| candidate.label == *target)
+    else {
+        return false;
+    };
+    let predecessors = predecessors_of(function, &block.label);
+    if predecessors.is_empty() {
+        return false;
+    }
+
+    if !target_block
+        .insts
+        .iter()
+        .any(|inst| matches!(inst, Inst::Phi { .. }))
+    {
+        return true;
+    }
+    if predecessors.len() != 1 {
+        return false;
+    }
+    let Some(predecessor_block) = function
+        .blocks
+        .iter()
+        .find(|candidate| candidate.label == predecessors[0])
+    else {
+        return false;
+    };
+    if matches!(
+        predecessor_block.terminator,
+        Some(Terminator::Branch { .. })
+    ) {
+        return false;
+    }
+    !target_block.insts.iter().any(|inst| {
+        let Inst::Phi { incoming, .. } = inst else {
+            return false;
+        };
+        incoming.contains_key(&predecessors[0])
+    })
+}
+
 pub(super) fn simplify_trivial_branches(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
@@ -166,71 +179,6 @@ pub(super) fn merge_linear_blocks(program: &mut Program) -> bool {
             merge_linear_block(function, predecessor_index, target_index);
             changed = true;
         }
-    }
-    changed
-}
-
-pub(super) fn split_phi_edges(program: &mut Program) -> bool {
-    let mut changed = false;
-    for function in &mut program.functions {
-        let mut edges = Vec::new();
-        for block in &function.blocks {
-            let Some(Terminator::Branch {
-                then_bb, else_bb, ..
-            }) = &block.terminator
-            else {
-                continue;
-            };
-            for successor in [then_bb, else_bb] {
-                if edge_has_phi_copy(function, &block.label, successor)
-                    && !edges.contains(&(block.label.clone(), successor.clone()))
-                {
-                    edges.push((block.label.clone(), successor.clone()));
-                }
-            }
-        }
-
-        if edges.is_empty() {
-            continue;
-        }
-
-        let mut used_labels = function
-            .blocks
-            .iter()
-            .map(|block| block.label.clone())
-            .collect::<HashSet<_>>();
-        let mut next_split_id = 0;
-        let mut split_blocks = HashMap::<String, Vec<Block>>::new();
-        for (predecessor, successor) in edges {
-            let split_label =
-                fresh_split_label(&function.label, &mut used_labels, &mut next_split_id);
-            for block in &mut function.blocks {
-                if block.label == predecessor {
-                    if let Some(terminator) = &mut block.terminator {
-                        terminator.replace_successor(&successor, &split_label);
-                    }
-                    break;
-                }
-            }
-            rewrite_phi_predecessor(function, &successor, &predecessor, &split_label);
-            split_blocks.entry(predecessor).or_default().push(Block {
-                label: split_label,
-                insts: Vec::new(),
-                terminator: Some(Terminator::Jump { target: successor }),
-            });
-            changed = true;
-        }
-        let old_blocks = std::mem::take(&mut function.blocks);
-        let split_count = split_blocks.values().map(Vec::len).sum::<usize>();
-        let mut new_blocks = Vec::with_capacity(old_blocks.len() + split_count);
-        for block in old_blocks {
-            let block_label = block.label.clone();
-            new_blocks.push(block);
-            if let Some(splits) = split_blocks.remove(&block_label) {
-                new_blocks.extend(splits);
-            }
-        }
-        function.blocks = new_blocks;
     }
     changed
 }
@@ -313,60 +261,247 @@ fn merge_linear_block(function: &mut Function, predecessor_index: usize, target_
     }
 }
 
-fn can_remove(function: &Function, block_index: usize) -> bool {
-    let block = &function.blocks[block_index];
-    if !block.insts.is_empty() {
-        return false;
-    }
+pub(super) fn split_phi_edges(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        let mut edges = Vec::new();
+        for block in &function.blocks {
+            let Some(Terminator::Branch {
+                then_bb, else_bb, ..
+            }) = &block.terminator
+            else {
+                continue;
+            };
+            for successor in [then_bb, else_bb] {
+                if edge_has_phi_copy(function, &block.label, successor)
+                    && !edges.contains(&(block.label.clone(), successor.clone()))
+                {
+                    edges.push((block.label.clone(), successor.clone()));
+                }
+            }
+        }
 
-    let Some(Terminator::Jump { target }) = &block.terminator else {
+        if edges.is_empty() {
+            continue;
+        }
+
+        let mut used_labels = function
+            .blocks
+            .iter()
+            .map(|block| block.label.clone())
+            .collect::<HashSet<_>>();
+        let mut next_split_id = 0;
+        let mut split_blocks = HashMap::<String, Vec<Block>>::new();
+        for (predecessor, successor) in edges {
+            let split_label =
+                fresh_split_label(&function.label, &mut used_labels, &mut next_split_id);
+            for block in &mut function.blocks {
+                if block.label == predecessor {
+                    if let Some(terminator) = &mut block.terminator {
+                        terminator.replace_successor(&successor, &split_label);
+                    }
+                    break;
+                }
+            }
+            rewrite_phi_predecessor(function, &successor, &predecessor, &split_label);
+            split_blocks.entry(predecessor).or_default().push(Block {
+                label: split_label,
+                insts: Vec::new(),
+                terminator: Some(Terminator::Jump { target: successor }),
+            });
+            changed = true;
+        }
+        let old_blocks = std::mem::take(&mut function.blocks);
+        let split_count = split_blocks.values().map(Vec::len).sum::<usize>();
+        let mut new_blocks = Vec::with_capacity(old_blocks.len() + split_count);
+        for block in old_blocks {
+            let block_label = block.label.clone();
+            new_blocks.push(block);
+            if let Some(splits) = split_blocks.remove(&block_label) {
+                new_blocks.extend(splits);
+            }
+        }
+        function.blocks = new_blocks;
+    }
+    changed
+}
+
+fn edge_has_phi_copy(function: &Function, pred: &str, succ: &str) -> bool {
+    let Some(successor) = function.blocks.iter().find(|block| block.label == succ) else {
         return false;
     };
-    if target == &block.label {
-        return false;
-    }
-
-    let Some(target_block) = function
-        .blocks
-        .iter()
-        .find(|candidate| candidate.label == *target)
-    else {
-        return false;
-    };
-    let predecessors = predecessors_of(function, &block.label);
-    if predecessors.is_empty() {
-        return false;
-    }
-
-    if !target_block
-        .insts
-        .iter()
-        .any(|inst| matches!(inst, Inst::Phi { .. }))
-    {
-        return true;
-    }
-    if predecessors.len() != 1 {
-        return false;
-    }
-    let Some(predecessor_block) = function
-        .blocks
-        .iter()
-        .find(|candidate| candidate.label == predecessors[0])
-    else {
-        return false;
-    };
-    if matches!(
-        predecessor_block.terminator,
-        Some(Terminator::Branch { .. })
-    ) {
-        return false;
-    }
-    !target_block.insts.iter().any(|inst| {
+    successor.insts.iter().any(|inst| {
         let Inst::Phi { incoming, .. } = inst else {
             return false;
         };
-        incoming.contains_key(&predecessors[0])
+        incoming.contains_key(pred)
     })
+}
+
+fn fresh_split_label(
+    function_label: &str,
+    used_labels: &mut HashSet<String>,
+    next_id: &mut usize,
+) -> String {
+    loop {
+        let label = format!("{function_label}_phi_edge.{}", *next_id);
+        *next_id += 1;
+        if used_labels.insert(label.clone()) {
+            return label;
+        }
+    }
+}
+
+pub(super) fn fold_compare_branches(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        let use_counts = collect_reg_use_counts(function);
+        let compare_defs = collect_compare_defs(function);
+        let mut removals = Vec::new();
+
+        for block in &mut function.blocks {
+            let Some(Terminator::Branch {
+                cond,
+                then_bb: _,
+                else_bb: _,
+            }) = &mut block.terminator
+            else {
+                continue;
+            };
+            let BranchCond::Truthy(Operand::Reg(cond_reg)) = cond else {
+                continue;
+            };
+            if use_counts.get(cond_reg).copied().unwrap_or_default() != 1 {
+                continue;
+            }
+            let Some(compare) = compare_defs.get(cond_reg) else {
+                continue;
+            };
+            *cond = BranchCond::Compare {
+                op: compare.op,
+                lhs: compare.lhs.clone(),
+                rhs: compare.rhs.clone(),
+            };
+            removals.push((compare.block_index, compare.inst_index));
+            changed = true;
+        }
+
+        removals.sort_unstable();
+        removals.dedup();
+        for (block_index, inst_index) in removals.into_iter().rev() {
+            function.blocks[block_index].insts.remove(inst_index);
+        }
+    }
+    changed
+}
+
+#[derive(Clone)]
+struct CompareDef {
+    block_index: usize,
+    inst_index: usize,
+    op: CompareOp,
+    lhs: Operand,
+    rhs: Operand,
+}
+
+fn collect_reg_use_counts(function: &Function) -> HashMap<VirtualReg, usize> {
+    let mut counts = HashMap::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            for reg in inst.uses() {
+                *counts.entry(reg).or_insert(0) += 1;
+            }
+        }
+        if let Some(terminator) = &block.terminator {
+            for reg in terminator.uses() {
+                *counts.entry(reg).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+}
+
+fn collect_compare_defs(function: &Function) -> HashMap<VirtualReg, CompareDef> {
+    let mut defs = HashMap::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            let Inst::Binary { op, dst, lhs, rhs } = inst else {
+                continue;
+            };
+            let Some(compare_op) = compare_op_from_binary(*op) else {
+                continue;
+            };
+            defs.insert(
+                *dst,
+                CompareDef {
+                    block_index,
+                    inst_index,
+                    op: compare_op,
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                },
+            );
+        }
+    }
+    defs
+}
+
+fn compare_op_from_binary(op: BinaryOp) -> Option<CompareOp> {
+    match op {
+        BinaryOp::Lt => Some(CompareOp::Lt),
+        BinaryOp::Gt => Some(CompareOp::Gt),
+        BinaryOp::Le => Some(CompareOp::Le),
+        BinaryOp::Ge => Some(CompareOp::Ge),
+        BinaryOp::Eq => Some(CompareOp::Eq),
+        BinaryOp::NotEq => Some(CompareOp::NotEq),
+        _ => None,
+    }
+}
+
+pub(super) fn remove_unused_objects(program: &mut Program) -> bool {
+    let mut changed = false;
+    for function in &mut program.functions {
+        let used_objects = collect_used_objects(function);
+        let old_len = function.objects.len();
+        function
+            .objects
+            .retain(|object| used_objects.contains(object));
+        changed |= function.objects.len() != old_len;
+    }
+    changed
+}
+
+fn collect_used_objects(function: &Function) -> HashSet<Object> {
+    let mut objects = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Load {
+                    src: LoadSource::Address(Address::Object(object)),
+                    ..
+                }
+                | Inst::AddrOf { src: object, .. }
+                | Inst::Store {
+                    dst: Address::Object(object),
+                    ..
+                }
+                | Inst::Zero {
+                    dst: Address::Object(object),
+                    ..
+                } => {
+                    objects.insert(object.clone());
+                }
+                Inst::Load { .. }
+                | Inst::Move { .. }
+                | Inst::Store { .. }
+                | Inst::Zero { .. }
+                | Inst::Phi { .. }
+                | Inst::Binary { .. }
+                | Inst::Call { .. } => {}
+            }
+        }
+    }
+    objects
 }
 
 fn can_rewrite_phi_predecessor(
@@ -403,32 +538,6 @@ fn predecessors_of(function: &Function, target: &str) -> Vec<String> {
         }
     }
     predecessors
-}
-
-fn edge_has_phi_copy(function: &Function, pred: &str, succ: &str) -> bool {
-    let Some(successor) = function.blocks.iter().find(|block| block.label == succ) else {
-        return false;
-    };
-    successor.insts.iter().any(|inst| {
-        let Inst::Phi { incoming, .. } = inst else {
-            return false;
-        };
-        incoming.contains_key(pred)
-    })
-}
-
-fn fresh_split_label(
-    function_label: &str,
-    used_labels: &mut HashSet<String>,
-    next_id: &mut usize,
-) -> String {
-    loop {
-        let label = format!("{function_label}_phi_edge.{}", *next_id);
-        *next_id += 1;
-        if used_labels.insert(label.clone()) {
-            return label;
-        }
-    }
 }
 
 fn rewrite_phi_predecessor(function: &mut Function, target: &str, old_pred: &str, new_pred: &str) {
