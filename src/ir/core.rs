@@ -197,7 +197,7 @@ pub enum Inst {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Terminator {
     Branch {
-        cond: Operand,
+        cond: BranchCond,
         then_bb: String,
         else_bb: String,
     },
@@ -207,6 +207,26 @@ pub enum Terminator {
     Ret {
         value: Option<Operand>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BranchCond {
+    Truthy(Operand),
+    Compare {
+        op: CompareOp,
+        lhs: Operand,
+        rhs: Operand,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    NotEq,
 }
 
 pub type PhiIncoming = HashMap<String, Operand>;
@@ -307,7 +327,7 @@ impl Terminator {
     pub fn uses(&self) -> Vec<VirtualReg> {
         let mut regs = Vec::new();
         match self {
-            Self::Branch { cond, .. } => collect_operand_regs(cond, &mut regs),
+            Self::Branch { cond, .. } => cond.collect_regs(&mut regs),
             Self::Jump { .. } => {}
             Self::Ret { value } => {
                 if let Some(value) = value {
@@ -318,6 +338,18 @@ impl Terminator {
         regs.sort();
         regs.dedup();
         regs
+    }
+}
+
+impl BranchCond {
+    fn collect_regs(&self, regs: &mut Vec<VirtualReg>) {
+        match self {
+            Self::Truthy(cond) => collect_operand_regs(cond, regs),
+            Self::Compare { lhs, rhs, .. } => {
+                collect_operand_regs(lhs, regs);
+                collect_operand_regs(rhs, regs);
+            }
+        }
     }
 }
 
@@ -421,6 +453,19 @@ impl fmt::Display for BinaryOp {
             Self::Shl => "shl",
             Self::Shr => "shr",
             Self::Sar => "sar",
+            Self::Lt => "lt",
+            Self::Gt => "gt",
+            Self::Le => "le",
+            Self::Ge => "ge",
+            Self::Eq => "eq",
+            Self::NotEq => "ne",
+        })
+    }
+}
+
+impl fmt::Display for CompareOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::Lt => "lt",
             Self::Gt => "gt",
             Self::Le => "le",

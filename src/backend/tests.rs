@@ -9,8 +9,8 @@ use crate::backend::{
 use crate::frontend::lexer::Lexer;
 use crate::frontend::parser::parse_comp_unit;
 use crate::ir::{
-    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Operand, PhiIncoming, Program,
-    Terminator, VirtualReg, generate_program_with_analysis,
+    Address, BinaryOp, Block, BranchCond, CompareOp, Function, Inst, LoadSource, Mem, Operand,
+    PhiIncoming, Program, Terminator, VirtualReg, generate_program_with_analysis,
 };
 use crate::opt::optimize_program;
 use crate::sema::analyze_comp_unit;
@@ -44,7 +44,8 @@ fn lower_simple_function_to_riscv() {
 fn lower_control_flow_to_riscv() {
     let asm = lower("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
 
-    assert!(asm.contains("bnez"));
+    assert!(asm.contains("blt"));
+    assert!(asm.contains("bne"));
     assert!(asm.contains("j .L"));
     assert!(asm.matches(".L").count() >= 3);
 }
@@ -924,7 +925,7 @@ fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
                     label: ".Lselect_entry".to_string(),
                     insts: Vec::new(),
                     terminator: Some(Terminator::Branch {
-                        cond: Operand::Reg(cond),
+                        cond: BranchCond::Truthy(Operand::Reg(cond)),
                         then_bb: ".Lselect_then".to_string(),
                         else_bb: ".Lselect_else".to_string(),
                     }),
@@ -964,6 +965,70 @@ fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
     assert!(asm.contains("bnez a0, .Lselect_then\n  j .Lselect_else"));
     assert!(!asm.contains("beqz a0, .Lselect_else"));
     assert!(!asm.contains("_branch."));
+}
+
+#[test]
+fn emitter_lowers_compare_branch_to_register_register_branch() {
+    let lhs = VirtualReg(0);
+    let rhs = VirtualReg(1);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "select".to_string(),
+            params: vec![lhs, rhs],
+            objects: Vec::new(),
+            blocks: vec![
+                Block {
+                    label: ".Lselect_entry".to_string(),
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Branch {
+                        cond: BranchCond::Compare {
+                            op: CompareOp::Lt,
+                            lhs: Operand::Reg(lhs),
+                            rhs: Operand::Reg(rhs),
+                        },
+                        then_bb: ".Lselect_then".to_string(),
+                        else_bb: ".Lselect_else".to_string(),
+                    }),
+                },
+                Block {
+                    label: ".Lselect_then".to_string(),
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
+                        value: Some(Operand::Imm(1)),
+                    }),
+                },
+                Block {
+                    label: ".Lselect_else".to_string(),
+                    insts: Vec::new(),
+                    terminator: Some(Terminator::Ret {
+                        value: Some(Operand::Imm(0)),
+                    }),
+                },
+            ],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "select".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (lhs, RegLocation::Phys(Reg::A0)),
+                    (rhs, RegLocation::Phys(Reg::A1)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("blt a0, a1, .Lselect_then\n  j .Lselect_else"));
+    assert!(!asm.contains("slt"));
+    assert!(!asm.contains("bnez"));
 }
 
 #[test]
@@ -1073,7 +1138,7 @@ fn emitter_expands_far_conditional_branch_after_layout() {
             label: ".Lselect_entry".to_string(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: ".Lselect_then".to_string(),
                 else_bb: ".Lselect_else".to_string(),
             }),

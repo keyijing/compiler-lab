@@ -66,9 +66,19 @@ fn lower_short_circuit_and_loops() {
     let ir = lower("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
 
     assert!(ir.contains("while.cond"));
-    assert!(ir.contains("br"));
+    assert!(ir.contains("br.lt"));
+    assert!(ir.contains("br.ne"));
     assert!(ir.contains("land.rhs"));
     assert!(ir.contains("jump"));
+}
+
+#[test]
+fn lower_comparison_condition_uses_compare_branch() {
+    let ir = lower("int main(int a, int b) { if (a < b) { return 1; } return a < b; }");
+
+    assert!(ir.contains("br.lt"));
+    assert!(ir.contains(" = lt "));
+    assert!(ir.contains("ret"));
 }
 
 #[test]

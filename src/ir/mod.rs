@@ -5,8 +5,8 @@ mod format;
 mod r#gen;
 
 pub use core::{
-    Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Mem, Object, Operand,
-    PhiIncoming, Program, Section, StoreDest, Terminator, VirtualReg,
+    Address, BinaryOp, Block, BranchCond, CompareOp, Data, Function, Global, Inst, LoadSource, Mem,
+    Object, Operand, PhiIncoming, Program, Section, StoreDest, Terminator, VirtualReg,
 };
 pub use dataflow::{
     BlockPosition, BlockState, ControlFlowGraph, DataflowAnalysis, FunctionState, InstPosition,

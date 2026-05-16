@@ -65,6 +65,8 @@ Core entities:
 6. `VirtualReg`: value-producing temporary
 7. `Object`: source-level storage object
 
+`Terminator::Branch` carries either a truthy single `Operand` or a two-operand comparison condition. Comparison branches preserve source comparison operands in IR so the RISC-V backend can emit register-register conditional branches directly, while comparison expressions used as values still lower through `Inst::Binary` to produce a 0/1 result.
+
 Variables are represented directly by their storage/value carrier:
 
 1. Original source variables and parameter/local storage are `Object` values.

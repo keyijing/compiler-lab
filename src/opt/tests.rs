@@ -1,6 +1,6 @@
 use crate::ir::{
-    Address, BinaryOp, Block, Function, Inst, LoadSource, Mem, Object, Operand, PhiIncoming,
-    Program, Terminator, VirtualReg,
+    Address, BinaryOp, Block, BranchCond, Function, Inst, LoadSource, Mem, Object, Operand,
+    PhiIncoming, Program, Terminator, VirtualReg,
 };
 use crate::opt::{cleanup, optimize_program, phi};
 
@@ -94,7 +94,7 @@ fn hoists_loop_invariant_pure_call() {
                     },
                 ],
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "body".into(),
                     else_bb: "exit".into(),
                 }),
@@ -215,7 +215,7 @@ fn does_not_hoist_loop_invariant_impure_call() {
                     },
                 ],
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "body".into(),
                     else_bb: "exit".into(),
                 }),
@@ -409,7 +409,7 @@ fn merges_entry_with_unique_successor_branch() {
             label: "next".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -432,7 +432,7 @@ fn merges_entry_with_unique_successor_branch() {
     assert_eq!(
         blocks[0].terminator,
         Some(Terminator::Branch {
-            cond: Operand::Reg(cond),
+            cond: BranchCond::Truthy(Operand::Reg(cond)),
             then_bb: "then".into(),
             else_bb: "else".into(),
         })
@@ -484,7 +484,7 @@ fn rewrites_successor_phi_when_merging_linear_block() {
             label: "body".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "merge".into(),
                 else_bb: "side".into(),
             }),
@@ -519,7 +519,7 @@ fn rewrites_successor_phi_when_merging_linear_block() {
     assert_eq!(
         blocks[0].terminator,
         Some(Terminator::Branch {
-            cond: Operand::Reg(cond),
+            cond: BranchCond::Truthy(Operand::Reg(cond)),
             then_bb: "merge".into(),
             else_bb: "side".into(),
         })
@@ -700,7 +700,7 @@ fn keeps_multi_pred_empty_jump_before_phi_target() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "empty".into(),
                 else_bb: "other".into(),
             }),
@@ -950,7 +950,7 @@ fn propagates_constants_used_by_phi_on_successor_edges() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -1224,7 +1224,7 @@ fn does_not_propagate_conflicting_object_constants() {
                 label: "entry".into(),
                 insts: Vec::new(),
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "then".into(),
                     else_bb: "else".into(),
                 }),
@@ -1293,7 +1293,7 @@ fn promotes_object_loads_through_branch_phi() {
                 label: "entry".into(),
                 insts: Vec::new(),
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "then".into(),
                     else_bb: "else".into(),
                 }),
@@ -1379,7 +1379,7 @@ fn promotes_loop_carried_object_value() {
                 label: "header".into(),
                 insts: Vec::new(),
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "body".into(),
                     else_bb: "exit".into(),
                 }),
@@ -1455,7 +1455,7 @@ fn promotes_loop_carried_object_through_branch_with_matching_targets() {
                 label: "header".into(),
                 insts: Vec::new(),
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "body".into(),
                     else_bb: "exit".into(),
                 }),
@@ -1467,7 +1467,7 @@ fn promotes_loop_carried_object_through_branch_with_matching_targets() {
                     src: Operand::Reg(next),
                 }],
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "header".into(),
                     else_bb: "header".into(),
                 }),
@@ -1548,7 +1548,7 @@ fn promotes_object_with_maybe_uninitialized_load() {
                 label: "entry".into(),
                 insts: Vec::new(),
                 terminator: Some(Terminator::Branch {
-                    cond: Operand::Reg(cond),
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
                     then_bb: "then".into(),
                     else_bb: "merge".into(),
                 }),
@@ -1665,7 +1665,7 @@ fn propagates_same_constant_through_phi() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -1733,7 +1733,7 @@ fn does_not_propagate_conflicting_phi_constants() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -1782,7 +1782,7 @@ fn simplifies_constant_branches_and_removes_dead_side() {
                 src: LoadSource::Imm(0),
             }],
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -1817,7 +1817,7 @@ fn simplifies_branch_with_matching_targets() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "exit".into(),
                 else_bb: "exit".into(),
             }),
@@ -2264,7 +2264,7 @@ fn uses_phi_as_value_leader_for_merge_expression() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),
@@ -2349,7 +2349,7 @@ fn keeps_merge_expression_when_predecessor_leaders_differ() {
             label: "entry".into(),
             insts: Vec::new(),
             terminator: Some(Terminator::Branch {
-                cond: Operand::Reg(cond),
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
                 then_bb: "then".into(),
                 else_bb: "else".into(),
             }),

@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Address, BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst,
-    InstPosition, LoadSource, Object, Operand, Program, Terminator, VirtualReg, analyze_dataflow,
+    Address, BinaryOp, Block, BlockPosition, BlockState, BranchCond, DataflowAnalysis, Function,
+    Inst, InstPosition, LoadSource, Object, Operand, Program, Terminator, VirtualReg,
+    analyze_dataflow,
 };
 
 pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
@@ -416,12 +417,22 @@ fn replace_terminator_uses(
     replacements: &HashMap<VirtualReg, VirtualReg>,
 ) {
     match terminator {
-        Terminator::Branch { cond, .. } => replace_operand(cond, replacements),
+        Terminator::Branch { cond, .. } => replace_branch_cond(cond, replacements),
         Terminator::Jump { .. } => {}
         Terminator::Ret { value } => {
             if let Some(value) = value {
                 replace_operand(value, replacements);
             }
+        }
+    }
+}
+
+fn replace_branch_cond(cond: &mut BranchCond, replacements: &HashMap<VirtualReg, VirtualReg>) {
+    match cond {
+        BranchCond::Truthy(cond) => replace_operand(cond, replacements),
+        BranchCond::Compare { lhs, rhs, .. } => {
+            replace_operand(lhs, replacements);
+            replace_operand(rhs, replacements);
         }
     }
 }

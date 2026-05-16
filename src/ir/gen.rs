@@ -4,8 +4,8 @@ use crate::frontend::ast::{BinaryOp as AstBinaryOp, UnaryOp};
 use crate::frontend::token::Span;
 use crate::ir::error::IrError;
 use crate::ir::{
-    Address, BinaryOp, Block as IrBlock, Data, Function, Global, Inst, LoadSource, Mem, Object,
-    Operand, PhiIncoming, Program, Section, Terminator, VirtualReg,
+    Address, BinaryOp, Block as IrBlock, BranchCond, CompareOp, Data, Function, Global, Inst,
+    LoadSource, Mem, Object, Operand, PhiIncoming, Program, Section, Terminator, VirtualReg,
 };
 use crate::sema::{
     Analysis, Block, BlockItem, CompUnit as SemaCompUnit, CompUnitItem, Decl, Expr, ExprKind,
@@ -570,10 +570,24 @@ impl IrGenerator {
                 self.append_bb(rhs_bb);
                 self.lower_condition(&binary.rhs, true_bb, false_bb)
             }
+            ExprKind::Binary(binary) if compare_op_from_ast(binary.op).is_some() => {
+                let lhs = self.lower_value(&binary.lhs)?;
+                let rhs = self.lower_value(&binary.rhs)?;
+                self.emit_terminator(Terminator::Branch {
+                    cond: BranchCond::Compare {
+                        op: compare_op_from_ast(binary.op)
+                            .expect("comparison op matched before lowering"),
+                        lhs: lhs.operand,
+                        rhs: rhs.operand,
+                    },
+                    then_bb: true_bb,
+                    else_bb: false_bb,
+                })
+            }
             _ => {
                 let cond = self.lower_value(expr)?;
                 self.emit_terminator(Terminator::Branch {
-                    cond: cond.operand,
+                    cond: BranchCond::Truthy(cond.operand),
                     then_bb: true_bb,
                     else_bb: false_bb,
                 })
@@ -1187,6 +1201,18 @@ fn map_binary_op(op: AstBinaryOp) -> BinaryOp {
         AstBinaryOp::Equal => BinaryOp::Eq,
         AstBinaryOp::NotEqual => BinaryOp::NotEq,
         _ => unreachable!(),
+    }
+}
+
+fn compare_op_from_ast(op: AstBinaryOp) -> Option<CompareOp> {
+    match op {
+        AstBinaryOp::Less => Some(CompareOp::Lt),
+        AstBinaryOp::LessEq => Some(CompareOp::Le),
+        AstBinaryOp::Greater => Some(CompareOp::Gt),
+        AstBinaryOp::GreaterEq => Some(CompareOp::Ge),
+        AstBinaryOp::Equal => Some(CompareOp::Eq),
+        AstBinaryOp::NotEqual => Some(CompareOp::NotEq),
+        _ => None,
     }
 }
 

@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    Address, BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, FunctionState,
-    Inst, InstPosition, LoadSource, Object, Operand, Program, Terminator, VirtualReg,
-    analyze_dataflow,
+    Address, BinaryOp, Block, BlockPosition, BlockState, BranchCond, CompareOp, DataflowAnalysis,
+    Function, FunctionState, Inst, InstPosition, LoadSource, Object, Operand, Program, Terminator,
+    VirtualReg, analyze_dataflow,
 };
 
 pub(super) fn propagate_constants(program: &mut Program) -> bool {
@@ -185,12 +185,24 @@ fn replace_inst_operands(
 
 fn replace_terminator_operands(terminator: &mut Terminator, state: &ConstState) -> bool {
     match terminator {
-        Terminator::Branch { cond, .. } => replace_operand(cond, state),
+        Terminator::Branch { cond, .. } => replace_branch_cond_operands(cond, state),
         Terminator::Jump { .. } => false,
         Terminator::Ret { value } => value
             .as_mut()
             .map(|value| replace_operand(value, state))
             .unwrap_or(false),
+    }
+}
+
+fn replace_branch_cond_operands(cond: &mut BranchCond, state: &ConstState) -> bool {
+    match cond {
+        BranchCond::Truthy(cond) => replace_operand(cond, state),
+        BranchCond::Compare { lhs, rhs, .. } => {
+            let mut changed = false;
+            changed |= replace_operand(lhs, state);
+            changed |= replace_operand(rhs, state);
+            changed
+        }
     }
 }
 
@@ -245,14 +257,38 @@ fn simplify_terminator(terminator: &mut Terminator) -> bool {
     else {
         return false;
     };
-    let Operand::Imm(cond) = cond else {
+    let Some(cond) = const_branch_cond(cond) else {
         return false;
     };
-    let target = if *cond != 0 { then_bb } else { else_bb };
+    let target = if cond { then_bb } else { else_bb };
     *terminator = Terminator::Jump {
         target: target.clone(),
     };
     true
+}
+
+fn const_branch_cond(cond: &BranchCond) -> Option<bool> {
+    match cond {
+        BranchCond::Truthy(Operand::Imm(cond)) => Some(*cond != 0),
+        BranchCond::Truthy(Operand::Reg(_)) => None,
+        BranchCond::Compare {
+            op,
+            lhs: Operand::Imm(lhs),
+            rhs: Operand::Imm(rhs),
+        } => Some(fold_compare(*op, *lhs, *rhs)),
+        BranchCond::Compare { .. } => None,
+    }
+}
+
+fn fold_compare(op: CompareOp, lhs: i32, rhs: i32) -> bool {
+    match op {
+        CompareOp::Lt => lhs < rhs,
+        CompareOp::Gt => lhs > rhs,
+        CompareOp::Le => lhs <= rhs,
+        CompareOp::Ge => lhs >= rhs,
+        CompareOp::Eq => lhs == rhs,
+        CompareOp::NotEq => lhs != rhs,
+    }
 }
 
 fn merge_const_states(lhs: &ConstState, rhs: &ConstState) -> ConstState {

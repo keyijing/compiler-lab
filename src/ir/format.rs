@@ -1,6 +1,6 @@
 use std::fmt::{self, Write};
 
-use crate::ir::{Data, Global, Inst, Program, Section, Terminator};
+use crate::ir::{BranchCond, Data, Global, Inst, Program, Section, Terminator};
 
 pub fn generate_ir_text(program: &Program) -> Result<String, fmt::Error> {
     program.to_text()
@@ -109,7 +109,12 @@ impl fmt::Display for FormatTerminator<'_> {
                 cond,
                 then_bb,
                 else_bb,
-            } => write!(f, "br {cond}, {then_bb}, {else_bb}"),
+            } => match cond {
+                BranchCond::Truthy(cond) => write!(f, "br {cond}, {then_bb}, {else_bb}"),
+                BranchCond::Compare { op, lhs, rhs } => {
+                    write!(f, "br.{op} {lhs}, {rhs}, {then_bb}, {else_bb}")
+                }
+            },
             Terminator::Jump { target } => write!(f, "jump {target}"),
             Terminator::Ret { value } => match value {
                 Some(value) => write!(f, "ret {value}"),

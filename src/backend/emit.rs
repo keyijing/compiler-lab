@@ -5,8 +5,8 @@ use crate::backend::error::BackendError;
 use crate::backend::frame::{FrameInfo, layout_frame};
 use crate::backend::regalloc::{AllocatedProgram, FunctionAllocation, RegLocation};
 use crate::ir::{
-    Address, BinaryOp, Block, Data, Function, Global, Inst, LoadSource, Operand, Program, Section,
-    Terminator, VirtualReg,
+    Address, BinaryOp, Block, BranchCond, CompareOp, Data, Function, Global, Inst, LoadSource,
+    Operand, Program, Section, Terminator, VirtualReg,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -309,11 +309,7 @@ impl FunctionEmitter<'_> {
                         "phi copies on conditional edges require edge splitting",
                     ));
                 }
-                let cond_reg = self.load_operand(out, cond, None, &[])?;
-                out.push(AsmInst::Bnez {
-                    rs: cond_reg,
-                    label: then_bb.clone(),
-                });
+                self.emit_branch_cond(out, cond, then_bb)?;
                 out.push(AsmInst::J {
                     label: else_bb.clone(),
                 });
@@ -336,6 +332,29 @@ impl FunctionEmitter<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn emit_branch_cond(
+        &self,
+        out: &mut Vec<AsmInst>,
+        cond: &BranchCond,
+        then_bb: &str,
+    ) -> Result<(), BackendError> {
+        match cond {
+            BranchCond::Truthy(cond) => {
+                let cond_reg = self.load_operand(out, cond, None, &[])?;
+                out.push(AsmInst::Bnez {
+                    rs: cond_reg,
+                    label: then_bb.to_string(),
+                });
+            }
+            BranchCond::Compare { op, lhs, rhs } => {
+                let lhs_reg = self.load_binary_operand(out, lhs, &[])?;
+                let rhs_reg = self.load_binary_operand(out, rhs, &[lhs_reg])?;
+                emit_compare_branch(out, *op, lhs_reg, rhs_reg, then_bb.to_string());
+            }
+        }
+        Ok(())
     }
 
     fn emit_phi_copies(
@@ -802,6 +821,34 @@ fn jumps_to_fallthrough_label(segments: &[LayoutSegment], index: usize) -> bool 
     false
 }
 
+fn invert_conditional_branch(inst: &AsmInst, label: String) -> Option<AsmInst> {
+    match inst {
+        AsmInst::Bnez { rs, .. } => Some(AsmInst::Beqz { rs: *rs, label }),
+        AsmInst::Beqz { rs, .. } => Some(AsmInst::Bnez { rs: *rs, label }),
+        AsmInst::Beq { rs1, rs2, .. } => Some(AsmInst::Bne {
+            rs1: *rs1,
+            rs2: *rs2,
+            label,
+        }),
+        AsmInst::Bne { rs1, rs2, .. } => Some(AsmInst::Beq {
+            rs1: *rs1,
+            rs2: *rs2,
+            label,
+        }),
+        AsmInst::Blt { rs1, rs2, .. } => Some(AsmInst::Bge {
+            rs1: *rs1,
+            rs2: *rs2,
+            label,
+        }),
+        AsmInst::Bge { rs1, rs2, .. } => Some(AsmInst::Blt {
+            rs1: *rs1,
+            rs2: *rs2,
+            label,
+        }),
+        _ => None,
+    }
+}
+
 fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(), BackendError> {
     let mut next_label_index = 0usize;
     loop {
@@ -812,22 +859,18 @@ fn relax_long_jumps(function_label: &str, body: &mut Vec<AsmInst>) -> Result<(),
 
         while index < body.len() {
             match body[index].clone() {
-                AsmInst::Bnez { rs, label } | AsmInst::Beqz { rs, label } => {
+                AsmInst::Bnez { label, .. }
+                | AsmInst::Beqz { label, .. }
+                | AsmInst::Beq { label, .. }
+                | AsmInst::Bne { label, .. }
+                | AsmInst::Blt { label, .. }
+                | AsmInst::Bge { label, .. } => {
                     let distance = jump_distance(inst_offsets[index], &label, &label_offsets)?;
                     if !(-BRANCH_RANGE_BYTES..BRANCH_RANGE_BYTES).contains(&distance) {
                         let skip = format!(".L{function_label}_long_branch.{next_label_index}");
                         next_label_index += 1;
-                        let inverted = match &body[index] {
-                            AsmInst::Bnez { .. } => AsmInst::Beqz {
-                                rs,
-                                label: skip.clone(),
-                            },
-                            AsmInst::Beqz { .. } => AsmInst::Bnez {
-                                rs,
-                                label: skip.clone(),
-                            },
-                            _ => unreachable!("matched conditional branch above"),
-                        };
+                        let inverted = invert_conditional_branch(&body[index], skip.clone())
+                            .expect("matched conditional branch above");
                         body.splice(
                             index..=index,
                             [inverted, AsmInst::J { label }, AsmInst::Label(skip)],
@@ -913,6 +956,41 @@ fn estimated_inst_size(inst: &AsmInst) -> i32 {
 struct AddressOperand {
     imm: i32,
     base: Reg,
+}
+
+fn emit_compare_branch(out: &mut Vec<AsmInst>, op: CompareOp, lhs: Reg, rhs: Reg, label: String) {
+    match op {
+        CompareOp::Eq => out.push(AsmInst::Beq {
+            rs1: lhs,
+            rs2: rhs,
+            label,
+        }),
+        CompareOp::NotEq => out.push(AsmInst::Bne {
+            rs1: lhs,
+            rs2: rhs,
+            label,
+        }),
+        CompareOp::Lt => out.push(AsmInst::Blt {
+            rs1: lhs,
+            rs2: rhs,
+            label,
+        }),
+        CompareOp::Ge => out.push(AsmInst::Bge {
+            rs1: lhs,
+            rs2: rhs,
+            label,
+        }),
+        CompareOp::Gt => out.push(AsmInst::Blt {
+            rs1: rhs,
+            rs2: lhs,
+            label,
+        }),
+        CompareOp::Le => out.push(AsmInst::Bge {
+            rs1: rhs,
+            rs2: lhs,
+            label,
+        }),
+    }
 }
 
 fn emit_binary(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, rhs: Reg) {
