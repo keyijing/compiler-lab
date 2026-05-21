@@ -159,7 +159,11 @@ Annihilating binary operations with immediate operands become immediate loads wh
 R2 = mul R1, 0  ->  R2 = load 0
 R3 = and R1, 0  ->  R3 = load 0
 R4 = or R1, -1  ->  R4 = load -1
+R5 = mod R1, 1  ->  R5 = load 0
+R6 = mod R1, -1 ->  R6 = load 0
 ```
+
+Simplification also handles a few SysY undefined arithmetic cases by choosing compact deterministic IR results: `div 0, R1` becomes `load 0`, `div R1, 0` becomes `load -1`, and `mod R1, 0` becomes `move R1`. Multiplication or division by `-1` is rewritten as `sub 0, R1`, leaving the ordinary binary emitter to produce the final negation instruction.
 
 The pass also folds same-register comparisons and inverse pairs where the result is known without data-flow facts:
 

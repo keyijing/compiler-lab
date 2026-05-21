@@ -475,9 +475,19 @@ impl FunctionEmitter<'_> {
             emit_commutative_binary_imm(op, out, dst_reg, src_reg, imm);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
+        if let Some((src, power)) = multiply_power_of_two_operand(op, lhs, rhs) {
+            let src_reg = self.load_operand(out, src, None, &[])?;
+            emit_multiply_power_of_two(out, dst_reg, src_reg, power);
+            return self.store_vreg(out, dst_reg, dst, &[]);
+        }
         if let Some(imm) = rhs_imm_operand(op, rhs) {
             let lhs_reg = self.load_operand(out, lhs, None, &[])?;
             emit_rhs_binary_imm(op, out, dst_reg, lhs_reg, imm);
+            return self.store_vreg(out, dst_reg, dst, &[]);
+        }
+        if let Some(power) = signed_div_rem_power_of_two_rhs(op, rhs) {
+            let lhs_reg = self.load_operand(out, lhs, None, &[])?;
+            emit_signed_div_rem_power_of_two(op, out, dst_reg, lhs_reg, power);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
 
@@ -1148,6 +1158,37 @@ fn emit_commutative_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, s
     }
 }
 
+fn multiply_power_of_two_operand<'a>(
+    op: BinaryOp,
+    lhs: &'a Operand,
+    rhs: &'a Operand,
+) -> Option<(&'a Operand, PowerOfTwo)> {
+    if op != BinaryOp::Mul {
+        return None;
+    }
+    match (lhs, rhs) {
+        (src, Operand::Imm(imm)) | (Operand::Imm(imm), src) => {
+            power_of_two(*imm).map(|power| (src, power))
+        }
+        _ => None,
+    }
+}
+
+fn emit_multiply_power_of_two(out: &mut Vec<AsmInst>, dst: Reg, src: Reg, power: PowerOfTwo) {
+    out.push(AsmInst::Slli {
+        rd: dst,
+        rs: src,
+        imm: power.shift,
+    });
+    if power.negative {
+        out.push(AsmInst::Sub {
+            rd: dst,
+            rs1: Reg::Zero,
+            rs2: dst,
+        });
+    }
+}
+
 fn rhs_imm_operand(op: BinaryOp, rhs: &Operand) -> Option<i32> {
     let Operand::Imm(imm) = rhs else {
         return None;
@@ -1174,6 +1215,74 @@ fn emit_rhs_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg,
             imm,
         }),
         _ => unreachable!("unsupported rhs immediate binary op"),
+    }
+}
+
+fn signed_div_rem_power_of_two_rhs(op: BinaryOp, rhs: &Operand) -> Option<PowerOfTwo> {
+    let Operand::Imm(imm) = rhs else {
+        return None;
+    };
+    matches!(op, BinaryOp::Div | BinaryOp::Mod)
+        .then_some(*imm)
+        .and_then(power_of_two)
+}
+
+fn emit_signed_div_rem_power_of_two(
+    op: BinaryOp,
+    out: &mut Vec<AsmInst>,
+    dst: Reg,
+    lhs: Reg,
+    power: PowerOfTwo,
+) {
+    let bias = if dst == lhs {
+        choose_scratch(&[dst, lhs])
+    } else {
+        dst
+    };
+    out.push(AsmInst::Srai {
+        rd: bias,
+        rs: lhs,
+        imm: 31,
+    });
+    out.push(AsmInst::Srli {
+        rd: bias,
+        rs: bias,
+        imm: 32 - power.shift,
+    });
+    out.push(AsmInst::Add {
+        rd: bias,
+        rs1: lhs,
+        rs2: bias,
+    });
+    out.push(AsmInst::Srai {
+        rd: bias,
+        rs: bias,
+        imm: power.shift,
+    });
+
+    match op {
+        BinaryOp::Div => {
+            if power.negative {
+                out.push(AsmInst::Sub {
+                    rd: dst,
+                    rs1: Reg::Zero,
+                    rs2: bias,
+                });
+            }
+        }
+        BinaryOp::Mod => {
+            out.push(AsmInst::Slli {
+                rd: bias,
+                rs: bias,
+                imm: power.shift,
+            });
+            out.push(AsmInst::Sub {
+                rd: dst,
+                rs1: lhs,
+                rs2: bias,
+            });
+        }
+        _ => unreachable!("unsupported signed power-of-two reduction"),
     }
 }
 
@@ -1217,4 +1326,26 @@ fn fits_i12(value: i32) -> bool {
 
 fn fits_shamt5(value: i32) -> bool {
     (0..32).contains(&value)
+}
+
+#[derive(Clone, Copy)]
+struct PowerOfTwo {
+    shift: i32,
+    negative: bool,
+}
+
+fn power_of_two(value: i32) -> Option<PowerOfTwo> {
+    let magnitude = if value < 0 {
+        -(value as i64)
+    } else {
+        value as i64
+    };
+    if magnitude > 1 && magnitude.count_ones() == 1 {
+        Some(PowerOfTwo {
+            shift: magnitude.trailing_zeros() as i32,
+            negative: value < 0,
+        })
+    } else {
+        None
+    }
 }

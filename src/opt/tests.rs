@@ -892,6 +892,177 @@ fn simplifies_annihilating_binary_inst_to_constant() {
 }
 
 #[test]
+fn simplifies_mod_by_one_or_minus_one_to_zero() {
+    let src = VirtualReg(1);
+    let mod_one = VirtualReg(2);
+    let mod_minus_one = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Mod,
+                dst: mod_one,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(1),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mod,
+                dst: mod_minus_one,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(-1),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(mod_minus_one)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::simplify::simplify_instructions(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Load {
+                dst: first_dst,
+                src: LoadSource::Imm(0),
+            },
+            Inst::Load {
+                dst: second_dst,
+                src: LoadSource::Imm(0),
+            },
+        ] if *first_dst == mod_one && *second_dst == mod_minus_one
+    ));
+}
+
+#[test]
+fn simplifies_negative_one_and_zero_division_cases() {
+    let src = VirtualReg(1);
+    let mul_rhs = VirtualReg(2);
+    let mul_lhs = VirtualReg(3);
+    let div_minus_one = VirtualReg(4);
+    let div_zero = VirtualReg(5);
+    let mod_zero = VirtualReg(6);
+    let zero_div_reg = VirtualReg(7);
+    let zero_div_nonzero = VirtualReg(8);
+    let const_mod_zero = VirtualReg(9);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: mul_rhs,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(-1),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: mul_lhs,
+                lhs: Operand::Imm(-1),
+                rhs: Operand::Reg(src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Div,
+                dst: div_minus_one,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(-1),
+            },
+            Inst::Binary {
+                op: BinaryOp::Div,
+                dst: div_zero,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(0),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mod,
+                dst: mod_zero,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(0),
+            },
+            Inst::Binary {
+                op: BinaryOp::Div,
+                dst: zero_div_reg,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Reg(src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Div,
+                dst: zero_div_nonzero,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Imm(7),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mod,
+                dst: const_mod_zero,
+                lhs: Operand::Imm(42),
+                rhs: Operand::Imm(0),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(const_mod_zero)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::simplify::simplify_instructions(&mut program));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: first_neg,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Reg(first_src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: second_neg,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Reg(second_src),
+            },
+            Inst::Binary {
+                op: BinaryOp::Sub,
+                dst: third_neg,
+                lhs: Operand::Imm(0),
+                rhs: Operand::Reg(third_src),
+            },
+            Inst::Load {
+                dst: div_zero_dst,
+                src: LoadSource::Imm(-1),
+            },
+            Inst::Move {
+                dst: mod_zero_dst,
+                src: mod_zero_src,
+            },
+            Inst::Load {
+                dst: zero_div_reg_dst,
+                src: LoadSource::Imm(0),
+            },
+            Inst::Load {
+                dst: zero_div_nonzero_dst,
+                src: LoadSource::Imm(0),
+            },
+            Inst::Load {
+                dst: const_mod_zero_dst,
+                src: LoadSource::Imm(42),
+            },
+        ] if *first_neg == mul_rhs
+            && *first_src == src
+            && *second_neg == mul_lhs
+            && *second_src == src
+            && *third_neg == div_minus_one
+            && *third_src == src
+            && *div_zero_dst == div_zero
+            && *mod_zero_dst == mod_zero
+            && *mod_zero_src == src
+            && *zero_div_reg_dst == zero_div_reg
+            && *zero_div_nonzero_dst == zero_div_nonzero
+            && *const_mod_zero_dst == const_mod_zero
+    ));
+}
+
+#[test]
 fn simplifies_same_register_binary_inst() {
     let src = VirtualReg(1);
     let and_dst = VirtualReg(2);

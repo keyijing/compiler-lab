@@ -28,6 +28,11 @@ fn simplify_inst(inst: Inst, changed: &mut bool) -> Inst {
         };
     }
 
+    if let Some(inst) = negated_result(&inst) {
+        *changed = true;
+        return inst;
+    }
+
     inst
 }
 
@@ -51,56 +56,12 @@ fn same_result(inst: &Inst) -> Option<(VirtualReg, VirtualReg)> {
             lhs: Operand::Imm(imm),
             rhs: Operand::Reg(src),
         } if is_right_identity(*op, *imm) => Some((*dst, *src)),
-        _ => None,
-    }
-}
-
-fn const_result(inst: &Inst) -> Option<(VirtualReg, i32)> {
-    if let Inst::Binary {
-        op,
-        dst,
-        lhs: Operand::Reg(lhs),
-        rhs: Operand::Reg(rhs),
-    } = inst
-    {
-        if lhs == rhs {
-            return match *op {
-                BinaryOp::Sub | BinaryOp::Xor | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::NotEq => {
-                    Some((*dst, 0))
-                }
-                BinaryOp::Le | BinaryOp::Ge | BinaryOp::Eq => Some((*dst, 1)),
-                BinaryOp::Add
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::And
-                | BinaryOp::Or
-                | BinaryOp::Shl
-                | BinaryOp::Shr
-                | BinaryOp::Sar => None,
-            };
-        }
-    }
-
-    let (dst, op, imm) = match inst {
         Inst::Binary {
-            op,
+            op: BinaryOp::Mod,
             dst,
-            lhs: Operand::Reg(_),
-            rhs: Operand::Imm(imm),
-        }
-        | Inst::Binary {
-            op,
-            dst,
-            lhs: Operand::Imm(imm),
-            rhs: Operand::Reg(_),
-        } => (*dst, *op, *imm),
-        _ => return None,
-    };
-
-    match (op, imm) {
-        (BinaryOp::Mul, 0) | (BinaryOp::And, 0) => Some((dst, 0)),
-        (BinaryOp::Or, -1) => Some((dst, -1)),
+            lhs: Operand::Reg(src),
+            rhs: Operand::Imm(0),
+        } => Some((*dst, *src)),
         _ => None,
     }
 }
@@ -130,4 +91,95 @@ fn is_right_identity(op: BinaryOp, imm: i32) -> bool {
             | (BinaryOp::Or, 0)
             | (BinaryOp::Xor, 0)
     )
+}
+
+fn const_result(inst: &Inst) -> Option<(VirtualReg, i32)> {
+    if let Inst::Binary {
+        op,
+        dst,
+        lhs: Operand::Reg(lhs),
+        rhs: Operand::Reg(rhs),
+    } = inst
+    {
+        if lhs == rhs {
+            return match *op {
+                BinaryOp::Sub | BinaryOp::Xor | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::NotEq => {
+                    Some((*dst, 0))
+                }
+                BinaryOp::Le | BinaryOp::Ge | BinaryOp::Eq => Some((*dst, 1)),
+                BinaryOp::Add
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+                | BinaryOp::Sar => None,
+            };
+        }
+    }
+
+    match inst {
+        Inst::Binary {
+            op: BinaryOp::Div,
+            dst,
+            lhs: Operand::Imm(0),
+            ..
+        } => Some((*dst, 0)),
+        Inst::Binary {
+            op: BinaryOp::Div,
+            dst,
+            rhs: Operand::Imm(0),
+            ..
+        } => Some((*dst, -1)),
+        Inst::Binary {
+            op: BinaryOp::Mod,
+            dst,
+            lhs: Operand::Imm(value),
+            rhs: Operand::Imm(0),
+        } => Some((*dst, *value)),
+        Inst::Binary {
+            op,
+            dst,
+            lhs: Operand::Reg(_),
+            rhs: Operand::Imm(imm),
+        } => match (*op, *imm) {
+            (BinaryOp::Mul, 0) | (BinaryOp::And, 0) => Some((*dst, 0)),
+            (BinaryOp::Mod, 1 | -1) => Some((*dst, 0)),
+            (BinaryOp::Or, -1) => Some((*dst, -1)),
+            _ => None,
+        },
+        Inst::Binary {
+            op,
+            dst,
+            lhs: Operand::Imm(imm),
+            rhs: Operand::Reg(_),
+        } => match (*op, *imm) {
+            (BinaryOp::Mul, 0) | (BinaryOp::And, 0) => Some((*dst, 0)),
+            (BinaryOp::Or, -1) => Some((*dst, -1)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn negated_result(inst: &Inst) -> Option<Inst> {
+    let Inst::Binary { op, dst, lhs, rhs } = inst else {
+        return None;
+    };
+
+    let src = match (op, lhs, rhs) {
+        (BinaryOp::Mul, Operand::Reg(src), Operand::Imm(-1))
+        | (BinaryOp::Mul, Operand::Imm(-1), Operand::Reg(src))
+        | (BinaryOp::Div, Operand::Reg(src), Operand::Imm(-1)) => *src,
+        _ => return None,
+    };
+
+    Some(Inst::Binary {
+        op: BinaryOp::Sub,
+        dst: *dst,
+        lhs: Operand::Imm(0),
+        rhs: Operand::Reg(src),
+    })
 }
