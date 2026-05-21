@@ -827,6 +827,137 @@ fn emitter_strength_reduces_constant_arithmetic() {
 }
 
 #[test]
+fn emitter_strength_reduces_non_power_constant_arithmetic() {
+    let mul_pos_src = VirtualReg(0);
+    let mul_neg_src = VirtualReg(1);
+    let div_src = VirtualReg(2);
+    let rem_src = VirtualReg(3);
+    let mul_pos_dst = VirtualReg(4);
+    let mul_neg_dst = VirtualReg(5);
+    let div_dst = VirtualReg(6);
+    let rem_dst = VirtualReg(7);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "constops".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lconstops_entry".to_string(),
+                insts: vec![
+                    Inst::Binary {
+                        op: BinaryOp::Mul,
+                        dst: mul_pos_dst,
+                        lhs: Operand::Reg(mul_pos_src),
+                        rhs: Operand::Imm(7),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Mul,
+                        dst: mul_neg_dst,
+                        lhs: Operand::Reg(mul_neg_src),
+                        rhs: Operand::Imm(-7),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Div,
+                        dst: div_dst,
+                        lhs: Operand::Reg(div_src),
+                        rhs: Operand::Imm(7),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Mod,
+                        dst: rem_dst,
+                        lhs: Operand::Reg(rem_src),
+                        rhs: Operand::Imm(-7),
+                    },
+                ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(rem_dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "constops".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (mul_pos_src, RegLocation::Phys(Reg::A1)),
+                    (mul_neg_src, RegLocation::Phys(Reg::A2)),
+                    (div_src, RegLocation::Phys(Reg::A3)),
+                    (rem_src, RegLocation::Phys(Reg::A4)),
+                    (mul_pos_dst, RegLocation::Phys(Reg::A0)),
+                    (mul_neg_dst, RegLocation::Phys(Reg::A0)),
+                    (div_dst, RegLocation::Phys(Reg::A0)),
+                    (rem_dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("slli a0, a0, 3"));
+    assert!(asm.contains("sub a0, a0, a1"));
+    assert!(asm.contains("sub a0, zero, a2"));
+    assert!(asm.contains("add a0, a0, a2"));
+    assert!(asm.contains("mulh a0, a3,"));
+    assert!(asm.contains("mulh a0, a4,"));
+    assert!(!asm.contains("mul "));
+    assert!(!asm.contains("div "));
+    assert!(!asm.contains("rem "));
+}
+
+#[test]
+fn emitter_uses_mul_when_csd_expansion_is_too_long() {
+    let src = VirtualReg(0);
+    let dst = VirtualReg(1);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "wide_csd".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lwide_csd_entry".to_string(),
+                insts: vec![Inst::Binary {
+                    op: BinaryOp::Mul,
+                    dst,
+                    lhs: Operand::Reg(src),
+                    rhs: Operand::Imm(85),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "wide_csd".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (src, RegLocation::Phys(Reg::A1)),
+                    (dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li t0, 85"));
+    assert!(asm.contains("mul a0, a1, t0"));
+}
+
+#[test]
 fn emitter_preserves_overlapping_dividend_in_power_of_two_reduction() {
     let src = VirtualReg(0);
     let div_dst = VirtualReg(1);
@@ -880,8 +1011,68 @@ fn emitter_preserves_overlapping_dividend_in_power_of_two_reduction() {
 
     assert!(asm.contains("srai t0, a0, 31"));
     assert!(asm.contains("srai t0, t0, 3"));
-    assert!(asm.contains("slli t0, t0, 2"));
-    assert!(asm.contains("sub a0, a0, t0"));
+    assert!(asm.contains("slli t1, t0, 2"));
+    assert!(asm.contains("sub a0, a0, t1"));
+    assert!(!asm.contains("div "));
+    assert!(!asm.contains("rem "));
+}
+
+#[test]
+fn emitter_preserves_overlapping_dividend_in_magic_reduction() {
+    let src = VirtualReg(0);
+    let div_dst = VirtualReg(1);
+    let rem_dst = VirtualReg(2);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "magic_overlap".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: ".Lmagic_overlap_entry".to_string(),
+                insts: vec![
+                    Inst::Binary {
+                        op: BinaryOp::Div,
+                        dst: div_dst,
+                        lhs: Operand::Reg(src),
+                        rhs: Operand::Imm(7),
+                    },
+                    Inst::Binary {
+                        op: BinaryOp::Mod,
+                        dst: rem_dst,
+                        lhs: Operand::Reg(src),
+                        rhs: Operand::Imm(7),
+                    },
+                ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(rem_dst)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "magic_overlap".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([
+                    (src, RegLocation::Phys(Reg::A0)),
+                    (div_dst, RegLocation::Phys(Reg::A0)),
+                    (rem_dst, RegLocation::Phys(Reg::A0)),
+                ]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("mulh t0, a0,"));
+    assert!(asm.contains("add t0, t0, a0"));
+    assert!(asm.contains("mv a0, t0"));
+    assert!(asm.contains("sub a0, a0, t1"));
     assert!(!asm.contains("div "));
     assert!(!asm.contains("rem "));
 }

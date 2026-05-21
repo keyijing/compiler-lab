@@ -22,6 +22,7 @@ const ARG_REGS: [Reg; 8] = [
 
 const BRANCH_RANGE_BYTES: i32 = 4096;
 const JUMP_RANGE_BYTES: i32 = 1_048_576;
+const MAX_CSD_MUL_TERMS: usize = 2;
 
 type PhiCopies = HashMap<(String, String), Vec<(VirtualReg, Operand)>>;
 
@@ -475,9 +476,9 @@ impl FunctionEmitter<'_> {
             emit_commutative_binary_imm(op, out, dst_reg, src_reg, imm);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
-        if let Some((src, power)) = multiply_power_of_two_operand(op, lhs, rhs) {
+        if let Some((src, imm)) = multiply_constant_operand(op, lhs, rhs) {
             let src_reg = self.load_operand(out, src, None, &[])?;
-            emit_multiply_power_of_two(out, dst_reg, src_reg, power);
+            emit_multiply_constant(out, dst_reg, src_reg, imm, &[]);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
         if let Some(imm) = rhs_imm_operand(op, rhs) {
@@ -485,9 +486,9 @@ impl FunctionEmitter<'_> {
             emit_rhs_binary_imm(op, out, dst_reg, lhs_reg, imm);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
-        if let Some(power) = signed_div_rem_power_of_two_rhs(op, rhs) {
+        if let Some(divisor) = signed_div_rem_const_rhs(op, rhs) {
             let lhs_reg = self.load_operand(out, lhs, None, &[])?;
-            emit_signed_div_rem_power_of_two(op, out, dst_reg, lhs_reg, power);
+            emit_signed_div_rem_constant(op, out, dst_reg, lhs_reg, divisor);
             return self.store_vreg(out, dst_reg, dst, &[]);
         }
 
@@ -1158,22 +1159,6 @@ fn emit_commutative_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, s
     }
 }
 
-fn multiply_power_of_two_operand<'a>(
-    op: BinaryOp,
-    lhs: &'a Operand,
-    rhs: &'a Operand,
-) -> Option<(&'a Operand, PowerOfTwo)> {
-    if op != BinaryOp::Mul {
-        return None;
-    }
-    match (lhs, rhs) {
-        (src, Operand::Imm(imm)) | (Operand::Imm(imm), src) => {
-            power_of_two(*imm).map(|power| (src, power))
-        }
-        _ => None,
-    }
-}
-
 fn emit_multiply_power_of_two(out: &mut Vec<AsmInst>, dst: Reg, src: Reg, power: PowerOfTwo) {
     out.push(AsmInst::Slli {
         rd: dst,
@@ -1186,6 +1171,103 @@ fn emit_multiply_power_of_two(out: &mut Vec<AsmInst>, dst: Reg, src: Reg, power:
             rs1: Reg::Zero,
             rs2: dst,
         });
+    }
+}
+
+fn multiply_constant_operand<'a>(
+    op: BinaryOp,
+    lhs: &'a Operand,
+    rhs: &'a Operand,
+) -> Option<(&'a Operand, i32)> {
+    if op != BinaryOp::Mul {
+        return None;
+    }
+    match (lhs, rhs) {
+        (src, Operand::Imm(imm)) | (Operand::Imm(imm), src) => Some((src, *imm)),
+        _ => None,
+    }
+}
+
+fn emit_multiply_constant(out: &mut Vec<AsmInst>, dst: Reg, src: Reg, imm: i32, preserved: &[Reg]) {
+    if imm == 0 {
+        out.push(AsmInst::Li { rd: dst, imm: 0 });
+        return;
+    }
+
+    let mut terms = csd_terms(imm);
+    terms.reverse();
+    if terms.len() == 1 {
+        emit_multiply_power_of_two(out, dst, src, terms[0]);
+        return;
+    }
+    if terms.len() > MAX_CSD_MUL_TERMS {
+        let mut avoid = preserved.to_vec();
+        avoid.push(src);
+        let imm_reg = choose_scratch(&avoid);
+        out.push(AsmInst::Li { rd: imm_reg, imm });
+        out.push(AsmInst::Mul {
+            rd: dst,
+            rs1: src,
+            rs2: imm_reg,
+        });
+        return;
+    }
+
+    let acc = if dst == src && terms.len() > 1 {
+        let mut avoid = preserved.to_vec();
+        avoid.push(src);
+        choose_scratch(&avoid)
+    } else {
+        dst
+    };
+
+    let first = terms[0];
+    if first.negative {
+        out.push(AsmInst::Sub {
+            rd: acc,
+            rs1: Reg::Zero,
+            rs2: src,
+        });
+    } else if acc != src {
+        out.push(AsmInst::Mv { rd: acc, rs: src });
+    }
+
+    let mut current_shift = first.shift;
+    for term in terms.iter().copied().skip(1) {
+        let shift_delta = current_shift - term.shift;
+        if shift_delta != 0 {
+            out.push(AsmInst::Slli {
+                rd: acc,
+                rs: acc,
+                imm: shift_delta,
+            });
+        }
+        if term.negative {
+            out.push(AsmInst::Sub {
+                rd: acc,
+                rs1: acc,
+                rs2: src,
+            });
+        } else {
+            out.push(AsmInst::Add {
+                rd: acc,
+                rs1: acc,
+                rs2: src,
+            });
+        }
+        current_shift = term.shift;
+    }
+
+    if current_shift != 0 {
+        out.push(AsmInst::Slli {
+            rd: acc,
+            rs: acc,
+            imm: current_shift,
+        });
+    }
+
+    if acc != dst {
+        out.push(AsmInst::Mv { rd: dst, rs: acc });
     }
 }
 
@@ -1218,17 +1300,128 @@ fn emit_rhs_binary_imm(op: BinaryOp, out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg,
     }
 }
 
-fn signed_div_rem_power_of_two_rhs(op: BinaryOp, rhs: &Operand) -> Option<PowerOfTwo> {
+fn signed_div_rem_const_rhs(op: BinaryOp, rhs: &Operand) -> Option<i32> {
     let Operand::Imm(imm) = rhs else {
         return None;
     };
-    matches!(op, BinaryOp::Div | BinaryOp::Mod)
-        .then_some(*imm)
-        .and_then(power_of_two)
+    (matches!(op, BinaryOp::Div | BinaryOp::Mod) && *imm != 0).then_some(*imm)
 }
 
-fn emit_signed_div_rem_power_of_two(
+fn emit_signed_div_rem_constant(
     op: BinaryOp,
+    out: &mut Vec<AsmInst>,
+    dst: Reg,
+    lhs: Reg,
+    divisor: i32,
+) {
+    match op {
+        BinaryOp::Div => emit_signed_div_constant_quotient(out, dst, lhs, divisor),
+        BinaryOp::Mod => {
+            if divisor == 1 || divisor == -1 {
+                out.push(AsmInst::Li { rd: dst, imm: 0 });
+                return;
+            }
+
+            let quotient = if dst == lhs {
+                choose_scratch(&[dst, lhs])
+            } else {
+                dst
+            };
+            emit_signed_div_constant_quotient(out, quotient, lhs, divisor);
+
+            let product = if dst == lhs {
+                choose_scratch(&[lhs, quotient])
+            } else {
+                dst
+            };
+            emit_multiply_constant(out, product, quotient, divisor, &[lhs]);
+            out.push(AsmInst::Sub {
+                rd: dst,
+                rs1: lhs,
+                rs2: product,
+            });
+        }
+        _ => unreachable!("unsupported signed constant div/rem"),
+    }
+}
+
+fn emit_signed_div_constant_quotient(out: &mut Vec<AsmInst>, dst: Reg, lhs: Reg, divisor: i32) {
+    if divisor == 1 {
+        if dst != lhs {
+            out.push(AsmInst::Mv { rd: dst, rs: lhs });
+        }
+        return;
+    }
+    if divisor == -1 {
+        out.push(AsmInst::Sub {
+            rd: dst,
+            rs1: Reg::Zero,
+            rs2: lhs,
+        });
+        return;
+    }
+    if let Some(power) = power_of_two(divisor) {
+        emit_signed_div_power_of_two_quotient(out, dst, lhs, power);
+        return;
+    }
+
+    let magic = signed_div_magic(divisor);
+    let needs_lhs_correction =
+        (divisor > 0 && magic.multiplier < 0) || (divisor < 0 && magic.multiplier > 0);
+    let quotient = if needs_lhs_correction && dst == lhs {
+        choose_scratch(&[dst, lhs])
+    } else {
+        dst
+    };
+    let magic_reg = choose_scratch(&[quotient, lhs]);
+    out.push(AsmInst::Li {
+        rd: magic_reg,
+        imm: magic.multiplier,
+    });
+    out.push(AsmInst::Mulh {
+        rd: quotient,
+        rs1: lhs,
+        rs2: magic_reg,
+    });
+    if divisor > 0 && magic.multiplier < 0 {
+        out.push(AsmInst::Add {
+            rd: quotient,
+            rs1: quotient,
+            rs2: lhs,
+        });
+    } else if divisor < 0 && magic.multiplier > 0 {
+        out.push(AsmInst::Sub {
+            rd: quotient,
+            rs1: quotient,
+            rs2: lhs,
+        });
+    }
+    if magic.shift != 0 {
+        out.push(AsmInst::Srai {
+            rd: quotient,
+            rs: quotient,
+            imm: magic.shift,
+        });
+    }
+    out.push(AsmInst::Srli {
+        rd: magic_reg,
+        rs: quotient,
+        imm: 31,
+    });
+    out.push(AsmInst::Add {
+        rd: quotient,
+        rs1: quotient,
+        rs2: magic_reg,
+    });
+    if quotient != dst {
+        out.push(AsmInst::Mv {
+            rd: dst,
+            rs: quotient,
+        });
+    }
+}
+
+fn emit_signed_div_power_of_two_quotient(
     out: &mut Vec<AsmInst>,
     dst: Reg,
     lhs: Reg,
@@ -1260,29 +1453,14 @@ fn emit_signed_div_rem_power_of_two(
         imm: power.shift,
     });
 
-    match op {
-        BinaryOp::Div => {
-            if power.negative {
-                out.push(AsmInst::Sub {
-                    rd: dst,
-                    rs1: Reg::Zero,
-                    rs2: bias,
-                });
-            }
-        }
-        BinaryOp::Mod => {
-            out.push(AsmInst::Slli {
-                rd: bias,
-                rs: bias,
-                imm: power.shift,
-            });
-            out.push(AsmInst::Sub {
-                rd: dst,
-                rs1: lhs,
-                rs2: bias,
-            });
-        }
-        _ => unreachable!("unsupported signed power-of-two reduction"),
+    if power.negative {
+        out.push(AsmInst::Sub {
+            rd: dst,
+            rs1: Reg::Zero,
+            rs2: bias,
+        });
+    } else if bias != dst {
+        out.push(AsmInst::Mv { rd: dst, rs: bias });
     }
 }
 
@@ -1347,5 +1525,96 @@ fn power_of_two(value: i32) -> Option<PowerOfTwo> {
         })
     } else {
         None
+    }
+}
+
+fn csd_terms(value: i32) -> Vec<PowerOfTwo> {
+    let value_negative = value < 0;
+    let mut magnitude = if value_negative {
+        -(value as i64)
+    } else {
+        value as i64
+    };
+    let mut shift = 0;
+    let mut terms = Vec::new();
+
+    while magnitude != 0 {
+        if magnitude & 1 == 0 {
+            magnitude >>= 1;
+            shift += 1;
+            continue;
+        }
+
+        let digit = if magnitude == 1 || magnitude & 3 == 1 {
+            1
+        } else {
+            -1
+        };
+        terms.push(PowerOfTwo {
+            shift,
+            negative: if digit > 0 {
+                value_negative
+            } else {
+                !value_negative
+            },
+        });
+        magnitude -= digit;
+        magnitude >>= 1;
+        shift += 1;
+    }
+
+    terms
+}
+
+#[derive(Clone, Copy)]
+struct SignedDivMagic {
+    multiplier: i32,
+    shift: i32,
+}
+
+fn signed_div_magic(divisor: i32) -> SignedDivMagic {
+    let absolute_divisor = if divisor < 0 {
+        -(divisor as i64)
+    } else {
+        divisor as i64
+    } as u64;
+    let two31 = 1u64 << 31;
+    let t = two31 + u64::from(divisor < 0);
+    let anc = t - 1 - (t % absolute_divisor);
+    let mut p = 31u32;
+    let mut q1 = two31 / anc;
+    let mut r1 = two31 - q1 * anc;
+    let mut q2 = two31 / absolute_divisor;
+    let mut r2 = two31 - q2 * absolute_divisor;
+
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= absolute_divisor {
+            q2 += 1;
+            r2 -= absolute_divisor;
+        }
+
+        let delta = absolute_divisor - r2;
+        if q1 >= delta && !(q1 == delta && r1 == 0) {
+            break;
+        }
+    }
+
+    let mut multiplier = (q2 + 1) as u32 as i32;
+    if divisor < 0 {
+        multiplier = multiplier.wrapping_neg();
+    }
+
+    SignedDivMagic {
+        multiplier,
+        shift: (p - 32) as i32,
     }
 }
