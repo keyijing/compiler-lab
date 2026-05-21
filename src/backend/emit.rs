@@ -1213,61 +1213,56 @@ fn emit_multiply_constant(out: &mut Vec<AsmInst>, dst: Reg, src: Reg, imm: i32, 
         return;
     }
 
-    let acc = if dst == src && terms.len() > 1 {
-        let mut avoid = preserved.to_vec();
-        avoid.push(src);
-        choose_scratch(&avoid)
-    } else {
-        dst
-    };
+    let mut acc = src;
+    let mut avoid = preserved.to_vec();
+    avoid.push(src);
+    let scratch = choose_scratch(&avoid);
 
     let first = terms[0];
     if first.negative {
         out.push(AsmInst::Sub {
-            rd: acc,
+            rd: scratch,
             rs1: Reg::Zero,
             rs2: src,
         });
-    } else if acc != src {
-        out.push(AsmInst::Mv { rd: acc, rs: src });
+        acc = scratch;
     }
 
     let mut current_shift = first.shift;
     for term in terms.iter().copied().skip(1) {
-        let shift_delta = current_shift - term.shift;
-        if shift_delta != 0 {
-            out.push(AsmInst::Slli {
-                rd: acc,
-                rs: acc,
-                imm: shift_delta,
-            });
-        }
+        out.push(AsmInst::Slli {
+            rd: scratch,
+            rs: acc,
+            imm: current_shift - term.shift,
+        });
         if term.negative {
             out.push(AsmInst::Sub {
-                rd: acc,
-                rs1: acc,
+                rd: scratch,
+                rs1: scratch,
                 rs2: src,
             });
         } else {
             out.push(AsmInst::Add {
-                rd: acc,
-                rs1: acc,
+                rd: scratch,
+                rs1: scratch,
                 rs2: src,
             });
         }
+        acc = scratch;
         current_shift = term.shift;
     }
 
     if current_shift != 0 {
         out.push(AsmInst::Slli {
-            rd: acc,
+            rd: dst,
             rs: acc,
             imm: current_shift,
         });
-    }
-
-    if acc != dst {
-        out.push(AsmInst::Mv { rd: dst, rs: acc });
+    } else if acc != dst {
+        match out.last_mut() {
+            Some(AsmInst::Add { rd, .. } | AsmInst::Sub { rd, .. }) => *rd = dst,
+            _ => unreachable!("last CSD multiply instruction must write the accumulator"),
+        }
     }
 }
 

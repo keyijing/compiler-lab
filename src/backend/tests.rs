@@ -900,10 +900,10 @@ fn emitter_strength_reduces_non_power_constant_arithmetic() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains("slli a0, a0, 3"));
-    assert!(asm.contains("sub a0, a0, a1"));
-    assert!(asm.contains("sub a0, zero, a2"));
-    assert!(asm.contains("add a0, a0, a2"));
+    assert!(asm.contains("slli t0, t0, 3"));
+    assert!(asm.contains("sub a0, t0, a1"));
+    assert!(asm.contains("sub t0, zero, a2"));
+    assert!(asm.contains("add a0, t0, a2"));
     assert!(asm.contains("mulh a0, a3,"));
     assert!(asm.contains("mulh a0, a4,"));
     assert!(!asm.contains("mul "));
