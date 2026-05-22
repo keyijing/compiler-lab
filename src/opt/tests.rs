@@ -2830,7 +2830,7 @@ fn uses_phi_as_value_leader_for_merge_expression() {
 }
 
 #[test]
-fn keeps_merge_expression_when_predecessor_leaders_differ() {
+fn inserts_phi_when_predecessor_leaders_differ() {
     let cond = VirtualReg(1);
     let lhs = VirtualReg(2);
     let rhs = VirtualReg(3);
@@ -2886,23 +2886,101 @@ fn keeps_merge_expression_when_predecessor_leaders_differ() {
     ]);
     program.functions[0].params.extend([cond, lhs, rhs]);
 
-    let program = optimize_program(program);
-    let entry = &program.functions[0].blocks[0];
+    assert!(super::cse::eliminate_common_expressions(&mut program));
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
 
-    assert!(matches!(
-        entry.insts.as_slice(),
-        [Inst::Binary {
-            op: BinaryOp::Add,
-            dst,
-            ..
-        }] if *dst == merged_sum
-    ));
+    let [Inst::Phi { dst, incoming }] = merge.insts.as_slice() else {
+        panic!("expected PRE phi");
+    };
+    assert_eq!(incoming.get("then"), Some(&Operand::Reg(then_sum)));
+    assert_eq!(incoming.get("else"), Some(&Operand::Reg(else_sum)));
     assert_eq!(
-        entry.terminator,
+        merge.terminator,
         Some(Terminator::Ret {
-            value: Some(Operand::Reg(merged_sum))
+            value: Some(Operand::Reg(*dst))
         })
     );
+}
+
+#[test]
+fn splits_conditional_edge_after_pre_phi_insertion() {
+    let cond = VirtualReg(1);
+    let lhs = VirtualReg(2);
+    let rhs = VirtualReg(3);
+    let entry_sum = VirtualReg(4);
+    let else_sum = VirtualReg(5);
+    let merged_sum = VirtualReg(6);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: entry_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "merge".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        Block {
+            label: "else".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: else_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        Block {
+            label: "merge".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: merged_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged_sum)),
+            }),
+        },
+    ]);
+    program.functions[0].params.extend([cond, lhs, rhs]);
+
+    let program = optimize_program(program);
+    assert!(!program.functions[0].blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Binary { dst, .. } if *dst == merged_sum))
+    }));
+    for block in &program.functions[0].blocks {
+        for inst in &block.insts {
+            let Inst::Phi { incoming, .. } = inst else {
+                continue;
+            };
+            for predecessor in incoming.keys() {
+                let predecessor = program.functions[0]
+                    .blocks
+                    .iter()
+                    .find(|block| block.label == *predecessor)
+                    .unwrap();
+                assert!(!matches!(
+                    predecessor.terminator,
+                    Some(Terminator::Branch { .. })
+                ));
+            }
+        }
+    }
 }
 
 #[test]
