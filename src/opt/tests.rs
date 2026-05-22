@@ -1346,6 +1346,60 @@ fn does_not_forward_global_load_across_impure_call() {
 }
 
 #[test]
+fn forwards_repeated_global_load_after_impure_call() {
+    let first = VirtualReg(1);
+    let second = VirtualReg(2);
+    let program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Call {
+                    dst: None,
+                    callee: "touch".into(),
+                    args: Vec::new(),
+                },
+                Inst::Load {
+                    dst: first,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+                Inst::Load {
+                    dst: second,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(second)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Global(label)),
+        } if *dst == first && label == "g"
+    )));
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Global(label)),
+        } if *dst == second && label == "g"
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
 fn forwards_global_load_through_branch_phi() {
     let cond = VirtualReg(1);
     let then_value = VirtualReg(2);

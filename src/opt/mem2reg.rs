@@ -475,6 +475,10 @@ impl DataflowAnalysis for GlobalValueAnalysis<'_> {
                     dst: Address::Global(label),
                     ..
                 } if label == self.label => current = TrackedValue::Unknown,
+                Inst::Load {
+                    dst,
+                    src: LoadSource::Address(Address::Global(label)),
+                } if label == self.label => current = TrackedValue::Known(Operand::Reg(*dst)),
                 Inst::Store {
                     dst: Address::Mem(_),
                     ..
