@@ -1,12 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Address, Block, BlockPosition, BlockState, ControlFlowGraph, DataflowAnalysis, Function,
-    FunctionState, Inst, InstPosition, LoadSource, Object, Operand, PhiIncoming, Program,
-    VirtualReg, analyze_dataflow, build_cfg,
+    Address, Block, BlockPosition, BlockState, ControlFlowGraph, Data, DataflowAnalysis, Function,
+    FunctionState, Global, Inst, InstPosition, LoadSource, Object, Operand, PhiIncoming, Program,
+    Section, VirtualReg, analyze_dataflow, build_cfg,
 };
 
 pub(super) fn promote_memory_to_registers(program: &mut Program) -> bool {
+    let pure_functions = program.pure_functions();
+    let mut changed = false;
+    changed |= promote_objects_to_registers(program);
+    changed |= promote_global_loads_to_registers(program, &pure_functions);
+    changed
+}
+
+fn promote_objects_to_registers(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
         let promotable = promotable_objects(function);
@@ -14,7 +22,7 @@ pub(super) fn promote_memory_to_registers(program: &mut Program) -> bool {
             continue;
         }
 
-        let cfg = build_cfg(function).expect("mem2reg requires a valid CFG");
+        let cfg = build_cfg(function).expect("mem2reg object promotion requires a valid CFG");
         let mut next_reg = function
             .virtual_regs()
             .into_iter()
@@ -104,19 +112,6 @@ fn promotable_objects(function: &Function) -> Vec<Object> {
 
 type PhiRegs = HashMap<BlockPosition, VirtualReg>;
 
-fn allocate_phi_regs(function: &Function, cfg: &ControlFlowGraph, next_reg: &mut u32) -> PhiRegs {
-    let mut phi_regs = HashMap::new();
-    for block_position in (0..function.blocks.len()).map(BlockPosition) {
-        if cfg.predecessors[&block_position].len() < 2 {
-            continue;
-        }
-        let reg = VirtualReg(*next_reg);
-        *next_reg += 1;
-        phi_regs.insert(block_position, reg);
-    }
-    phi_regs
-}
-
 fn analyze_promoted_value(
     function: &Function,
     object: &Object,
@@ -135,7 +130,8 @@ fn analyze_promoted_value(
         initial_value,
         phi_regs,
     };
-    analyze_dataflow(function, &mut analysis).expect("mem2reg dataflow requires a valid CFG")
+    analyze_dataflow(function, &mut analysis)
+        .expect("mem2reg object promotion dataflow requires a valid CFG")
 }
 
 struct PromotedValueAnalysis<'a> {
@@ -223,7 +219,7 @@ fn rewrite_object(
         let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
 
         new_insts.extend(old_insts[..phi_prefix_len].iter().cloned());
-        if let Some(phi) = block_phi_inst(function, cfg, phi_regs, flow, block_position) {
+        if let Some(phi) = object_block_phi_inst(function, cfg, phi_regs, flow, block_position) {
             new_insts.push(phi);
         }
         if block_position.0 == 0 {
@@ -276,7 +272,7 @@ fn rewrite_object(
     }
 }
 
-fn block_phi_inst(
+fn object_block_phi_inst(
     function: &Function,
     cfg: &ControlFlowGraph,
     phi_regs: &PhiRegs,
@@ -302,6 +298,316 @@ fn block_phi_inst(
         })
         .collect::<PhiIncoming>();
     Some(Inst::Phi { dst: reg, incoming })
+}
+
+fn promote_global_loads_to_registers(
+    program: &mut Program,
+    pure_functions: &HashSet<String>,
+) -> bool {
+    let initial_values = scalar_global_initial_values(program);
+    if initial_values.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for function in &mut program.functions {
+        let used_globals = direct_global_loads(function)
+            .into_iter()
+            .filter(|label| initial_values.contains_key(label))
+            .collect::<Vec<_>>();
+        if used_globals.is_empty() {
+            continue;
+        }
+
+        let cfg = build_cfg(function).expect("mem2reg global promotion requires a valid CFG");
+        let mut next_reg = function
+            .virtual_regs()
+            .into_iter()
+            .map(|reg| reg.index())
+            .max()
+            .map_or(1, |max| max + 1);
+
+        for label in used_globals {
+            let entry_value = if function.label == "main" {
+                TrackedValue::Known(initial_values[&label].clone())
+            } else {
+                TrackedValue::Unknown
+            };
+            let phi_regs = allocate_phi_regs(function, &cfg, &mut next_reg);
+            let flow =
+                analyze_global_value(function, &label, entry_value, &phi_regs, pure_functions);
+            if !has_replaceable_load(function, &label, &flow) {
+                continue;
+            }
+            changed |= rewrite_global_loads(function, &cfg, &label, &phi_regs, &flow);
+        }
+    }
+
+    changed
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TrackedValue {
+    #[default]
+    Unknown,
+    Known(Operand),
+}
+
+fn scalar_global_initial_values(program: &Program) -> HashMap<String, Operand> {
+    program
+        .globals
+        .iter()
+        .filter_map(|global| {
+            scalar_global_initial_value(global).map(|value| (global.label.clone(), value))
+        })
+        .collect()
+}
+
+fn scalar_global_initial_value(global: &Global) -> Option<Operand> {
+    match (global.section, global.data.as_slice()) {
+        (Section::Data, [Data::Word(value)]) => Some(Operand::Imm(*value)),
+        (Section::Bss, [Data::Zero(4)]) | (Section::Data, [Data::Zero(4)]) => Some(Operand::Imm(0)),
+        _ => None,
+    }
+}
+
+fn direct_global_loads(function: &Function) -> Vec<String> {
+    let mut labels = HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let Inst::Load {
+                src: LoadSource::Address(Address::Global(label)),
+                ..
+            } = inst
+            {
+                labels.insert(label.clone());
+            }
+        }
+    }
+    let mut labels = labels.into_iter().collect::<Vec<_>>();
+    labels.sort();
+    labels
+}
+
+fn analyze_global_value(
+    function: &Function,
+    label: &str,
+    entry_value: TrackedValue,
+    phi_regs: &PhiRegs,
+    pure_functions: &HashSet<String>,
+) -> FunctionState<TrackedValue, TrackedValue> {
+    let labels = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.label.clone(), BlockPosition(index)))
+        .collect::<HashMap<_, _>>();
+    let mut analysis = GlobalValueAnalysis {
+        labels: &labels,
+        label,
+        entry_value,
+        phi_regs,
+        pure_functions,
+    };
+    analyze_dataflow(function, &mut analysis)
+        .expect("mem2reg global promotion dataflow requires a valid CFG")
+}
+
+struct GlobalValueAnalysis<'a> {
+    labels: &'a HashMap<String, BlockPosition>,
+    label: &'a str,
+    entry_value: TrackedValue,
+    phi_regs: &'a PhiRegs,
+    pure_functions: &'a HashSet<String>,
+}
+
+impl DataflowAnalysis for GlobalValueAnalysis<'_> {
+    type State = TrackedValue;
+    type Inst = TrackedValue;
+
+    fn entry_state(&mut self, _function: &Function) -> Self::State {
+        self.entry_value.clone()
+    }
+
+    fn merge_predecessors(&mut self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
+        let mut known_values = Vec::new();
+        for value in predecessors {
+            match value {
+                TrackedValue::Known(value) => known_values.push(value),
+                TrackedValue::Unknown => return TrackedValue::Unknown,
+            }
+        }
+
+        match known_values.as_slice() {
+            [] => TrackedValue::Unknown,
+            [value] => TrackedValue::Known(value.clone()),
+            [first, rest @ ..] if rest.iter().all(|value| value == first) => {
+                TrackedValue::Known(first.clone())
+            }
+            _ => {
+                let block_position = self.labels[&block.label];
+                TrackedValue::Known(Operand::Reg(self.phi_regs[&block_position]))
+            }
+        }
+    }
+
+    fn analyze_block(
+        &mut self,
+        block: &Block,
+        input: Self::State,
+        _output: Self::State,
+    ) -> (BlockState<Self::State>, Vec<Self::Inst>) {
+        let mut current = input.clone();
+        let mut insts = Vec::with_capacity(block.insts.len());
+
+        for inst in &block.insts {
+            insts.push(current.clone());
+            match inst {
+                Inst::Store {
+                    dst: Address::Global(label),
+                    src,
+                } if label == self.label => current = TrackedValue::Known(src.clone()),
+                Inst::Zero {
+                    dst: Address::Global(label),
+                    size: 4,
+                } if label == self.label => current = TrackedValue::Known(Operand::Imm(0)),
+                Inst::Zero {
+                    dst: Address::Global(label),
+                    ..
+                } if label == self.label => current = TrackedValue::Unknown,
+                Inst::Store {
+                    dst: Address::Mem(_),
+                    ..
+                }
+                | Inst::Zero {
+                    dst: Address::Mem(_),
+                    ..
+                } => current = TrackedValue::Unknown,
+                Inst::Call { callee, .. } if !self.pure_functions.contains(callee) => {
+                    current = TrackedValue::Unknown;
+                }
+                _ => {}
+            }
+        }
+
+        (
+            BlockState {
+                input,
+                output: current,
+            },
+            insts,
+        )
+    }
+}
+
+fn has_replaceable_load(
+    function: &Function,
+    promoted_label: &str,
+    flow: &FunctionState<TrackedValue, TrackedValue>,
+) -> bool {
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
+            if matches!(
+                inst,
+                Inst::Load {
+                    src: LoadSource::Address(Address::Global(label)),
+                    ..
+                } if label == promoted_label
+            ) && matches!(
+                flow.insts[&InstPosition(block_index, inst_index)],
+                TrackedValue::Known(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_global_loads(
+    function: &mut Function,
+    cfg: &ControlFlowGraph,
+    promoted_label: &str,
+    phi_regs: &PhiRegs,
+    flow: &FunctionState<TrackedValue, TrackedValue>,
+) -> bool {
+    let mut changed = false;
+    for block_position in (0..function.blocks.len()).map(BlockPosition) {
+        let old_insts = std::mem::take(&mut function.blocks[block_position.0].insts);
+        let phi_prefix_len = old_insts
+            .iter()
+            .take_while(|inst| matches!(inst, Inst::Phi { .. }))
+            .count();
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 1);
+
+        new_insts.extend(old_insts[..phi_prefix_len].iter().cloned());
+        if let Some(phi) = global_block_phi_inst(function, cfg, phi_regs, flow, block_position) {
+            new_insts.push(phi);
+            changed = true;
+        }
+
+        for (inst_index, inst) in old_insts.into_iter().enumerate().skip(phi_prefix_len) {
+            let inst_position = InstPosition(block_position.0, inst_index);
+            match inst {
+                Inst::Load {
+                    dst,
+                    src: LoadSource::Address(Address::Global(label)),
+                } if label == promoted_label => match flow.insts[&inst_position].clone() {
+                    TrackedValue::Known(value) => {
+                        new_insts.push(assign_operand(dst, value));
+                        changed = true;
+                    }
+                    TrackedValue::Unknown => new_insts.push(Inst::Load {
+                        dst,
+                        src: LoadSource::Address(Address::Global(label)),
+                    }),
+                },
+                inst => new_insts.push(inst),
+            }
+        }
+
+        function.blocks[block_position.0].insts = new_insts;
+    }
+    changed
+}
+
+fn global_block_phi_inst(
+    function: &Function,
+    cfg: &ControlFlowGraph,
+    phi_regs: &PhiRegs,
+    flow: &FunctionState<TrackedValue, TrackedValue>,
+    block: BlockPosition,
+) -> Option<Inst> {
+    let predecessors = &cfg.predecessors[&block];
+    if predecessors.len() < 2 {
+        return None;
+    }
+    let reg = phi_regs[&block];
+    if flow.blocks[&block].input != TrackedValue::Known(Operand::Reg(reg)) {
+        return None;
+    }
+
+    let mut incoming = PhiIncoming::new();
+    for predecessor in predecessors {
+        let TrackedValue::Known(value) = flow.blocks[predecessor].output.clone() else {
+            return None;
+        };
+        incoming.insert(function.blocks[predecessor.0].label.clone(), value);
+    }
+    Some(Inst::Phi { dst: reg, incoming })
+}
+
+fn allocate_phi_regs(function: &Function, cfg: &ControlFlowGraph, next_reg: &mut u32) -> PhiRegs {
+    let mut phi_regs = HashMap::new();
+    for block_position in (0..function.blocks.len()).map(BlockPosition) {
+        if cfg.predecessors[&block_position].len() < 2 {
+            continue;
+        }
+        let reg = VirtualReg(*next_reg);
+        *next_reg += 1;
+        phi_regs.insert(block_position, reg);
+    }
+    phi_regs
 }
 
 fn assign_operand(dst: VirtualReg, src: Operand) -> Inst {

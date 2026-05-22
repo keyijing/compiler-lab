@@ -13,7 +13,7 @@ let program = lab::opt::optimize_program(raw);
 
 Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, propagates integer constants, simplifies local identity instructions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
@@ -39,7 +39,7 @@ Responsibilities:
 1. `mod.rs`: module declarations and public optimization entry re-export
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
-4. `mem2reg.rs`: promotion of safe scalar source objects to SSA virtual registers
+4. `mem2reg.rs`: promotion of safe scalar source objects and direct scalar global loads to SSA virtual registers
 5. `phi.rs`: redundant `Phi` simplification into ordinary copy or load instructions
 6. `simplify.rs`: local instruction simplification
 7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
@@ -58,7 +58,7 @@ Responsibilities:
 2. remove empty blocks that only forward through an unconditional `Jump`
 3. simplify branches whose true and false successors are the same block
 4. merge linear single-predecessor blocks
-5. promote safe scalar source objects to SSA virtual registers
+5. promote safe scalar source object loads and safe direct scalar global loads to SSA virtual registers
 6. simplify redundant `Phi` nodes exposed by promotion or cleanup
 7. split conditional edges that feed `Phi` nodes
 8. constant propagation and folding
@@ -119,7 +119,9 @@ Branch simplification can expose unreachable blocks. Because the pipeline runs t
 
 ## 6. Mem2Reg
 
-`mem2reg.rs` promotes word-sized local `Object` storage into SSA virtual registers when the object's address is never materialized with `AddrOf`. The pass only runs on objects that still have direct object loads, stores, or zeros; objects with partial-width `Zero` operations are left in memory.
+`mem2reg.rs` promotes safe scalar memory reads into SSA virtual registers. It first handles local source `Object` storage, then handles direct scalar global loads. Shared helper routines for phi register allocation and operand assignment live at the end of the file.
+
+For local objects, the pass promotes word-sized `Object` storage into SSA virtual registers when the object's address is never materialized with `AddrOf`. The pass only runs on objects that still have direct object loads, stores, or zeros; objects with partial-width `Zero` operations are left in memory.
 
 Each promotable `Object` is analyzed independently with the shared data-flow framework. The analysis computes that object's value at each block entry, block exit, and instruction input. Direct stores update the current promoted value to the stored operand, 4-byte zeros update it to immediate zero, and direct loads are rewritten to a move or immediate load from the current value.
 
@@ -128,6 +130,10 @@ At multi-predecessor block entries, the data-flow merge uses a preallocated `Phi
 Because phi placement is data-flow based rather than dominance-frontier/liveness pruned, mem2reg can create phi nodes at multi-predecessor blocks where a pruned SSA construction would not. Later phi simplification, DCE, and fixed-point cleanup remove many of them, but some extra phi/copy traffic can survive when the merged value is still live and the backend cannot coalesce the resulting moves.
 
 This pass does not remove entries from `Function::objects` directly. Later cleanup prunes source objects that no remaining IR instruction references, so optimized IR dumps do not list stack objects that frame layout will never allocate.
+
+For globals, mem2reg performs conservative direct-load forwarding rather than full global store promotion. It tracks only scalar globals initialized as a single `.word` or 4-byte `.zero` entry. In `main`, the tracked entry value starts from the global initializer; in other functions, the entry value starts unknown because external callers may observe or establish arbitrary global state before entry.
+
+Direct `Store` and 4-byte `Zero` instructions to the tracked global update the current value, and later direct `LoadSource::Address(Address::Global(_))` loads can be rewritten to a move, immediate load, or phi value. The original global stores and zeros remain in the IR because global memory is externally visible. Indirect memory stores, indirect zeros, and calls not proven pure invalidate the tracked global value. When all known predecessor values at a merge disagree, the pass inserts a `Phi`; when any predecessor value is unknown, the merged value is unknown and loads stay in memory.
 
 ## 7. Phi Simplification
 
@@ -227,7 +233,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 2. Constant propagation is path-insensitive. It can fold branches after constants are proven, but it does not combine reachability and constants the way sparse conditional constant propagation would.
 3. Local simplification covers common identities but is not a complete algebraic simplifier.
 4. CSE is available-expression based. It does not perform partial redundancy elimination or insert new phis to merge equivalent expressions computed on different paths.
-5. Mem2Reg only promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction.
+5. Mem2Reg only fully promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction. Global handling is deliberately limited to direct scalar load forwarding and keeps global stores visible.
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
 7. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
@@ -238,7 +244,7 @@ The next optimization work should proceed in small, verifiable steps:
 1. Strengthen CFG cleanup with jump threading and branch-to-branch simplification, while preserving the backend constraint that phi copies sit on unconditional jump edges.
 2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
 3. Split copy propagation out from value-numbered CSE so move and phi cleanup can be simpler and more predictable.
-4. Add alias-safe direct-object load forwarding and stronger dead-store elimination for non-escaping objects.
+4. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
 5. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
 6. Extend loop-aware optimizations with strength reduction and induction-variable simplification.
 7. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.

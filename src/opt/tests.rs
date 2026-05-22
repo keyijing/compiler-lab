@@ -1,6 +1,6 @@
 use crate::ir::{
-    Address, BinaryOp, Block, BranchCond, CompareOp, Function, Inst, LoadSource, Mem, Object,
-    Operand, PhiIncoming, Program, Terminator, VirtualReg,
+    Address, BinaryOp, Block, BranchCond, CompareOp, Data, Function, Global, Inst, LoadSource, Mem,
+    Object, Operand, PhiIncoming, Program, Section, Terminator, VirtualReg,
 };
 use crate::opt::{cleanup, optimize_program, phi};
 
@@ -32,6 +32,27 @@ fn program_with_functions(functions: Vec<Function>) -> Program {
     Program {
         globals: Vec::new(),
         functions,
+    }
+}
+
+fn program_with_globals(globals: Vec<Global>, blocks: Vec<Block>) -> Program {
+    Program {
+        globals,
+        functions: vec![Function {
+            label: "main".into(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks,
+        }],
+    }
+}
+
+fn scalar_global(label: &str, value: i32) -> Global {
+    Global {
+        section: Section::Data,
+        align: 2,
+        label: label.into(),
+        data: vec![Data::Word(value)],
     }
 }
 
@@ -1239,6 +1260,161 @@ fn propagates_constants_through_scalar_objects() {
         block.terminator,
         Some(Terminator::Ret {
             value: Some(Operand::Imm(5))
+        })
+    );
+}
+
+#[test]
+fn forwards_global_store_to_following_load() {
+    let loaded = VirtualReg(1);
+    let program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Imm(5),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(matches!(
+        block.insts.as_slice(),
+        [Inst::Store {
+            dst: Address::Global(label),
+            src: Operand::Imm(5),
+        }] if label == "g"
+    ));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(5))
+        })
+    );
+}
+
+#[test]
+fn does_not_forward_global_load_across_impure_call() {
+    let loaded = VirtualReg(1);
+    let program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Imm(5),
+                },
+                Inst::Call {
+                    dst: None,
+                    callee: "touch".into(),
+                    args: Vec::new(),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Global(label)),
+        } if *dst == loaded && label == "g"
+    )));
+}
+
+#[test]
+fn forwards_global_load_through_branch_phi() {
+    let cond = VirtualReg(1);
+    let then_value = VirtualReg(2);
+    let else_value = VirtualReg(3);
+    let loaded = VirtualReg(4);
+    let mut program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![
+            Block {
+                label: "entry".into(),
+                insts: Vec::new(),
+                terminator: Some(Terminator::Branch {
+                    cond: BranchCond::Truthy(Operand::Reg(cond)),
+                    then_bb: "then".into(),
+                    else_bb: "else".into(),
+                }),
+            },
+            Block {
+                label: "then".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Reg(then_value),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "merge".into(),
+                }),
+            },
+            Block {
+                label: "else".into(),
+                insts: vec![Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Reg(else_value),
+                }],
+                terminator: Some(Terminator::Jump {
+                    target: "merge".into(),
+                }),
+            },
+            Block {
+                label: "merge".into(),
+                insts: vec![Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                }],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Reg(loaded)),
+                }),
+            },
+        ],
+    );
+    program.functions[0]
+        .params
+        .extend([cond, then_value, else_value]);
+
+    let program = optimize_program(program);
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+
+    let [Inst::Phi { dst, incoming }] = merge.insts.as_slice() else {
+        panic!("expected global value phi");
+    };
+    assert_eq!(incoming.get("then"), Some(&Operand::Reg(then_value)));
+    assert_eq!(incoming.get("else"), Some(&Operand::Reg(else_value)));
+    assert_eq!(
+        merge.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(*dst))
         })
     );
 }

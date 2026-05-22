@@ -30,7 +30,7 @@ Detailed optimization design now lives in:
 
 `docs/opt.md`
 
-The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, IR-level constant propagation and folding, branch simplification, local identity-instruction simplification, value-numbered common-subexpression elimination for pure IR values, and dead-code elimination.
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, mem2reg-style scalar object promotion and direct global load forwarding, IR-level constant propagation and folding, branch simplification, local identity-instruction simplification, value-numbered common-subexpression elimination for pure IR values, loop-invariant code motion, and dead-code elimination.
 
 Detailed backend design now lives in:
 
@@ -125,9 +125,14 @@ src/
 │   ├── constprop.rs
 │   ├── cse.rs
 │   ├── dce.rs
+│   ├── licm.rs
+│   ├── loops.rs
+│   ├── mem2reg.rs
 │   ├── mod.rs
+│   ├── phi.rs
 │   ├── pipeline.rs
 │   ├── simplify.rs
+│   ├── verify.rs
 │   └── tests.rs
 ├── backend/
 │   ├── asm.rs
