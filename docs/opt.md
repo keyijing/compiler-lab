@@ -13,12 +13,13 @@ let program = lab::opt::optimize_program(raw);
 
 Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, folds local affine algebraic chains, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
 ```text
 src/opt/
+├── algebraic_simplify.rs
 ├── cleanup.rs
 ├── constprop.rs
 ├── copyprop.rs
@@ -43,14 +44,15 @@ Responsibilities:
 4. `mem2reg.rs`: promotion of safe scalar source objects and direct scalar global loads to SSA virtual registers
 5. `phi.rs`: redundant `Phi` simplification into ordinary copy or load instructions
 6. `simplify.rs`: local instruction simplification
-7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-8. `copyprop.rs`: virtual-register copy propagation and copy removal
-9. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
-10. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
-11. `dce.rs`: dead code elimination over instruction lists
-12. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-13. `verify.rs`: internal optimizer invariant checking
-14. `tests.rs`: optimizer behavior tests
+7. `algebraic_simplify.rs`: local affine algebraic simplification for expressions shaped like `imm1 * Reg + imm2`
+8. `cse.rs`: value-numbered common subexpression elimination for pure IR values
+9. `copyprop.rs`: virtual-register copy propagation and copy removal
+10. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
+11. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
+12. `dce.rs`: dead code elimination over instruction lists
+13. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+14. `verify.rs`: internal optimizer invariant checking
+15. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -64,13 +66,14 @@ Responsibilities:
 6. split conditional edges that feed `Phi` nodes
 7. constant propagation and folding
 8. local instruction simplification
-9. value-numbered common subexpression elimination
-10. simplify redundant `Phi` nodes exposed by CSE and earlier passes
-11. virtual-register copy propagation and copy removal
-12. loop-invariant code motion
-13. fold single-use comparison values into branch conditions
-14. dead code elimination
-15. remove source objects no longer referenced by IR instructions
+9. affine algebraic simplification
+10. value-numbered common subexpression elimination
+11. simplify redundant `Phi` nodes exposed by CSE and earlier passes
+12. virtual-register copy propagation and copy removal
+13. loop-invariant code motion
+14. fold single-use comparison values into branch conditions
+15. dead code elimination
+16. remove source objects no longer referenced by IR instructions
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -184,7 +187,33 @@ R5 = not_eq R1, R1 ->  R5 = load 0
 
 The IR is strict SSA, so simplification assumes the destination register is a fresh definition rather than an in-place update of one of the operands.
 
-## 9. Value-Numbered Common Subexpression Elimination
+## 9. Affine Algebraic Simplification
+
+Affine algebraic simplification owns local multi-instruction arithmetic rewrites in `algebraic_simplify.rs`. It scans each basic block forward and keeps a conservative table from virtual registers to affine forms:
+
+```text
+R = scale * base + offset
+```
+
+The pass recognizes affine values produced by `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on a non-constant base register. It uses checked arithmetic when combining scales and offsets; if an immediate calculation would overflow, the rewrite is skipped.
+
+When an affine value can be represented by one instruction, the pass rewrites directly. Examples include:
+
+```text
+R2 = add R1, 4
+R3 = add R2, 5  ->  R3 = add R1, 9
+
+R2 = mul R1, 4
+R3 = add R2, 8  ->  R3 = add R2, 8
+```
+
+For affine forms that require both a scaled base and an offset, the pass only materializes a new scaled register when the source affine register being consumed is used once. This keeps the transformation from adding extra work for values that still need the original form elsewhere. Later DCE removes the now-dead intermediate definition when the rewrite is profitable at the IR level.
+
+The pass also rewrites indirect load addresses. If a load is shaped like `Load imm(reg)` and `reg` is known as `k * base + b`, it can become `Load imm + b(k * base)`. When a register already holds `k * base`, the pass reuses it as the memory base. Otherwise, it materializes that scaled base only for a single-use affine source. The folded memory offset must still fit the backend's signed 12-bit load/store immediate range, so the rewrite is skipped unless `imm + b` is in `[-2048, 2047]`.
+
+Affine tracking is local to one basic block. The pass does not look through `Phi` nodes, calls, memory loads, or non-arithmetic operations, and it does not try to prove global profitability through register-pressure analysis. It is intended as a conservative canonicalization step before CSE, copy propagation, and DCE.
+
+## 10. Value-Numbered Common Subexpression Elimination
 
 Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis keeps a per-function value interner in the mutable analysis strategy. Structural `ValueKey` entries are stored once in that interner and assigned dense `usize` value ids. The first data-flow pass maps virtual registers to value ids and records the value defined by each instruction. Nested expressions such as binary operations and pure calls store child value ids rather than recursively embedding whole value trees, so equality checks stay shallow.
 
@@ -206,13 +235,13 @@ When deciding which values to rewrite, CSE skips immediate values and register-i
 
 Memory loads are not tracked as common expressions, so stores, zeroing, and impure calls do not need alias-based kills in this pass. Pure calls are eligible only when they have a destination register and the callee is in the conservative pure-function set, so calls with side effects keep their original instruction and value identity.
 
-## 10. Copy Propagation
+## 11. Copy Propagation
 
 `copyprop.rs` removes virtual-register copies produced by phi simplification, local simplification, CSE, and mem2reg forwarding. It scans each function for `Move { dst, src }` instructions, resolves copy chains to their final source register, rewrites instruction operands, phi incoming operands, terminator operands, call arguments, and indirect memory address bases, then removes copy instructions whose destination was replaced.
 
 The pass is intentionally limited to register-to-register copies. It does not fold immediates or memory loads, and it relies on strict SSA form to make replacing every use of a copied destination safe.
 
-## 11. Loop-Invariant Code Motion
+## 12. Loop-Invariant Code Motion
 
 Loop-invariant code motion in `licm.rs` uses `loops.rs` to identify natural loops from CFG back edges and dominator information. The pass only moves instructions to an existing single-predecessor preheader when that preheader jumps directly to the loop header, preserving the existing structured loop shape.
 
@@ -222,7 +251,7 @@ The pass consumes the conservative pure-function set exposed by `ir::Program`. S
 
 Within each loop, LICM hoists invariant `Move`, immediate/label loads, `AddrOf`, `Binary`, and calls to pure functions. It also hoists direct object/global loads when the loop does not directly write the same object/global and does not contain impure calls. This catches cases such as loading a loop-invariant global scalar before a pure call while avoiding memory reads that can obviously be changed inside the loop.
 
-## 12. Dead Code Elimination
+## 13. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
@@ -235,19 +264,19 @@ It then walks backward through virtual-register definitions and source-object me
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
 
-## 13. Current Gaps
+## 14. Current Gaps
 
 The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
 
 1. CFG cleanup removes unreachable, forwarding, and simple linear blocks, but it still does not do full jump threading or branch-to-branch simplification.
 2. Constant propagation is path-insensitive. It can fold branches after constants are proven, but it does not combine reachability and constants the way sparse conditional constant propagation would.
-3. Local simplification covers common identities but is not a complete algebraic simplifier.
+3. Local and affine simplification cover common identities and single-base affine chains, but they are not complete algebraic simplifiers and do not include a full target-aware cost model.
 4. CSE has a narrow PRE-style merge-phi extension, but it does not perform full partial redundancy elimination for values that are available on only some paths or first become useful in later descendant blocks.
 5. Mem2Reg only fully promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction. Global handling is deliberately limited to direct scalar load forwarding and keeps global stores visible.
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
 7. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
-## 14. Roadmap
+## 15. Roadmap
 
 The next optimization work should proceed in small, verifiable steps:
 

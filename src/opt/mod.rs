@@ -1,3 +1,4 @@
+mod algebraic_simplify;
 mod cleanup;
 mod constprop;
 mod copyprop;

@@ -13,7 +13,7 @@ Implemented:
 5. symbol-table construction during analysis
 6. type checking and control-flow validation
 7. repository-owned IR generation from the semantic tree
-8. conservative IR cleanup, constant propagation, local instruction simplification, value-numbered common-subexpression elimination, and dead-code elimination
+8. conservative IR cleanup, constant propagation, local instruction simplification, affine algebraic simplification, value-numbered common-subexpression elimination, and dead-code elimination
 9. physical register allocation and RISC-V assembly text emission
 
 This document is the top-level design overview.
@@ -30,7 +30,7 @@ Detailed optimization design now lives in:
 
 `docs/opt.md`
 
-The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, mem2reg-style scalar object promotion and direct global load forwarding, IR-level constant propagation and folding, branch simplification, local identity-instruction simplification, value-numbered common-subexpression elimination for pure IR values, loop-invariant code motion, and dead-code elimination.
+The optimization layer lives under `src/opt`. It currently performs conservative CFG cleanup over `ir::Program`, mem2reg-style scalar object promotion and direct global load forwarding, IR-level constant propagation and folding, branch simplification, local identity-instruction simplification, affine algebraic simplification for expressions shaped like `imm1 * Reg + imm2`, value-numbered common-subexpression elimination for pure IR values, loop-invariant code motion, and dead-code elimination.
 
 Detailed backend design now lives in:
 
@@ -121,6 +121,7 @@ src/
 │   ├── mod.rs
 │   └── tests.rs
 ├── opt/
+│   ├── algebraic_simplify.rs
 │   ├── cleanup.rs
 │   ├── constprop.rs
 │   ├── cse.rs

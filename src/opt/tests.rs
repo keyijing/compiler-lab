@@ -1133,6 +1133,324 @@ fn simplifies_same_register_binary_inst() {
 }
 
 #[test]
+fn algebraic_simplify_combines_affine_offsets() {
+    let src = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(first),
+                rhs: Operand::Imm(5),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(super::algebraic_simplify::simplify_affine_registers(
+        &mut program
+    ));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first_dst,
+                lhs: Operand::Reg(first_lhs),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second_dst,
+                lhs: Operand::Reg(second_lhs),
+                rhs: Operand::Imm(9),
+            },
+        ] if *first_dst == first
+            && *first_lhs == src
+            && *second_dst == second
+            && *second_lhs == src
+    ));
+}
+
+#[test]
+fn algebraic_simplify_rewrites_single_use_scaled_offset() {
+    let src = VirtualReg(1);
+    let offset = VirtualReg(2);
+    let result = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: offset,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(2),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: result,
+                lhs: Operand::Reg(offset),
+                rhs: Operand::Imm(3),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(result)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    let program = optimize_program(program);
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: scaled,
+                lhs: Operand::Reg(mul_lhs),
+                rhs: Operand::Imm(3),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: add_dst,
+                lhs: Operand::Reg(add_lhs),
+                rhs: Operand::Imm(6),
+            },
+        ] if *mul_lhs == src && *add_dst == result && *add_lhs == *scaled
+    ));
+}
+
+#[test]
+fn algebraic_simplify_keeps_overflowing_offset_chain() {
+    let src = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: first,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(i32::MAX),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second,
+                lhs: Operand::Reg(first),
+                rhs: Operand::Imm(1),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(!super::algebraic_simplify::simplify_affine_registers(
+        &mut program
+    ));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary { dst: first_dst, .. },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: second_dst,
+                lhs: Operand::Reg(second_lhs),
+                rhs: Operand::Imm(1),
+            },
+        ] if *first_dst == first && *second_dst == second && *second_lhs == first
+    ));
+}
+
+#[test]
+fn algebraic_simplify_folds_affine_offset_into_load_address() {
+    let src = VirtualReg(1);
+    let scaled = VirtualReg(2);
+    let ptr = VirtualReg(3);
+    let loaded = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: scaled,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: ptr,
+                lhs: Operand::Reg(scaled),
+                rhs: Operand::Imm(8),
+            },
+            Inst::Load {
+                dst: loaded,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 12,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(loaded)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    let program = optimize_program(program);
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: mul_dst,
+                lhs: Operand::Reg(mul_lhs),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Load {
+                dst: load_dst,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base,
+                    offset: 20,
+                })),
+            },
+        ] if *mul_dst == scaled
+            && *mul_lhs == src
+            && *load_dst == loaded
+            && *base == scaled
+    ));
+}
+
+#[test]
+fn algebraic_simplify_materializes_scaled_load_base_for_single_use_affine_reg() {
+    let src = VirtualReg(1);
+    let offset = VirtualReg(2);
+    let ptr = VirtualReg(3);
+    let loaded = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: offset,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(2),
+            },
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: ptr,
+                lhs: Operand::Reg(offset),
+                rhs: Operand::Imm(3),
+            },
+            Inst::Load {
+                dst: loaded,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 4,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(loaded)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    let program = optimize_program(program);
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: scaled,
+                lhs: Operand::Reg(mul_lhs),
+                rhs: Operand::Imm(3),
+            },
+            Inst::Load {
+                dst: load_dst,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base,
+                    offset: 10,
+                })),
+            },
+        ] if *mul_lhs == src && *load_dst == loaded && *base == *scaled
+    ));
+}
+
+#[test]
+fn algebraic_simplify_keeps_load_address_when_folded_offset_exceeds_i12() {
+    let src = VirtualReg(1);
+    let scaled = VirtualReg(2);
+    let ptr = VirtualReg(3);
+    let loaded = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                dst: scaled,
+                lhs: Operand::Reg(src),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: ptr,
+                lhs: Operand::Reg(scaled),
+                rhs: Operand::Imm(8),
+            },
+            Inst::Load {
+                dst: loaded,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 2040,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(loaded)),
+        }),
+    }]);
+    program.functions[0].params.push(src);
+
+    assert!(!super::algebraic_simplify::simplify_affine_registers(
+        &mut program
+    ));
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [
+            Inst::Binary { dst: scaled_dst, .. },
+            Inst::Binary { dst: ptr_dst, .. },
+            Inst::Load {
+                dst: load_dst,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base,
+                    offset: 2040,
+                })),
+            },
+        ] if *scaled_dst == scaled && *ptr_dst == ptr && *load_dst == loaded && *base == ptr
+    ));
+}
+
+#[test]
 fn propagates_constants_used_by_phi_on_successor_edges() {
     let cond = VirtualReg(1);
     let incoming = VirtualReg(2);
