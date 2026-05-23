@@ -2568,6 +2568,8 @@ fn eliminates_common_pure_call_expression() {
     let mut program = program_with_functions(vec![pure_function, main_function]);
 
     assert!(super::cse::eliminate_common_expressions(&mut program));
+    super::phi::simplify_phis(&mut program);
+    assert!(super::copyprop::propagate_register_copies(&mut program));
     let main = program
         .functions
         .iter()
@@ -2726,6 +2728,8 @@ fn eliminates_value_numbered_expression_in_one_cse_pass() {
     program.functions[0].params.extend([lhs, rhs, extra]);
 
     assert!(super::cse::eliminate_common_expressions(&mut program));
+    super::phi::simplify_phis(&mut program);
+    assert!(super::copyprop::propagate_register_copies(&mut program));
     let block = &program.functions[0].blocks[0];
 
     assert!(matches!(
@@ -2811,6 +2815,8 @@ fn uses_phi_as_value_leader_for_merge_expression() {
     program.functions[0].params.extend([cond, lhs, rhs]);
 
     assert!(super::cse::eliminate_common_expressions(&mut program));
+    super::phi::simplify_phis(&mut program);
+    assert!(super::copyprop::propagate_register_copies(&mut program));
     let merge = program.functions[0]
         .blocks
         .iter()
@@ -2887,6 +2893,8 @@ fn inserts_phi_when_predecessor_leaders_differ() {
     program.functions[0].params.extend([cond, lhs, rhs]);
 
     assert!(super::cse::eliminate_common_expressions(&mut program));
+    super::phi::simplify_phis(&mut program);
+    assert!(super::copyprop::propagate_register_copies(&mut program));
     let merge = program.functions[0]
         .blocks
         .iter()
@@ -2903,6 +2911,147 @@ fn inserts_phi_when_predecessor_leaders_differ() {
         Some(Terminator::Ret {
             value: Some(Operand::Reg(*dst))
         })
+    );
+}
+
+#[test]
+fn inserts_phi_when_later_successor_needs_merge_value() {
+    let cond = VirtualReg(1);
+    let lhs = VirtualReg(2);
+    let rhs = VirtualReg(3);
+    let then_sum = VirtualReg(4);
+    let else_sum = VirtualReg(5);
+    let merged_sum = VirtualReg(6);
+    let mut program = program_with_blocks(vec![
+        Block {
+            label: "entry".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "then".into(),
+                else_bb: "else".into(),
+            }),
+        },
+        Block {
+            label: "then".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: then_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        Block {
+            label: "else".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: else_sum,
+                lhs: Operand::Reg(rhs),
+                rhs: Operand::Reg(lhs),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "merge".into(),
+            }),
+        },
+        empty_jump("merge", "use"),
+        Block {
+            label: "use".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: merged_sum,
+                lhs: Operand::Reg(lhs),
+                rhs: Operand::Reg(rhs),
+            }],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(merged_sum)),
+            }),
+        },
+    ]);
+    program.functions[0].params.extend([cond, lhs, rhs]);
+
+    assert!(super::cse::eliminate_common_expressions(&mut program));
+    super::phi::simplify_phis(&mut program);
+    assert!(super::copyprop::propagate_register_copies(&mut program));
+    let merge = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "merge")
+        .unwrap();
+    let [Inst::Phi { dst, incoming }] = merge.insts.as_slice() else {
+        panic!("expected PRE phi in merge block");
+    };
+    assert_eq!(incoming.get("then"), Some(&Operand::Reg(then_sum)));
+    assert_eq!(incoming.get("else"), Some(&Operand::Reg(else_sum)));
+
+    let use_block = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "use")
+        .unwrap();
+    assert!(use_block.insts.is_empty());
+    assert_eq!(
+        use_block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(*dst))
+        })
+    );
+}
+
+#[test]
+fn does_not_insert_pre_phi_for_register_copy_value() {
+    let cond = VirtualReg(1);
+    let original = VirtualReg(25);
+    let loop_value = VirtualReg(26);
+    let body_copy = VirtualReg(27);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "loop"),
+        Block {
+            label: "loop".into(),
+            insts: vec![Inst::Move {
+                dst: loop_value,
+                src: original,
+            }],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "body".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        Block {
+            label: "body".into(),
+            insts: vec![Inst::Move {
+                dst: body_copy,
+                src: loop_value,
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        Block {
+            label: "exit".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loop_value)),
+            }),
+        },
+    ]);
+    program.functions[0].params.extend([cond, original]);
+
+    assert!(!super::cse::eliminate_common_expressions(&mut program));
+    assert!(super::copyprop::propagate_register_copies(&mut program));
+    let loop_block = program.functions[0]
+        .blocks
+        .iter()
+        .find(|block| block.label == "loop")
+        .unwrap();
+    assert!(
+        !loop_block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Phi { .. }))
     );
 }
 

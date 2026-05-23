@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Address, BinaryOp, Block, BlockPosition, BlockState, BranchCond, DataflowAnalysis, Function,
-    Inst, InstPosition, LoadSource, Object, Operand, PhiIncoming, Program, Terminator, VirtualReg,
-    analyze_dataflow, build_cfg,
+    BinaryOp, Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition,
+    LoadSource, Object, Operand, PhiIncoming, Program, VirtualReg, analyze_dataflow, build_cfg,
 };
 
 pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
@@ -11,8 +10,8 @@ pub(super) fn eliminate_common_expressions(program: &mut Program) -> bool {
     let mut changed = false;
     for function in &mut program.functions {
         let facts = analyze_function_values(function, &pure_functions);
-        let (replacements, merge_phis) = find_value_replacements(function, &facts);
-        changed |= apply_cse_rewrite(function, &replacements, &merge_phis);
+        let (inst_leaders, merge_phis) = find_value_replacements(function, &facts);
+        changed |= apply_cse_rewrite(function, &inst_leaders, &merge_phis);
     }
     changed
 }
@@ -63,16 +62,10 @@ struct InstValue {
 
 struct FunctionValueFacts {
     predecessor_labels: HashMap<String, Vec<String>>,
-    inst_values: HashMap<String, Vec<Option<InstValue>>>,
+    block_positions: HashMap<String, usize>,
+    insts: HashMap<InstPosition, Option<InstValue>>,
     values: ValueInterner,
     next_reg: u32,
-}
-
-#[derive(Default)]
-struct ValueInfo {
-    blocks: HashSet<String>,
-    entry_phi_blocks: HashSet<String>,
-    has_candidate: bool,
 }
 
 fn analyze_function_values(
@@ -106,33 +99,18 @@ fn analyze_function_values(
     };
     let dataflow = analyze_dataflow(function, &mut analysis)
         .expect("common subexpression elimination requires a valid CFG");
-    let mut values = analysis.values.clone();
-    let inst_values = function
+    let block_positions = function
         .blocks
         .iter()
         .enumerate()
-        .map(|(block_index, block)| {
-            let block_inst_values = block
-                .insts
-                .iter()
-                .enumerate()
-                .map(|(inst_index, inst)| {
-                    let position = InstPosition(block_index, inst_index);
-                    inst_value(
-                        inst,
-                        &dataflow.insts[&position],
-                        pure_functions,
-                        &mut values,
-                    )
-                })
-                .collect::<Vec<_>>();
-            (block.label.clone(), block_inst_values)
-        })
+        .map(|(position, block)| (block.label.clone(), position))
         .collect::<HashMap<_, _>>();
+    let values = analysis.values;
 
     FunctionValueFacts {
         predecessor_labels,
-        inst_values,
+        block_positions,
+        insts: dataflow.insts,
         values,
         next_reg,
     }
@@ -141,119 +119,70 @@ fn analyze_function_values(
 fn find_value_replacements(
     function: &Function,
     facts: &FunctionValueFacts,
-) -> (HashMap<VirtualReg, VirtualReg>, Vec<MergePhi>) {
-    let mut replacements = HashMap::new();
-    let mut pending_phis = HashMap::new();
+) -> (HashMap<InstPosition, VirtualReg>, Vec<MergePhi>) {
+    let mut inst_leaders = HashMap::new();
+    let mut merge_phis = Vec::new();
     let mut next_reg = facts.next_reg;
 
-    for value in 0..facts.values.values.len() {
-        let info = collect_value_info(function, facts, value);
-        if !info.has_candidate {
-            continue;
-        }
-
+    for (value, _) in facts
+        .values
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| !matches!(value, ValueKey::Imm(_) | ValueKey::Reg(_)))
+    {
         let mut availability = ValueAvailabilityAnalysis {
             value,
-            value_blocks: &info.blocks,
-            entry_phi_blocks: &info.entry_phi_blocks,
-            inst_values: &facts.inst_values,
-            values: &facts.values,
-            pending_phis: std::mem::take(&mut pending_phis),
+            insts: &facts.insts,
+            block_positions: &facts.block_positions,
+            pending_phis: HashMap::new(),
             next_reg,
         };
         let value_dataflow = analyze_dataflow(function, &mut availability)
             .expect("value availability analysis requires a valid CFG");
-        pending_phis = availability.pending_phis;
+        let pending_phis = availability.pending_phis;
         next_reg = availability.next_reg;
-
-        collect_value_replacements(
+        let value_merge_phis = materialize_merge_phis(
             function,
-            facts,
-            value,
-            &value_dataflow.insts,
-            &mut replacements,
+            pending_phis,
+            &facts.predecessor_labels,
+            &value_dataflow.blocks,
         );
-    }
+        merge_phis.extend(value_merge_phis);
 
-    (
-        replacements,
-        materialize_merge_phis(pending_phis, &facts.predecessor_labels),
-    )
-}
+        for (block_index, block) in function.blocks.iter().enumerate() {
+            for inst_index in 0..block.insts.len() {
+                let position = InstPosition(block_index, inst_index);
+                let Some(inst_value) = facts.insts[&position] else {
+                    continue;
+                };
+                if inst_value.value != value {
+                    continue;
+                }
 
-fn collect_value_info(
-    function: &Function,
-    facts: &FunctionValueFacts,
-    value: ValueId,
-) -> ValueInfo {
-    let mut info = ValueInfo::default();
-    for block in &function.blocks {
-        let block_inst_values = &facts.inst_values[&block.label];
-        for (inst, inst_value) in block.insts.iter().zip(block_inst_values) {
-            let Some(inst_value) = inst_value else {
-                continue;
-            };
-            if inst_value.value != value {
-                continue;
-            }
-
-            info.blocks.insert(block.label.clone());
-            if matches!(inst, Inst::Phi { .. }) {
-                info.entry_phi_blocks.insert(block.label.clone());
-            } else if !is_register_identity_value(&facts.values, *inst_value) {
-                info.has_candidate = true;
-            }
-        }
-    }
-    info
-}
-
-fn collect_value_replacements(
-    function: &Function,
-    facts: &FunctionValueFacts,
-    value: ValueId,
-    leaders: &HashMap<InstPosition, Option<VirtualReg>>,
-    replacements: &mut HashMap<VirtualReg, VirtualReg>,
-) {
-    for (block_index, block) in function.blocks.iter().enumerate() {
-        let block_inst_values = &facts.inst_values[&block.label];
-        for (inst_index, inst_value) in block_inst_values.iter().enumerate() {
-            let Some(inst_value) = inst_value else {
-                continue;
-            };
-            if inst_value.value != value {
-                continue;
-            }
-
-            let position = InstPosition(block_index, inst_index);
-            if let Some(leader) = leaders[&position] {
-                if leader != inst_value.dst {
-                    replacements.insert(inst_value.dst, leader);
+                if let Some(leader) = &value_dataflow.insts[&position] {
+                    inst_leaders.insert(position, *leader);
                 }
             }
         }
     }
-}
 
-fn is_register_identity_value(values: &ValueInterner, inst_value: InstValue) -> bool {
-    matches!(
-        values.values.get(inst_value.value),
-        Some(ValueKey::Reg(reg)) if *reg == inst_value.dst
-    )
+    (inst_leaders, merge_phis)
 }
 
 fn apply_cse_rewrite(
     function: &mut Function,
-    replacements: &HashMap<VirtualReg, VirtualReg>,
+    inst_leaders: &HashMap<InstPosition, VirtualReg>,
     merge_phis: &[MergePhi],
 ) -> bool {
     let mut changed = false;
 
-    for block in &mut function.blocks {
+    for (block_index, block) in function.blocks.iter_mut().enumerate() {
+        let block_label = block.label.clone();
         let old_insts = std::mem::take(&mut block.insts);
         let mut block_phis = merge_phis
             .iter()
-            .filter(|phi| phi.block == block.label)
+            .filter(|phi| phi.block == block_label)
             .collect::<Vec<_>>();
         block_phis.sort_by_key(|phi| phi.dst.index());
         let mut new_insts = Vec::with_capacity(old_insts.len() + block_phis.len());
@@ -266,8 +195,12 @@ fn apply_cse_rewrite(
             changed = true;
         }
 
-        for inst in old_insts {
-            if inst_dst(&inst).is_some_and(|dst| replacements.contains_key(&dst)) {
+        for (inst_index, inst) in old_insts.into_iter().enumerate() {
+            let position = InstPosition(block_index, inst_index);
+            if let Some(leader) = inst_leaders.get(&position).copied()
+                && let Some(dst) = inst_dst(&inst)
+            {
+                new_insts.push(Inst::Move { dst, src: leader });
                 changed = true;
             } else {
                 new_insts.push(inst);
@@ -275,17 +208,6 @@ fn apply_cse_rewrite(
         }
 
         block.insts = new_insts;
-    }
-
-    if !replacements.is_empty() {
-        for block in &mut function.blocks {
-            for inst in &mut block.insts {
-                replace_inst_uses(inst, replacements);
-            }
-            if let Some(terminator) = &mut block.terminator {
-                replace_terminator_uses(terminator, replacements);
-            }
-        }
     }
 
     changed
@@ -300,7 +222,7 @@ struct CseAnalysis<'a> {
 
 impl DataflowAnalysis for CseAnalysis<'_> {
     type State = CseState;
-    type Inst = CseState;
+    type Inst = Option<InstValue>;
 
     fn entry_state(&mut self, function: &Function) -> Self::State {
         let mut state = CseState::default();
@@ -354,8 +276,11 @@ impl DataflowAnalysis for CseAnalysis<'_> {
         let mut insts = Vec::with_capacity(block.insts.len());
 
         for inst in &block.insts {
-            insts.push(available.clone());
-            transfer_cse_inst(inst, &mut available, self.pure_functions, &mut self.values);
+            let inst_value = inst_value(inst, &available, self.pure_functions, &mut self.values);
+            insts.push(inst_value);
+            if let Some(inst_value) = inst_value {
+                available.insert(inst_value.dst, inst_value.value);
+            }
         }
 
         (
@@ -392,17 +317,6 @@ fn merge_cse_states(mut predecessors: Vec<CseState>, values: &mut ValueInterner)
         .collect()
 }
 
-fn transfer_cse_inst(
-    inst: &Inst,
-    state: &mut CseState,
-    pure_functions: &HashSet<String>,
-    values: &mut ValueInterner,
-) {
-    if let Some(inst_value) = inst_value(inst, state, pure_functions, values) {
-        state.insert(inst_value.dst, inst_value.value);
-    }
-}
-
 #[derive(Clone, Debug)]
 struct MergePhi {
     block: String,
@@ -410,139 +324,161 @@ struct MergePhi {
     incoming: PhiIncoming,
 }
 
-#[derive(Clone, Debug)]
-struct PendingMergePhi {
-    block: String,
-    dst: VirtualReg,
-    leaders: Vec<VirtualReg>,
+fn materialize_merge_phis(
+    function: &Function,
+    pending_phis: HashMap<String, VirtualReg>,
+    predecessor_labels: &HashMap<String, Vec<String>>,
+    blocks: &HashMap<BlockPosition, BlockState<ValueAvailabilityState>>,
+) -> Vec<MergePhi> {
+    let block_positions = function
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.label.as_str(), BlockPosition(index)))
+        .collect::<HashMap<_, _>>();
+    let mut merge_phis = Vec::new();
+
+    for (block, dst) in pending_phis {
+        let Some(block_position) = block_positions.get(block.as_str()).copied() else {
+            continue;
+        };
+        if blocks
+            .get(&block_position)
+            .and_then(|block| block.input.leader)
+            != Some(dst)
+        {
+            continue;
+        }
+
+        let Some(labels) = predecessor_labels.get(&block) else {
+            continue;
+        };
+        let Some(leaders) = labels
+            .iter()
+            .map(|label| {
+                let predecessor = block_positions.get(label.as_str())?;
+                blocks.get(predecessor)?.output.leader
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+
+        let incoming = labels
+            .iter()
+            .cloned()
+            .zip(leaders.into_iter().map(Operand::Reg))
+            .collect::<PhiIncoming>();
+        merge_phis.push(MergePhi {
+            block,
+            dst,
+            incoming,
+        });
+    }
+
+    merge_phis
 }
 
-fn materialize_merge_phis(
-    pending_phis: HashMap<String, PendingMergePhi>,
-    predecessor_labels: &HashMap<String, Vec<String>>,
-) -> Vec<MergePhi> {
-    pending_phis
-        .into_iter()
-        .filter_map(|(_, pending)| {
-            let labels = predecessor_labels.get(&pending.block)?;
-            if labels.len() != pending.leaders.len() {
-                return None;
-            }
-            let incoming = labels
-                .iter()
-                .cloned()
-                .zip(pending.leaders.iter().copied().map(Operand::Reg))
-                .collect::<PhiIncoming>();
-            Some(MergePhi {
-                block: pending.block,
-                dst: pending.dst,
-                incoming,
-            })
-        })
-        .collect()
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ValueAvailabilityState {
+    defined: bool,
+    needed: bool,
+    leader: Option<VirtualReg>,
 }
 
 struct ValueAvailabilityAnalysis<'a> {
     value: ValueId,
-    value_blocks: &'a HashSet<String>,
-    entry_phi_blocks: &'a HashSet<String>,
-    inst_values: &'a HashMap<String, Vec<Option<InstValue>>>,
-    values: &'a ValueInterner,
-    pending_phis: HashMap<String, PendingMergePhi>,
+    insts: &'a HashMap<InstPosition, Option<InstValue>>,
+    block_positions: &'a HashMap<String, usize>,
+    pending_phis: HashMap<String, VirtualReg>,
     next_reg: u32,
 }
 
 impl DataflowAnalysis for ValueAvailabilityAnalysis<'_> {
-    type State = Option<VirtualReg>;
+    type State = ValueAvailabilityState;
     type Inst = Option<VirtualReg>;
 
-    fn entry_state(&mut self, function: &Function) -> Self::State {
-        match self.values.values.get(self.value) {
-            Some(ValueKey::Reg(reg)) if function.params.contains(reg) => Some(*reg),
-            _ => None,
-        }
+    fn entry_state(&mut self, _function: &Function) -> Self::State {
+        ValueAvailabilityState::default()
     }
 
     fn merge_predecessors(&mut self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
-        match predecessors.as_slice() {
-            [] => None,
-            [leader] => *leader,
-            [first, rest @ ..] if first.is_some() && rest.iter().all(|leader| leader == first) => {
-                *first
-            }
-            _ if predecessors.iter().all(Option::is_some)
-                && self.value_blocks.contains(&block.label)
-                && !self.entry_phi_blocks.contains(&block.label)
-                && !self.is_register_identity_value() =>
-            {
-                self.merge_phi_leader(&block.label, &predecessors).or(None)
-            }
-            _ => None,
+        if predecessors.is_empty() || !predecessors.iter().all(|state| state.defined) {
+            return ValueAvailabilityState::default();
+        }
+
+        ValueAvailabilityState {
+            defined: true,
+            leader: self.pending_phis.get(&block.label).copied(),
+            ..ValueAvailabilityState::default()
+        }
+    }
+
+    fn merge_successors(&mut self, _block: &Block, successors: Vec<Self::State>) -> Self::State {
+        ValueAvailabilityState {
+            needed: successors.iter().any(|state| state.needed),
+            ..ValueAvailabilityState::default()
         }
     }
 
     fn analyze_block(
         &mut self,
         block: &Block,
-        input: Self::State,
-        _output: Self::State,
+        mut input: Self::State,
+        mut output: Self::State,
     ) -> (BlockState<Self::State>, Vec<Self::Inst>) {
-        let mut leader = input;
+        let block_position = self.block_positions[&block.label];
+        let mut leader = input.leader.clone();
+        let mut defined = input.defined;
+        let mut needed = output.needed;
         let mut insts = Vec::with_capacity(block.insts.len());
-        let block_inst_values = &self.inst_values[&block.label];
 
-        for inst_value in block_inst_values {
-            insts.push(leader);
-            if leader.is_none() {
-                if let Some(inst_value) = inst_value {
-                    if inst_value.value == self.value {
+        for inst_index in 0..block.insts.len() {
+            let position = InstPosition(block_position, inst_index);
+            if let Some(inst_value) = self.insts[&position] {
+                if inst_value.value == self.value {
+                    insts.push(leader);
+                    if leader.is_none() {
                         leader = Some(inst_value.dst);
                     }
+                    defined = true;
+                    needed = true;
+                    continue;
                 }
             }
+            insts.push(None);
         }
 
-        (
-            BlockState {
-                input,
-                output: leader,
-            },
-            insts,
-        )
+        input.needed = needed && input.defined;
+        if input.needed && input.leader.is_none() {
+            self.create_pending_phi(block);
+        }
+
+        output.defined = defined;
+        output.leader = leader;
+
+        (BlockState { input, output }, insts)
     }
 }
 
 impl ValueAvailabilityAnalysis<'_> {
-    fn is_register_identity_value(&self) -> bool {
-        matches!(self.values.values[self.value], ValueKey::Reg(_))
+    fn block_has_value_phi(&self, block: &Block) -> bool {
+        block.insts.iter().enumerate().any(|(inst_index, inst)| {
+            let position = InstPosition(self.block_positions[&block.label], inst_index);
+            let inst_value = self.insts[&position];
+            matches!(inst, Inst::Phi { .. })
+                && inst_value.is_some_and(|inst_value| inst_value.value == self.value)
+        })
     }
 
-    fn merge_phi_leader(
-        &mut self,
-        block: &str,
-        leaders: &[Option<VirtualReg>],
-    ) -> Option<VirtualReg> {
-        if let Some(phi) = self.pending_phis.get(block) {
-            return Some(phi.dst);
+    fn create_pending_phi(&mut self, block: &Block) {
+        if self.block_has_value_phi(block) || self.pending_phis.contains_key(&block.label) {
+            return;
         }
-
-        let leaders = leaders
-            .iter()
-            .copied()
-            .collect::<Option<Vec<VirtualReg>>>()?;
 
         let dst = VirtualReg(self.next_reg);
         self.next_reg += 1;
-        let block = block.to_owned();
-        self.pending_phis.insert(
-            block.clone(),
-            PendingMergePhi {
-                block,
-                dst,
-                leaders,
-            },
-        );
-        Some(dst)
+        self.pending_phis.insert(block.label.clone(), dst);
     }
 }
 
@@ -683,81 +619,4 @@ fn is_commutative(op: BinaryOp) -> bool {
             | BinaryOp::Eq
             | BinaryOp::NotEq
     )
-}
-
-fn replace_inst_uses(inst: &mut Inst, replacements: &HashMap<VirtualReg, VirtualReg>) {
-    match inst {
-        Inst::Phi { incoming, .. } => {
-            for value in incoming.values_mut() {
-                replace_operand(value, replacements);
-            }
-        }
-        Inst::Move { src, .. } => {
-            if let Some(replacement) = replacements.get(src) {
-                *src = *replacement;
-            }
-        }
-        Inst::Load {
-            src: LoadSource::Address(address),
-            ..
-        } => replace_address(address, replacements),
-        Inst::Load { .. } => {}
-        Inst::AddrOf { .. } => {}
-        Inst::Store { dst, src } => {
-            replace_address(dst, replacements);
-            replace_operand(src, replacements);
-        }
-        Inst::Zero { dst, .. } => replace_address(dst, replacements),
-        Inst::Binary { lhs, rhs, .. } => {
-            replace_operand(lhs, replacements);
-            replace_operand(rhs, replacements);
-        }
-        Inst::Call { args, .. } => {
-            for arg in args {
-                replace_operand(arg, replacements);
-            }
-        }
-    }
-}
-
-fn replace_address(address: &mut Address, replacements: &HashMap<VirtualReg, VirtualReg>) {
-    if let Address::Mem(mem) = address {
-        if let Some(replacement) = replacements.get(&mem.base) {
-            mem.base = *replacement;
-        }
-    }
-}
-
-fn replace_terminator_uses(
-    terminator: &mut Terminator,
-    replacements: &HashMap<VirtualReg, VirtualReg>,
-) {
-    match terminator {
-        Terminator::Branch { cond, .. } => replace_branch_cond(cond, replacements),
-        Terminator::Jump { .. } => {}
-        Terminator::Ret { value } => {
-            if let Some(value) = value {
-                replace_operand(value, replacements);
-            }
-        }
-    }
-}
-
-fn replace_branch_cond(cond: &mut BranchCond, replacements: &HashMap<VirtualReg, VirtualReg>) {
-    match cond {
-        BranchCond::Truthy(cond) => replace_operand(cond, replacements),
-        BranchCond::Compare { lhs, rhs, .. } => {
-            replace_operand(lhs, replacements);
-            replace_operand(rhs, replacements);
-        }
-    }
-}
-
-fn replace_operand(operand: &mut Operand, replacements: &HashMap<VirtualReg, VirtualReg>) {
-    let Operand::Reg(reg) = operand else {
-        return;
-    };
-    if let Some(replacement) = replacements.get(reg) {
-        *operand = Operand::Reg(*replacement);
-    }
 }

@@ -1,5 +1,6 @@
 mod cleanup;
 mod constprop;
+mod copyprop;
 mod cse;
 mod dce;
 mod licm;

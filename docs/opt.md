@@ -21,6 +21,7 @@ The optimizer is intentionally conservative. It preserves the IR data model, rem
 src/opt/
 ├── cleanup.rs
 ├── constprop.rs
+├── copyprop.rs
 ├── cse.rs
 ├── dce.rs
 ├── licm.rs
@@ -43,12 +44,13 @@ Responsibilities:
 5. `phi.rs`: redundant `Phi` simplification into ordinary copy or load instructions
 6. `simplify.rs`: local instruction simplification
 7. `cse.rs`: value-numbered common subexpression elimination for pure IR values
-8. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
-9. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
-10. `dce.rs`: dead code elimination over instruction lists
-11. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-12. `verify.rs`: internal optimizer invariant checking
-13. `tests.rs`: optimizer behavior tests
+8. `copyprop.rs`: virtual-register copy propagation and copy removal
+9. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
+10. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
+11. `dce.rs`: dead code elimination over instruction lists
+12. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+13. `verify.rs`: internal optimizer invariant checking
+14. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -59,12 +61,12 @@ Responsibilities:
 3. simplify branches whose true and false successors are the same block
 4. merge linear single-predecessor blocks
 5. promote safe scalar source object loads and safe direct scalar global loads to SSA virtual registers
-6. simplify redundant `Phi` nodes exposed by promotion or cleanup
-7. split conditional edges that feed `Phi` nodes
-8. constant propagation and folding
-9. simplify redundant `Phi` nodes exposed by constant propagation
-10. local instruction simplification
-11. value-numbered common subexpression elimination
+6. split conditional edges that feed `Phi` nodes
+7. constant propagation and folding
+8. local instruction simplification
+9. value-numbered common subexpression elimination
+10. simplify redundant `Phi` nodes exposed by CSE and earlier passes
+11. virtual-register copy propagation and copy removal
 12. loop-invariant code motion
 13. fold single-use comparison values into branch conditions
 14. dead code elimination
@@ -139,15 +141,15 @@ Direct `Store` and 4-byte `Zero` instructions to the tracked global update the c
 
 `phi.rs` removes redundant `Phi` nodes after other passes expose simpler SSA structure.
 
-When all non-self incoming values for a phi are the same virtual register, the phi is rewritten to a plain `Move` from that register to the phi destination. Incoming values equal to the phi destination are ignored when looking for a common value, so loop-carried phis such as `R2 = phi(R1, R2)` can collapse to `R2 = move R1`. The pass does not perform global use replacement itself; later value-numbered CSE and DCE remove redundant copies and update uses.
+When all non-self incoming values for a phi are the same virtual register, the phi is rewritten to a plain `Move` from that register to the phi destination. Incoming values equal to the phi destination are ignored when looking for a common value, so loop-carried phis such as `R2 = phi(R1, R2)` can collapse to `R2 = move R1`. The pass does not perform global use replacement itself; later copy propagation removes redundant copies and updates uses.
 
 When all non-self incoming values are the same immediate, the phi is rewritten to a plain immediate load so later constant propagation and DCE can fold and remove it without forcing an immediate into IR positions that require a virtual register, such as memory address bases.
 
-The pass runs before edge splitting so redundant phis do not create unnecessary split blocks, and again after constant propagation so same-constant phis can collapse in the same fixed-point iteration.
+The pass runs after CSE in the main pipeline so merge phis introduced by CSE, along with phis exposed by earlier fixed-point iterations, can collapse before copy propagation.
 
 ## 8. Local Instruction Simplification
 
-Local instruction simplification owns single-instruction algebraic rewrites in `simplify.rs`. It does not perform CFG analysis, copy propagation, or global replacement. Instead, it rewrites an instruction into an equivalent simpler instruction and leaves any resulting copies for later value-numbered CSE and DCE.
+Local instruction simplification owns single-instruction algebraic rewrites in `simplify.rs`. It does not perform CFG analysis, copy propagation, or global replacement. Instead, it rewrites an instruction into an equivalent simpler instruction and leaves any resulting copies for copy propagation.
 
 Identity binary operations become `Move` instructions when one operand is a virtual register and the other operand is a neutral immediate. Examples include:
 
@@ -186,7 +188,7 @@ The IR is strict SSA, so simplification assumes the destination register is a fr
 
 Common subexpression elimination owns its value-numbering analysis in `cse.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis keeps a per-function value interner in the mutable analysis strategy. Structural `ValueKey` entries are stored once in that interner and assigned dense `usize` value ids. The first data-flow pass maps virtual registers to value ids and records the value defined by each instruction. Nested expressions such as binary operations and pure calls store child value ids rather than recursively embedding whole value trees, so equality checks stay shallow.
 
-The pass currently tracks:
+The value-numbering analysis tracks:
 
 1. virtual-register identity values for parameters and unknown definitions
 2. copy values from `Move`
@@ -200,9 +202,17 @@ Commutative binary operations get a stable operand order after their operands ha
 
 `Phi` nodes are handled on predecessor edges before successor states are merged. If incoming edge values agree on the same value key, the phi destination can share that value; if a phi is already present as the common leader for a merge value, later equivalent expressions can reuse it. After value numbering, CSE considers each value independently and runs a lightweight availability analysis whose state is only the register currently holding that value. When every predecessor already has a leader for a value that the merge block is about to recompute, CSE can insert a new `Phi` to materialize a merge leader and remove the recomputation. This is a small PRE-style extension rather than full partial redundancy elimination: it only handles values available on every predecessor and only when the current block immediately wants that value.
 
-When a repeated expression is found, the later destination register is replaced by the earlier leader register and the repeated instruction is removed. Use replacement covers ordinary operands, `Phi` incoming operands, terminators, call arguments, and indirect memory address bases. Memory loads are not tracked as common expressions, so stores, zeroing, and impure calls do not need alias-based kills in this pass. Pure calls are eligible only when they have a destination register and the callee is in the conservative pure-function set, so calls with side effects keep their original instruction and value identity.
+When deciding which values to rewrite, CSE skips immediate values and register-identity values directly. Register copies are handled by `copyprop.rs`, and immediate values are left to constant propagation and local simplification. For repeated structural values such as labels, addresses, binary expressions, and pure calls, CSE rewrites the repeated instruction into a `Move` from the earlier leader register instead of globally replacing uses itself. This keeps CSE focused on value discovery and leaves copy cleanup to the dedicated copy propagation pass.
 
-## 10. Loop-Invariant Code Motion
+Memory loads are not tracked as common expressions, so stores, zeroing, and impure calls do not need alias-based kills in this pass. Pure calls are eligible only when they have a destination register and the callee is in the conservative pure-function set, so calls with side effects keep their original instruction and value identity.
+
+## 10. Copy Propagation
+
+`copyprop.rs` removes virtual-register copies produced by phi simplification, local simplification, CSE, and mem2reg forwarding. It scans each function for `Move { dst, src }` instructions, resolves copy chains to their final source register, rewrites instruction operands, phi incoming operands, terminator operands, call arguments, and indirect memory address bases, then removes copy instructions whose destination was replaced.
+
+The pass is intentionally limited to register-to-register copies. It does not fold immediates or memory loads, and it relies on strict SSA form to make replacing every use of a copied destination safe.
+
+## 11. Loop-Invariant Code Motion
 
 Loop-invariant code motion in `licm.rs` uses `loops.rs` to identify natural loops from CFG back edges and dominator information. The pass only moves instructions to an existing single-predecessor preheader when that preheader jumps directly to the loop header, preserving the existing structured loop shape.
 
@@ -212,7 +222,7 @@ The pass consumes the conservative pure-function set exposed by `ir::Program`. S
 
 Within each loop, LICM hoists invariant `Move`, immediate/label loads, `AddrOf`, `Binary`, and calls to pure functions. It also hoists direct object/global loads when the loop does not directly write the same object/global and does not contain impure calls. This catches cases such as loading a loop-invariant global scalar before a pure call while avoiding memory reads that can obviously be changed inside the loop.
 
-## 11. Dead Code Elimination
+## 12. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
@@ -225,7 +235,7 @@ It then walks backward through virtual-register definitions and source-object me
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
 
-## 12. Current Gaps
+## 13. Current Gaps
 
 The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
 
@@ -237,14 +247,13 @@ The optimizer is intentionally conservative, and several existing passes still l
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
 7. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
-## 13. Roadmap
+## 14. Roadmap
 
 The next optimization work should proceed in small, verifiable steps:
 
 1. Strengthen CFG cleanup with jump threading and branch-to-branch simplification, while preserving the backend constraint that phi copies sit on unconditional jump edges.
 2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
-3. Split copy propagation out from value-numbered CSE so move and phi cleanup can be simpler and more predictable.
-4. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
-5. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
-6. Extend loop-aware optimizations with strength reduction and induction-variable simplification.
-7. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.
+3. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
+4. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
+5. Extend loop-aware optimizations with strength reduction and induction-variable simplification.
+6. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.
