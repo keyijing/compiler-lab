@@ -13,7 +13,7 @@ let program = lab::opt::optimize_program(raw);
 
 Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, folds local affine algebraic chains, eliminates common pure expressions, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, folds local affine algebraic chains, eliminates common pure expressions, performs loop-invariant code motion and induction-variable strength reduction, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
@@ -25,6 +25,7 @@ src/opt/
 ├── copyprop.rs
 ├── cse.rs
 ├── dce.rs
+├── induction.rs
 ├── licm.rs
 ├── loops.rs
 ├── mem2reg.rs
@@ -49,10 +50,11 @@ Responsibilities:
 9. `copyprop.rs`: virtual-register copy propagation and copy removal
 10. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
 11. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
-12. `dce.rs`: dead code elimination over instruction lists
-13. `pipeline.rs`: repeated execution of all optimization passes until fixed point
-14. `verify.rs`: internal optimizer invariant checking
-15. `tests.rs`: optimizer behavior tests
+12. `induction.rs`: loop induction-variable recognition and strength reduction for affine derived values
+13. `dce.rs`: dead code elimination over instruction lists
+14. `pipeline.rs`: repeated execution of all optimization passes until fixed point
+15. `verify.rs`: internal optimizer invariant checking
+16. `tests.rs`: optimizer behavior tests
 
 ## 3. Pass Pipeline
 
@@ -71,9 +73,10 @@ Responsibilities:
 11. simplify redundant `Phi` nodes exposed by CSE and earlier passes
 12. virtual-register copy propagation and copy removal
 13. loop-invariant code motion
-14. fold single-use comparison values into branch conditions
-15. dead code elimination
-16. remove source objects no longer referenced by IR instructions
+14. induction-variable strength reduction
+15. fold single-use comparison values into branch conditions
+16. dead code elimination
+17. remove source objects no longer referenced by IR instructions
 
 Each pass returns `true` when it changed the program. `pipeline.rs` keeps running the pass list until a full iteration reports no changes, so transformations exposed by earlier passes are picked up by later iterations. For example, DCE can make a forwarding block empty, and the next iteration can remove that block.
 
@@ -251,7 +254,81 @@ The pass consumes the conservative pure-function set exposed by `ir::Program`. S
 
 Within each loop, LICM hoists invariant `Move`, immediate/label loads, `AddrOf`, `Binary`, and calls to pure functions. It also hoists direct object/global loads when the loop does not directly write the same object/global and does not contain impure calls. This catches cases such as loading a loop-invariant global scalar before a pure call while avoiding memory reads that can obviously be changed inside the loop.
 
-## 13. Dead Code Elimination
+## 13. Induction-Variable Strength Reduction
+
+Induction-variable strength reduction in `induction.rs` reuses the same natural-loop information as LICM. It runs after LICM, so loop-invariant setup work has already had a chance to move into the preheader.
+
+The pass is deliberately narrow. It only rewrites loops that already have:
+
+1. a direct preheader jump into the loop header
+2. exactly two header predecessors: the preheader and one in-loop latch
+3. a latch block that jumps directly back to the header
+
+A basic induction variable is recognized as a header `Phi` whose preheader incoming value is the initial value and whose latch incoming value is defined in the loop as:
+
+```text
+iv.next = add iv, step
+iv.next = add step, iv
+iv.next = sub iv, step
+```
+
+The step must be a non-zero immediate. This covers the common SSA loop shape produced after mem2reg, phi simplification, and cleanup.
+
+After finding basic induction variables, the pass scans definitions inside the loop and recognizes affine expressions relative to each induction variable:
+
+```text
+derived = scale * iv + offset
+```
+
+The affine recognizer follows `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on the induction variable. All scale, offset, and update-delta arithmetic is checked; if an immediate calculation would overflow, the candidate is skipped. Candidates are also skipped when they are the induction update register itself, when the derived value has no loop use, or when the expression is just the original `iv`.
+
+For each accepted derived value, the pass creates a new reduced induction variable:
+
+```text
+preheader:
+  init.reduced = scale * init + offset
+
+header:
+  reduced = phi [init.reduced, preheader], [reduced.next, latch]
+
+...
+
+latch:
+  reduced.next = add reduced, step * scale
+```
+
+Loop uses of the original derived register are rewritten to use `reduced`. The original multiply/add chain is left in place initially; ordinary DCE removes it once it becomes unused. When the original induction initial value is an immediate, the reduced initial value is folded to an immediate phi input. When the initial value is a register, the pass materializes the needed scale and offset instructions in the preheader.
+
+Example:
+
+```text
+loop:
+  i = phi [0, entry], [i.next, body]
+
+body:
+  x = mul i, 4
+  store x, @sink
+  i.next = add i, 1
+  jump loop
+```
+
+becomes, after strength reduction and later DCE:
+
+```text
+loop:
+  i = phi [0, entry], [i.next, body]
+  x.reduced = phi [0, entry], [x.next, body]
+
+body:
+  store x.reduced, @sink
+  i.next = add i, 1
+  x.next = add x.reduced, 4
+  jump loop
+```
+
+This reduces per-iteration multiplication into addition while preserving strict SSA form. The pass does not currently insert missing preheaders, handle multiple latches, perform loop-exit canonical induction-variable elimination, or use a register-pressure/profitability model.
+
+## 14. Dead Code Elimination
 
 Dead code elimination owns its required-instruction analysis in `dce.rs`, and runs it through the shared `ir::analyze_dataflow` worklist. The analysis state tracks both required virtual registers and required source objects. It starts from observable roots:
 
@@ -264,7 +341,7 @@ It then walks backward through virtual-register definitions and source-object me
 
 After the required set is known, `dce.rs` removes every unmarked instruction in one sweep.
 
-## 14. Current Gaps
+## 15. Current Gaps
 
 The optimizer is intentionally conservative, and several existing passes still leave optimization opportunities on the table:
 
@@ -274,9 +351,10 @@ The optimizer is intentionally conservative, and several existing passes still l
 4. CSE has a narrow PRE-style merge-phi extension, but it does not perform full partial redundancy elimination for values that are available on only some paths or first become useful in later descendant blocks.
 5. Mem2Reg only fully promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction. Global handling is deliberately limited to direct scalar load forwarding and keeps global stores visible.
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
-7. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
+7. Induction-variable strength reduction only handles single-latch affine integer recurrences and does not yet do full induction-variable elimination, exit-value rewriting, or target-aware profitability.
+8. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
 
-## 15. Roadmap
+## 16. Roadmap
 
 The next optimization work should proceed in small, verifiable steps:
 
@@ -284,5 +362,5 @@ The next optimization work should proceed in small, verifiable steps:
 2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
 3. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
 4. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
-5. Extend loop-aware optimizations with strength reduction and induction-variable simplification.
+5. Extend loop-aware optimizations with richer induction-variable simplification, including multiple latches where safe and exit-value rewriting when all uses can be preserved.
 6. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.

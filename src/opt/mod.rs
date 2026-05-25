@@ -4,6 +4,7 @@ mod constprop;
 mod copyprop;
 mod cse;
 mod dce;
+mod induction;
 mod licm;
 mod loops;
 mod mem2reg;
