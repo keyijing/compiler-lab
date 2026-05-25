@@ -22,7 +22,7 @@ fn lower_simple_function_to_ir() {
     let ir = lower("int main() { int x = 1; return x + 2; }");
 
     assert!(ir.contains("fun @main("));
-    assert!(ir.contains(".Lmain_entry:"));
+    assert!(ir.contains(".Lmain.entry:"));
     assert!(ir.contains("source x: 4 bytes"));
     assert!(ir.contains("add"));
     assert!(ir.contains("ret"));

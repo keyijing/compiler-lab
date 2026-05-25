@@ -344,7 +344,7 @@ fn fresh_split_label(
     next_id: &mut usize,
 ) -> String {
     loop {
-        let label = format!("{function_label}_phi_edge.{}", *next_id);
+        let label = format!(".L{function_label}.phi_edge.{}", *next_id);
         *next_id += 1;
         if used_labels.insert(label.clone()) {
             return label;

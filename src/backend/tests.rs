@@ -77,7 +77,7 @@ fn lower_mem2reg_phi_on_conditional_edge_to_riscv() {
         }",
     );
 
-    assert!(asm.contains("main_phi_edge.0"));
+    assert!(asm.contains(".Lmain.phi_edge.0"));
     assert!(asm.contains("ret"));
 }
 
@@ -193,7 +193,7 @@ fn lower_array_zero_initializers_to_loop() {
     );
     assert!(asm.lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with("bnez ") && line.contains(".Lmain_entry_zero.")
+        line.starts_with("bnez ") && line.contains(".Lmain.entry_zero.")
     }));
     assert!(asm.matches("sw zero").count() < 10);
 }

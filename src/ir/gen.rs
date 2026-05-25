@@ -1089,7 +1089,7 @@ impl IrGenerator {
             .current_function
             .as_ref()
             .expect("current function must exist");
-        format!(".L{}_{}", function.label, raw)
+        format!(".L{}.{}", function.label, raw)
     }
 
     fn append_bb(&mut self, label: String) {
