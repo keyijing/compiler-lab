@@ -1863,6 +1863,118 @@ fn does_not_forward_global_load_across_impure_call() {
 }
 
 #[test]
+fn forwards_global_load_across_indirect_store_to_distinct_global_base() {
+    let ptr = VirtualReg(1);
+    let addr = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let program = program_with_globals(
+        vec![
+            scalar_global("g", 0),
+            Global {
+                section: Section::Bss,
+                align: 2,
+                label: "arr".into(),
+                data: vec![Data::Zero(16)],
+            },
+        ],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Imm(5),
+                },
+                Inst::Load {
+                    dst: ptr,
+                    src: LoadSource::Label("arr".into()),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: addr,
+                    lhs: Operand::Reg(ptr),
+                    rhs: Operand::Imm(4),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: addr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(9),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            src: LoadSource::Address(Address::Global(label)),
+            ..
+        } if label == "g"
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(5))
+        })
+    );
+}
+
+#[test]
+fn keeps_global_load_after_indirect_store_through_unknown_base() {
+    let ptr = VirtualReg(1);
+    let loaded = VirtualReg(2);
+    let mut program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Store {
+                    dst: Address::Global("g".into()),
+                    src: Operand::Imm(5),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: ptr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(9),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+    program.functions[0].params.push(ptr);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Global(label)),
+        } if *dst == loaded && label == "g"
+    )));
+}
+
+#[test]
 fn forwards_repeated_global_load_after_impure_call() {
     let first = VirtualReg(1);
     let second = VirtualReg(2);

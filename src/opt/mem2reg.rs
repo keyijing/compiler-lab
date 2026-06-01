@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{
-    Address, Block, BlockPosition, BlockState, ControlFlowGraph, Data, DataflowAnalysis, Function,
-    FunctionState, Global, Inst, InstPosition, LoadSource, Object, Operand, PhiIncoming, Program,
-    Section, VirtualReg, analyze_dataflow, build_cfg,
+    Address, BinaryOp, Block, BlockPosition, BlockState, ControlFlowGraph, Data, DataflowAnalysis,
+    Function, FunctionState, Global, Inst, InstPosition, LoadSource, Object, Operand, PhiIncoming,
+    Program, Section, VirtualReg, analyze_dataflow, build_cfg,
 };
 
 pub(super) fn promote_memory_to_registers(program: &mut Program) -> bool {
@@ -395,7 +395,7 @@ fn analyze_global_value(
     entry_value: TrackedValue,
     phi_regs: &PhiRegs,
     pure_functions: &HashSet<String>,
-) -> FunctionState<TrackedValue, TrackedValue> {
+) -> FunctionState<GlobalState, TrackedValue> {
     let labels = function
         .blocks
         .iter()
@@ -422,32 +422,46 @@ struct GlobalValueAnalysis<'a> {
 }
 
 impl DataflowAnalysis for GlobalValueAnalysis<'_> {
-    type State = TrackedValue;
+    type State = GlobalState;
     type Inst = TrackedValue;
 
     fn entry_state(&mut self, _function: &Function) -> Self::State {
-        self.entry_value.clone()
+        GlobalState {
+            value: self.entry_value.clone(),
+            pointer_bases: PointerFacts::default(),
+        }
     }
 
     fn merge_predecessors(&mut self, block: &Block, predecessors: Vec<Self::State>) -> Self::State {
         let mut known_values = Vec::new();
-        for value in predecessors {
-            match value {
+        let mut pointer_inputs = Vec::new();
+        let mut has_unknown_value = false;
+        for state in predecessors {
+            pointer_inputs.push(state.pointer_bases);
+            match state.value {
                 TrackedValue::Known(value) => known_values.push(value),
-                TrackedValue::Unknown => return TrackedValue::Unknown,
+                TrackedValue::Unknown => has_unknown_value = true,
             }
         }
 
-        match known_values.as_slice() {
-            [] => TrackedValue::Unknown,
-            [value] => TrackedValue::Known(value.clone()),
-            [first, rest @ ..] if rest.iter().all(|value| value == first) => {
-                TrackedValue::Known(first.clone())
+        let value = if has_unknown_value {
+            TrackedValue::Unknown
+        } else {
+            match known_values.as_slice() {
+                [] => TrackedValue::Unknown,
+                [value] => TrackedValue::Known(value.clone()),
+                [first, rest @ ..] if rest.iter().all(|value| value == first) => {
+                    TrackedValue::Known(first.clone())
+                }
+                _ => {
+                    let block_position = self.labels[&block.label];
+                    TrackedValue::Known(Operand::Reg(self.phi_regs[&block_position]))
+                }
             }
-            _ => {
-                let block_position = self.labels[&block.label];
-                TrackedValue::Known(Operand::Reg(self.phi_regs[&block_position]))
-            }
+        };
+        GlobalState {
+            value,
+            pointer_bases: merge_pointer_facts(pointer_inputs),
         }
     }
 
@@ -461,37 +475,42 @@ impl DataflowAnalysis for GlobalValueAnalysis<'_> {
         let mut insts = Vec::with_capacity(block.insts.len());
 
         for inst in &block.insts {
-            insts.push(current.clone());
+            insts.push(current.value.clone());
             match inst {
                 Inst::Store {
                     dst: Address::Global(label),
                     src,
-                } if label == self.label => current = TrackedValue::Known(src.clone()),
+                } if label == self.label => current.value = TrackedValue::Known(src.clone()),
                 Inst::Zero {
                     dst: Address::Global(label),
                     size: 4,
-                } if label == self.label => current = TrackedValue::Known(Operand::Imm(0)),
+                } if label == self.label => current.value = TrackedValue::Known(Operand::Imm(0)),
                 Inst::Zero {
                     dst: Address::Global(label),
                     ..
-                } if label == self.label => current = TrackedValue::Unknown,
+                } if label == self.label => current.value = TrackedValue::Unknown,
                 Inst::Load {
                     dst,
                     src: LoadSource::Address(Address::Global(label)),
-                } if label == self.label => current = TrackedValue::Known(Operand::Reg(*dst)),
+                } if label == self.label => current.value = TrackedValue::Known(Operand::Reg(*dst)),
                 Inst::Store {
-                    dst: Address::Mem(_),
+                    dst: Address::Mem(mem),
                     ..
+                } if may_alias_global(&current.pointer_bases, mem.base, self.label) => {
+                    current.value = TrackedValue::Unknown;
                 }
-                | Inst::Zero {
-                    dst: Address::Mem(_),
+                Inst::Zero {
+                    dst: Address::Mem(mem),
                     ..
-                } => current = TrackedValue::Unknown,
+                } if may_alias_global(&current.pointer_bases, mem.base, self.label) => {
+                    current.value = TrackedValue::Unknown;
+                }
                 Inst::Call { callee, .. } if !self.pure_functions.contains(callee) => {
-                    current = TrackedValue::Unknown;
+                    current.value = TrackedValue::Unknown;
                 }
                 _ => {}
             }
+            update_pointer_facts(&mut current.pointer_bases, inst);
         }
 
         (
@@ -507,7 +526,7 @@ impl DataflowAnalysis for GlobalValueAnalysis<'_> {
 fn has_replaceable_load(
     function: &Function,
     promoted_label: &str,
-    flow: &FunctionState<TrackedValue, TrackedValue>,
+    flow: &FunctionState<GlobalState, TrackedValue>,
 ) -> bool {
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (inst_index, inst) in block.insts.iter().enumerate() {
@@ -533,7 +552,7 @@ fn rewrite_global_loads(
     cfg: &ControlFlowGraph,
     promoted_label: &str,
     phi_regs: &PhiRegs,
-    flow: &FunctionState<TrackedValue, TrackedValue>,
+    flow: &FunctionState<GlobalState, TrackedValue>,
 ) -> bool {
     let mut changed = false;
     for block_position in (0..function.blocks.len()).map(BlockPosition) {
@@ -579,7 +598,7 @@ fn global_block_phi_inst(
     function: &Function,
     cfg: &ControlFlowGraph,
     phi_regs: &PhiRegs,
-    flow: &FunctionState<TrackedValue, TrackedValue>,
+    flow: &FunctionState<GlobalState, TrackedValue>,
     block: BlockPosition,
 ) -> Option<Inst> {
     let predecessors = &cfg.predecessors[&block];
@@ -587,18 +606,145 @@ fn global_block_phi_inst(
         return None;
     }
     let reg = phi_regs[&block];
-    if flow.blocks[&block].input != TrackedValue::Known(Operand::Reg(reg)) {
+    if flow.blocks[&block].input.value != TrackedValue::Known(Operand::Reg(reg)) {
         return None;
     }
 
     let mut incoming = PhiIncoming::new();
     for predecessor in predecessors {
-        let TrackedValue::Known(value) = flow.blocks[predecessor].output.clone() else {
+        let TrackedValue::Known(value) = flow.blocks[predecessor].output.value.clone() else {
             return None;
         };
         incoming.insert(function.blocks[predecessor.0].label.clone(), value);
     }
     Some(Inst::Phi { dst: reg, incoming })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GlobalState {
+    value: TrackedValue,
+    pointer_bases: PointerFacts,
+}
+
+type PointerFacts = HashMap<VirtualReg, PointerBase>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PointerBase {
+    Global(String),
+    LocalObject,
+}
+
+fn merge_pointer_facts(inputs: Vec<PointerFacts>) -> PointerFacts {
+    let Some((first, rest)) = inputs.split_first() else {
+        return PointerFacts::default();
+    };
+
+    let mut merged = PointerFacts::default();
+    for (reg, base) in first {
+        if rest.iter().all(|facts| facts.get(reg) == Some(base)) {
+            merged.insert(*reg, base.clone());
+        }
+    }
+    merged
+}
+
+fn may_alias_global(pointer_bases: &PointerFacts, base: VirtualReg, label: &str) -> bool {
+    match pointer_bases.get(&base) {
+        Some(PointerBase::Global(base_label)) => base_label == label,
+        Some(PointerBase::LocalObject) => false,
+        None => true,
+    }
+}
+
+fn update_pointer_facts(pointer_bases: &mut PointerFacts, inst: &Inst) {
+    match inst {
+        Inst::Phi { dst, .. } | Inst::Call { dst: Some(dst), .. } => {
+            pointer_bases.remove(dst);
+        }
+        Inst::Move { dst, src } => {
+            let base = pointer_bases.get(src).cloned();
+            set_pointer_base(pointer_bases, *dst, base);
+        }
+        Inst::Load { dst, src } => match src {
+            LoadSource::Label(label) => {
+                pointer_bases.insert(*dst, PointerBase::Global(label.clone()));
+            }
+            LoadSource::Imm(_) | LoadSource::Address(_) => {
+                pointer_bases.remove(dst);
+            }
+        },
+        Inst::AddrOf { dst, .. } => {
+            pointer_bases.insert(*dst, PointerBase::LocalObject);
+        }
+        Inst::Binary { op, dst, lhs, rhs } => {
+            let base = binary_pointer_base(pointer_bases, *op, lhs, rhs);
+            set_pointer_base(pointer_bases, *dst, base);
+        }
+        Inst::Store { .. } | Inst::Zero { .. } | Inst::Call { dst: None, .. } => {}
+    }
+}
+
+fn binary_pointer_base(
+    pointer_bases: &PointerFacts,
+    op: BinaryOp,
+    lhs: &Operand,
+    rhs: &Operand,
+) -> Option<PointerBase> {
+    match op {
+        BinaryOp::Add => single_operand_pointer_base(pointer_bases, lhs, rhs)
+            .or_else(|| single_operand_pointer_base(pointer_bases, rhs, lhs)),
+        BinaryOp::Sub => {
+            if operand_pointer_base(pointer_bases, rhs).is_none() {
+                operand_pointer_base(pointer_bases, lhs)
+            } else {
+                None
+            }
+        }
+        BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::And
+        | BinaryOp::Or
+        | BinaryOp::Xor
+        | BinaryOp::Shl
+        | BinaryOp::Shr
+        | BinaryOp::Sar
+        | BinaryOp::Lt
+        | BinaryOp::Gt
+        | BinaryOp::Le
+        | BinaryOp::Ge
+        | BinaryOp::Eq
+        | BinaryOp::NotEq => None,
+    }
+}
+
+fn single_operand_pointer_base(
+    pointer_bases: &PointerFacts,
+    pointer_operand: &Operand,
+    offset_operand: &Operand,
+) -> Option<PointerBase> {
+    if operand_pointer_base(pointer_bases, offset_operand).is_some() {
+        return None;
+    }
+    operand_pointer_base(pointer_bases, pointer_operand)
+}
+
+fn operand_pointer_base(pointer_bases: &PointerFacts, operand: &Operand) -> Option<PointerBase> {
+    match operand {
+        Operand::Reg(reg) => pointer_bases.get(reg).cloned(),
+        Operand::Imm(_) => None,
+    }
+}
+
+fn set_pointer_base(pointer_bases: &mut PointerFacts, dst: VirtualReg, base: Option<PointerBase>) {
+    match base {
+        Some(base) => {
+            pointer_bases.insert(dst, base);
+        }
+        None => {
+            pointer_bases.remove(&dst);
+        }
+    }
 }
 
 fn allocate_phi_regs(function: &Function, cfg: &ControlFlowGraph, next_reg: &mut u32) -> PhiRegs {
