@@ -44,8 +44,8 @@ fn lower_simple_function_to_riscv() {
 fn lower_control_flow_to_riscv() {
     let asm = lower("int main() { int x = 0; while (x < 3 && x != 1) { x = x + 1; } return x; }");
 
-    assert!(asm.contains("blt"));
-    assert!(asm.contains("bne"));
+    assert!(asm.contains("bge"));
+    assert!(asm.contains("beq"));
     assert!(asm.contains("j .L"));
     assert!(asm.matches(".L").count() >= 3);
 }
@@ -1251,7 +1251,7 @@ fn emitter_preserves_stack_argument_when_outgoing_offset_needs_scratch() {
 }
 
 #[test]
-fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
+fn emitter_inverts_branch_when_then_successor_falls_through() {
     let cond = VirtualReg(0);
     let ir = Program {
         globals: Vec::new(),
@@ -1301,8 +1301,9 @@ fn emitter_leaves_adjacent_conditional_successors_to_branch_relaxation() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains("bnez a0, .Lselect_then\n  j .Lselect_else"));
-    assert!(!asm.contains("beqz a0, .Lselect_else"));
+    assert!(asm.contains("beqz a0, .Lselect_else\n.Lselect_then:"));
+    assert!(!asm.contains("bnez a0, .Lselect_then\n  j .Lselect_else"));
+    assert!(!asm.contains("j .Lselect_else"));
     assert!(!asm.contains("_branch."));
 }
 
@@ -1365,7 +1366,8 @@ fn emitter_lowers_compare_branch_to_register_register_branch() {
         .to_text()
         .unwrap();
 
-    assert!(asm.contains("blt a0, a1, .Lselect_then\n  j .Lselect_else"));
+    assert!(asm.contains("bge a0, a1, .Lselect_else\n.Lselect_then:"));
+    assert!(!asm.contains("blt a0, a1, .Lselect_then\n  j .Lselect_else"));
     assert!(!asm.contains("slt"));
     assert!(!asm.contains("bnez"));
 }

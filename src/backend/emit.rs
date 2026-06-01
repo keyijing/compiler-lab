@@ -801,11 +801,7 @@ fn layout_function_body(
         insts: epilogue,
     });
 
-    for index in (0..segments.len()).rev() {
-        if jumps_to_fallthrough_label(&segments, index) {
-            segments[index].insts.pop();
-        }
-    }
+    optimize_fallthrough_branches(&mut segments);
 
     let mut body = Vec::new();
     for segment in segments {
@@ -816,13 +812,48 @@ fn layout_function_body(
     Ok(body)
 }
 
+fn optimize_fallthrough_branches(segments: &mut [LayoutSegment]) {
+    for index in (0..segments.len()).rev() {
+        if invert_branch_to_fallthrough(segments, index) {
+            continue;
+        }
+        if jumps_to_fallthrough_label(segments, index) {
+            segments[index].insts.pop();
+        }
+    }
+}
+
+fn invert_branch_to_fallthrough(segments: &mut [LayoutSegment], index: usize) -> bool {
+    let insts = &segments[index].insts;
+    let [.., branch, AsmInst::J { label: else_label }] = insts.as_slice() else {
+        return false;
+    };
+    let Some(then_label) = conditional_branch_label(branch) else {
+        return false;
+    };
+    if !label_is_fallthrough(segments, index, then_label) {
+        return false;
+    }
+
+    let branch_index = segments[index].insts.len() - 2;
+    let inverted = invert_conditional_branch(branch, else_label.clone())
+        .expect("conditional branch label was recognized above");
+    segments[index].insts[branch_index] = inverted;
+    segments[index].insts.pop();
+    true
+}
+
 fn jumps_to_fallthrough_label(segments: &[LayoutSegment], index: usize) -> bool {
     let Some(AsmInst::J { label }) = segments[index].insts.last() else {
         return false;
     };
 
+    label_is_fallthrough(segments, index, label)
+}
+
+fn label_is_fallthrough(segments: &[LayoutSegment], index: usize, label: &str) -> bool {
     for segment in segments.iter().skip(index + 1) {
-        if segment.label == *label {
+        if segment.label == label {
             return true;
         }
         if !segment.insts.is_empty() {
@@ -830,6 +861,18 @@ fn jumps_to_fallthrough_label(segments: &[LayoutSegment], index: usize) -> bool 
         }
     }
     false
+}
+
+fn conditional_branch_label(inst: &AsmInst) -> Option<&str> {
+    match inst {
+        AsmInst::Bnez { label, .. }
+        | AsmInst::Beqz { label, .. }
+        | AsmInst::Beq { label, .. }
+        | AsmInst::Bne { label, .. }
+        | AsmInst::Blt { label, .. }
+        | AsmInst::Bge { label, .. } => Some(label),
+        _ => None,
+    }
 }
 
 fn invert_conditional_branch(inst: &AsmInst, label: String) -> Option<AsmInst> {
