@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{Address, BlockPosition, Function, Inst, LoadSource, Object, Program, VirtualReg};
-use crate::opt::loops::{LoopAnalysis, LoopInfo, has_direct_preheader_jump};
+use crate::ir::{Address, BlockPosition, Function, Inst, LoadSource, Object, Program};
+use crate::opt::loops::{LoopAnalysis, LoopInfo, LoopValueFacts, has_direct_preheader_jump};
 
 pub(super) fn hoist_loop_invariant_code(program: &mut Program) -> bool {
     let pure_functions = program.pure_functions();
@@ -39,13 +39,7 @@ fn hoist_loop(
         return false;
     }
 
-    let loop_defs = loop_info
-        .blocks
-        .iter()
-        .flat_map(|block| function.blocks[block.0].insts.iter())
-        .flat_map(Inst::defs)
-        .collect::<HashSet<_>>();
-    let mut invariant_defs = HashSet::new();
+    let mut value_facts = LoopValueFacts::new(function, loop_info);
     let mut hoisted_by_block = HashMap::<BlockPosition, Vec<usize>>::new();
     let loop_facts = collect_loop_facts(function, loop_info, pure_functions);
 
@@ -59,16 +53,14 @@ fn hoist_loop(
                 {
                     continue;
                 }
-                let can_hoist = can_hoist_inst(inst, &loop_defs, &invariant_defs, pure_functions)
-                    || can_hoist_direct_load(inst, &loop_defs, &invariant_defs, &loop_facts);
+                let can_hoist = can_hoist_inst(inst, &value_facts, pure_functions)
+                    || can_hoist_direct_load(inst, &value_facts, &loop_facts);
                 if !can_hoist {
                     continue;
                 }
 
                 found = true;
-                for def in inst.defs() {
-                    invariant_defs.insert(def);
-                }
+                value_facts.mark_invariant_defs(inst);
                 hoisted_by_block.entry(block).or_default().push(inst_index);
             }
         }
@@ -136,8 +128,7 @@ fn collect_loop_facts(
 
 fn can_hoist_inst(
     inst: &Inst,
-    loop_defs: &HashSet<VirtualReg>,
-    invariant_defs: &HashSet<VirtualReg>,
+    value_facts: &LoopValueFacts,
     pure_functions: &HashSet<String>,
 ) -> bool {
     if !matches!(
@@ -159,16 +150,12 @@ fn can_hoist_inst(
         }
     }
 
-    inst.uses()
-        .into_iter()
-        .all(|reg| !loop_defs.contains(&reg) || invariant_defs.contains(&reg))
-        && !inst.defs().is_empty()
+    value_facts.uses_only_invariant_values(inst) && !inst.defs().is_empty()
 }
 
 fn can_hoist_direct_load(
     inst: &Inst,
-    loop_defs: &HashSet<VirtualReg>,
-    invariant_defs: &HashSet<VirtualReg>,
+    value_facts: &LoopValueFacts,
     loop_facts: &LoopFacts,
 ) -> bool {
     let Inst::Load {
@@ -183,10 +170,7 @@ fn can_hoist_direct_load(
     };
     !loop_facts.has_impure_call
         && !loop_facts.written_direct_memory.contains(&memory)
-        && inst
-            .uses()
-            .into_iter()
-            .all(|reg| !loop_defs.contains(&reg) || invariant_defs.contains(&reg))
+        && value_facts.uses_only_invariant_values(inst)
 }
 
 fn direct_memory(address: &Address) -> Option<DirectMemory> {

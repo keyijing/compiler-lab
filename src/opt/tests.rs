@@ -487,6 +487,214 @@ fn strength_reduces_offset_induction_with_param_init() {
 }
 
 #[test]
+fn strength_reduces_induction_with_invariant_offset() {
+    let limit = VirtualReg(1);
+    let bias = VirtualReg(2);
+    let index = VirtualReg(3);
+    let cond = VirtualReg(4);
+    let biased = VirtualReg(5);
+    let next_index = VirtualReg(6);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "loop"),
+        Block {
+            label: "loop".into(),
+            insts: vec![
+                Inst::Phi {
+                    dst: index,
+                    incoming: PhiIncoming::from([
+                        ("entry".into(), Operand::Imm(0)),
+                        ("body".into(), Operand::Reg(next_index)),
+                    ]),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Lt,
+                    dst: cond,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(limit),
+                },
+            ],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "body".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        Block {
+            label: "body".into(),
+            insts: vec![
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: biased,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(bias),
+                },
+                Inst::Store {
+                    dst: Address::Global("sink".into()),
+                    src: Operand::Reg(biased),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: next_index,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Imm(1),
+                },
+            ],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+    program.functions[0].params.extend([limit, bias]);
+
+    let program = optimize_program(program);
+    let function = &program.functions[0];
+    let loop_header = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "loop")
+        .unwrap();
+    let body = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "body")
+        .unwrap();
+
+    assert!(!function.blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Binary { dst, .. } if *dst == biased))
+    }));
+    assert!(loop_header.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Phi { incoming, .. }
+                if incoming.get("entry") == Some(&Operand::Reg(bias))
+        )
+    }));
+    assert!(body.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Store {
+                dst: Address::Global(label),
+                src: Operand::Reg(reg),
+            } if label == "sink" && *reg != biased
+        )
+    }));
+}
+
+#[test]
+fn strength_reduces_scaled_induction_with_invariant_offset() {
+    let limit = VirtualReg(1);
+    let bias = VirtualReg(2);
+    let index = VirtualReg(3);
+    let cond = VirtualReg(4);
+    let biased = VirtualReg(5);
+    let scaled = VirtualReg(6);
+    let next_index = VirtualReg(7);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "loop"),
+        Block {
+            label: "loop".into(),
+            insts: vec![
+                Inst::Phi {
+                    dst: index,
+                    incoming: PhiIncoming::from([
+                        ("entry".into(), Operand::Imm(0)),
+                        ("body".into(), Operand::Reg(next_index)),
+                    ]),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Lt,
+                    dst: cond,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(limit),
+                },
+            ],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "body".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        Block {
+            label: "body".into(),
+            insts: vec![
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: biased,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(bias),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Mul,
+                    dst: scaled,
+                    lhs: Operand::Reg(biased),
+                    rhs: Operand::Imm(4),
+                },
+                Inst::Store {
+                    dst: Address::Global("sink".into()),
+                    src: Operand::Reg(scaled),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: next_index,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Imm(1),
+                },
+            ],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+    program.functions[0].params.extend([limit, bias]);
+
+    let program = optimize_program(program);
+    let function = &program.functions[0];
+    let entry = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "entry")
+        .unwrap();
+    let body = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "body")
+        .unwrap();
+
+    assert!(!function.blocks.iter().any(|block| {
+        block.insts.iter().any(
+            |inst| matches!(inst, Inst::Binary { dst, .. } if *dst == biased || *dst == scaled),
+        )
+    }));
+    assert!(entry.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Binary {
+                op: BinaryOp::Mul,
+                lhs: Operand::Reg(reg),
+                rhs: Operand::Imm(4),
+                ..
+            } if *reg == bias
+        )
+    }));
+    assert!(body.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Binary {
+                op: BinaryOp::Add,
+                lhs: Operand::Reg(_),
+                rhs: Operand::Imm(4),
+                ..
+            }
+        )
+    }));
+}
+
+#[test]
 fn cleanup_removes_objects_not_referenced_by_insts() {
     let unused = object(1, "unused");
     let loaded = object(2, "loaded");

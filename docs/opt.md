@@ -48,7 +48,7 @@ Responsibilities:
 7. `algebraic_simplify.rs`: local affine algebraic simplification for expressions shaped like `imm1 * Reg + imm2`
 8. `cse.rs`: value-numbered common subexpression elimination for pure IR values
 9. `copyprop.rs`: virtual-register copy propagation and copy removal
-10. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery
+10. `loops.rs`: reusable loop analysis utilities such as natural-loop discovery and shared loop-value facts
 11. `licm.rs`: loop-invariant code motion for pure computations and safe direct loads
 12. `induction.rs`: loop induction-variable recognition and strength reduction for affine derived values
 13. `dce.rs`: dead code elimination over instruction lists
@@ -250,13 +250,15 @@ Loop-invariant code motion in `licm.rs` uses `loops.rs` to identify natural loop
 
 Natural-loop discovery first computes dominator sets for every block. Any edge `tail -> header` where `header` dominates `tail` is treated as a back edge. Starting from that back edge, `loops.rs` collects the natural loop by walking predecessors backward from `tail` until reaching `header`, then keeps the loop only when the header has exactly one predecessor outside the collected loop. That outside predecessor is the loop preheader used by LICM and later loop passes.
 
+Loop passes share `LoopValueFacts` from `loops.rs` to answer whether a virtual register is loop-invariant. The helper treats values defined outside the loop as invariant, and lets passes mark loop-local definitions as invariant after their operands have been proven invariant. LICM uses this to grow its hoistable set, while induction-variable strength reduction uses the same facts to classify affine offset terms.
+
 The pass consumes the conservative pure-function set exposed by `ir::Program`. Stores, zeroing, direct memory loads, and calls to unknown or impure functions make a function impure; recursive functions remain pure when their bodies only call pure defined functions and perform pure arithmetic/control computation.
 
 Within each loop, LICM hoists invariant `Move`, immediate/label loads, `AddrOf`, `Binary`, and calls to pure functions. It also hoists direct object/global loads when the loop does not directly write the same object/global and does not contain impure calls. This catches cases such as loading a loop-invariant global scalar before a pure call while avoiding memory reads that can obviously be changed inside the loop.
 
 ## 13. Induction-Variable Strength Reduction
 
-Induction-variable strength reduction in `induction.rs` reuses the same natural-loop information as LICM. It runs after LICM, so loop-invariant setup work has already had a chance to move into the preheader.
+Induction-variable strength reduction in `induction.rs` reuses the same natural-loop information and loop-value facts as LICM. It runs after LICM, so loop-invariant setup work has already had a chance to move into the preheader.
 
 The pass is deliberately narrow. It only rewrites loops that already have:
 
@@ -277,16 +279,16 @@ The step must be a non-zero immediate. This covers the common SSA loop shape pro
 After finding basic induction variables, the pass scans definitions inside the loop and recognizes affine expressions relative to each induction variable:
 
 ```text
-derived = scale * iv + offset
+derived = scale * iv + invariant_offset
 ```
 
-The affine recognizer follows `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on the induction variable. All scale, offset, and update-delta arithmetic is checked; if an immediate calculation would overflow, the candidate is skipped. Candidates are also skipped when they are the induction update register itself, when the derived value has no loop use, or when the expression is just the original `iv`.
+The affine recognizer follows `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on the induction variable. The offset may contain constants and virtual registers not defined by the loop, so values such as `iv + param` and `(iv + param) * 4` are treated as derived induction variables. Loop-local expressions whose operands are all invariant can also contribute to the offset when they reduce to constants and loop-external registers. Multiplication is still limited to scaling an affine value by a proven integer constant; products such as `iv * param` are not rewritten. All scale, offset, and update-delta arithmetic is checked; if an immediate calculation would overflow, the candidate is skipped. Candidates are also skipped when they are the induction update register itself, when the derived value has no loop use, or when the expression is just the original `iv`.
 
 For each accepted derived value, the pass creates a new reduced induction variable:
 
 ```text
 preheader:
-  init.reduced = scale * init + offset
+  init.reduced = scale * init + invariant_offset
 
 header:
   reduced = phi [init.reduced, preheader], [reduced.next, latch]
@@ -297,7 +299,7 @@ latch:
   reduced.next = add reduced, step * scale
 ```
 
-Loop uses of the original derived register are rewritten to use `reduced`. The original multiply/add chain is left in place initially; ordinary DCE removes it once it becomes unused. When the original induction initial value is an immediate, the reduced initial value is folded to an immediate phi input. When the initial value is a register, the pass materializes the needed scale and offset instructions in the preheader.
+Loop uses of the original derived register are rewritten to use `reduced`. The original multiply/add chain is left in place initially; ordinary DCE removes it once it becomes unused. When the original induction initial value and invariant offset are immediate-only, the reduced initial value is folded to an immediate phi input. Otherwise, the pass materializes the needed scale and offset instructions in the preheader.
 
 Example:
 

@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{BlockPosition, ControlFlowGraph, Function, Terminator, build_cfg};
+use crate::ir::{
+    BlockPosition, ControlFlowGraph, Function, Inst, Terminator, VirtualReg, build_cfg,
+};
 
 pub(super) struct LoopAnalysis {
     cfg: ControlFlowGraph,
@@ -89,12 +91,62 @@ impl LoopAnalysis {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct LoopValueFacts {
+    defined_regs: HashSet<VirtualReg>,
+    invariant_regs: HashSet<VirtualReg>,
+}
+
+impl LoopValueFacts {
+    pub fn new(function: &Function, loop_info: &LoopInfo) -> Self {
+        Self {
+            defined_regs: loop_defined_regs(function, loop_info),
+            invariant_regs: HashSet::new(),
+        }
+    }
+
+    pub fn is_invariant_reg(&self, reg: VirtualReg) -> bool {
+        !self.defined_regs.contains(&reg) || self.invariant_regs.contains(&reg)
+    }
+
+    pub fn uses_only_invariant_values(&self, inst: &Inst) -> bool {
+        inst.uses()
+            .into_iter()
+            .all(|reg| self.is_invariant_reg(reg))
+    }
+
+    pub fn mark_invariant_defs(&mut self, inst: &Inst) {
+        self.invariant_regs.extend(inst.defs());
+    }
+}
+
 pub(super) fn has_direct_preheader_jump(function: &Function, loop_info: &LoopInfo) -> bool {
     matches!(
         function.blocks[loop_info.preheader.0].terminator,
         Some(Terminator::Jump { ref target })
             if target == &function.blocks[loop_info.header.0].label
     )
+}
+
+pub(super) fn loop_def_insts(
+    function: &Function,
+    loop_info: &LoopInfo,
+) -> HashMap<VirtualReg, Inst> {
+    loop_info
+        .blocks
+        .iter()
+        .flat_map(|block| function.blocks[block.0].insts.iter())
+        .flat_map(|inst| inst.defs().into_iter().map(|def| (def, inst.clone())))
+        .collect()
+}
+
+fn loop_defined_regs(function: &Function, loop_info: &LoopInfo) -> HashSet<VirtualReg> {
+    loop_info
+        .blocks
+        .iter()
+        .flat_map(|block| function.blocks[block.0].insts.iter())
+        .flat_map(Inst::defs)
+        .collect()
 }
 
 fn compute_dominators(
