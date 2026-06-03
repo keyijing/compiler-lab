@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use crate::backend::asm::{AsmBlock, AsmData, AsmFunction, AsmGlobal, AsmInst, AsmProgram, Reg};
 use crate::backend::error::BackendError;
 use crate::backend::frame::{FrameInfo, layout_frame};
-use crate::backend::regalloc::{AllocatedProgram, FunctionAllocation, RegLocation};
+use crate::backend::regalloc::{
+    AllocatedProgram, FunctionAllocation, RegLocation, RematerializedValue,
+    collect_rematerialized_values,
+};
 use crate::ir::{
     Address, BinaryOp, Block, BranchCond, CompareOp, Data, Function, Global, Inst, LoadSource,
     Operand, Program, Section, Terminator, VirtualReg,
@@ -100,6 +103,7 @@ fn emit_function(
         function,
         allocation,
         frame: layout_frame(function, allocation)?,
+        rematerialized: collect_rematerialized_values(function),
         phi_copies,
         exit_label: format!(".L{}_exit", function.label),
         zero_memory_counter: 0,
@@ -111,6 +115,7 @@ struct FunctionEmitter<'a> {
     function: &'a Function,
     allocation: &'a FunctionAllocation,
     frame: FrameInfo,
+    rematerialized: HashMap<VirtualReg, RematerializedValue>,
     phi_copies: PhiCopies,
     exit_label: String,
     zero_memory_counter: usize,
@@ -221,6 +226,9 @@ impl FunctionEmitter<'_> {
                 self.store_vreg(out, src_reg, *dst, &[])
             }
             Inst::Load { dst, src } => {
+                if self.spilled_rematerialized_value(*dst)?.is_some() {
+                    return Ok(());
+                }
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
                 match src {
                     LoadSource::Imm(value) => out.push(AsmInst::Li {
@@ -243,6 +251,9 @@ impl FunctionEmitter<'_> {
                 self.store_vreg(out, dst_reg, *dst, &[])
             }
             Inst::AddrOf { dst, src } => {
+                if self.spilled_rematerialized_value(*dst)?.is_some() {
+                    return Ok(());
+                }
                 let dst_reg = self.select_reg_for_vreg(*dst)?;
                 let slot = self
                     .frame
@@ -572,6 +583,10 @@ impl FunctionEmitter<'_> {
                 }
                 RegLocation::Spill => {
                     let dst = dst.unwrap_or_else(|| choose_scratch(preserved));
+                    if let Some(value) = self.rematerialized.get(reg) {
+                        self.emit_rematerialized_value(out, dst, value)?;
+                        return Ok(dst);
+                    }
                     let slot = self.frame.reg_slots.get(reg).copied().ok_or_else(|| {
                         BackendError::lowering(format!("missing spill slot for `{reg}`"))
                     })?;
@@ -638,6 +653,40 @@ impl FunctionEmitter<'_> {
                     base,
                 },
                 RegLocation::Spill => {
+                    if let Some(value) = self.rematerialized.get(&mem.base) {
+                        match value {
+                            RematerializedValue::StackObject(object) => {
+                                let slot =
+                                    self.frame.object_slots.get(object).copied().ok_or_else(
+                                        || BackendError::lowering("missing stack object slot"),
+                                    )?;
+                                let offset =
+                                    slot.offset.checked_add(mem.offset).ok_or_else(|| {
+                                        BackendError::lowering("stack address offset overflow")
+                                    })?;
+                                return Ok(self.ensure_imm_i12(
+                                    out,
+                                    AddressOperand {
+                                        imm: offset,
+                                        base: Reg::Sp,
+                                    },
+                                    preserved,
+                                ));
+                            }
+                            _ => {
+                                let base = choose_scratch(preserved);
+                                self.emit_rematerialized_value(out, base, value)?;
+                                return Ok(self.ensure_imm_i12(
+                                    out,
+                                    AddressOperand {
+                                        imm: mem.offset,
+                                        base,
+                                    },
+                                    preserved,
+                                ));
+                            }
+                        }
+                    }
                     let slot = self
                         .frame
                         .reg_slots
@@ -767,6 +816,9 @@ impl FunctionEmitter<'_> {
                 Ok(())
             }
             RegLocation::Spill => {
+                if self.rematerialized.contains_key(&vreg) {
+                    return Ok(());
+                }
                 let slot = self.frame.reg_slots.get(&vreg).copied().ok_or_else(|| {
                     BackendError::lowering(format!("missing spill slot for `{vreg}`"))
                 })?;
@@ -774,6 +826,48 @@ impl FunctionEmitter<'_> {
                 Ok(())
             }
         }
+    }
+
+    fn spilled_rematerialized_value(
+        &self,
+        reg: VirtualReg,
+    ) -> Result<Option<&RematerializedValue>, BackendError> {
+        match self.allocation.location(reg)? {
+            RegLocation::Phys(_) => Ok(None),
+            RegLocation::Spill => Ok(self.rematerialized.get(&reg)),
+        }
+    }
+
+    fn emit_rematerialized_value(
+        &self,
+        out: &mut Vec<AsmInst>,
+        dst: Reg,
+        value: &RematerializedValue,
+    ) -> Result<(), BackendError> {
+        match value {
+            RematerializedValue::Imm(value) => {
+                out.push(AsmInst::Li {
+                    rd: dst,
+                    imm: *value,
+                });
+            }
+            RematerializedValue::Label(label) => {
+                out.push(AsmInst::La {
+                    rd: dst,
+                    label: label.clone(),
+                });
+            }
+            RematerializedValue::StackObject(object) => {
+                let slot = self
+                    .frame
+                    .object_slots
+                    .get(object)
+                    .copied()
+                    .ok_or_else(|| BackendError::lowering("missing stack object slot"))?;
+                emit_add_imm(out, dst, Reg::Sp, slot.offset);
+            }
+        }
+        Ok(())
     }
 }
 

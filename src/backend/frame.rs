@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
-use crate::backend::regalloc::{FunctionAllocation, RegLocation};
+use crate::backend::regalloc::{FunctionAllocation, RegLocation, collect_rematerialized_values};
 use crate::ir::{Function, Inst, Object, VirtualReg};
 
 #[derive(Clone, Copy, Debug)]
@@ -55,12 +55,14 @@ pub fn layout_frame(
         offset += object.size;
     }
 
+    let rematerialized = collect_rematerialized_values(function);
     let mut spilled = allocation
         .locations
         .iter()
         .filter_map(|(reg, location)| match location {
-            RegLocation::Spill => Some(*reg),
+            RegLocation::Spill if !rematerialized.contains_key(reg) => Some(*reg),
             RegLocation::Phys(_) => None,
+            RegLocation::Spill => None,
         })
         .collect::<Vec<_>>();
     spilled.sort_by_key(|reg| reg.index());

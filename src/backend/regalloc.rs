@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::backend::asm::Reg;
 use crate::backend::error::BackendError;
 use crate::ir::{
-    Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition, Operand,
-    Program, Terminator, VirtualReg, analyze_dataflow,
+    Block, BlockPosition, BlockState, DataflowAnalysis, Function, Inst, InstPosition, Object,
+    Operand, Program, Terminator, VirtualReg, analyze_dataflow,
 };
 
 const ARG_REGS: [Reg; 8] = [
@@ -104,6 +104,13 @@ pub enum RegLocation {
     Spill,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RematerializedValue {
+    Imm(i32),
+    Label(String),
+    StackObject(Object),
+}
+
 pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendError> {
     let mut functions = HashMap::new();
     for function in &program.functions {
@@ -141,6 +148,35 @@ fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendE
         locations,
         used_callee_saved,
     })
+}
+
+pub(crate) fn collect_rematerialized_values(
+    function: &Function,
+) -> HashMap<VirtualReg, RematerializedValue> {
+    let mut values = HashMap::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Load {
+                    dst,
+                    src: crate::ir::LoadSource::Imm(value),
+                } => {
+                    values.insert(*dst, RematerializedValue::Imm(*value));
+                }
+                Inst::Load {
+                    dst,
+                    src: crate::ir::LoadSource::Label(label),
+                } => {
+                    values.insert(*dst, RematerializedValue::Label(label.clone()));
+                }
+                Inst::AddrOf { dst, src } => {
+                    values.insert(*dst, RematerializedValue::StackObject(src.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    values
 }
 
 type LiveRegs = HashSet<VirtualReg>;
@@ -473,6 +509,12 @@ fn compute_spill_costs(function: &Function) -> SpillCosts {
             for reg in terminator.uses() {
                 add_spill_cost(&mut costs, reg, block_weight);
             }
+        }
+    }
+
+    for reg in collect_rematerialized_values(function).keys() {
+        if let Some(cost) = costs.get_mut(reg) {
+            *cost = (*cost / 4).max(1);
         }
     }
 

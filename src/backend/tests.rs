@@ -1929,6 +1929,53 @@ fn backend_spill_heuristic_keeps_hot_value_in_register() {
 }
 
 #[test]
+fn emitter_rematerializes_spilled_immediates_without_stack_slot() {
+    let value = VirtualReg(0);
+    let ir = Program {
+        globals: Vec::new(),
+        functions: vec![Function {
+            label: "main".to_string(),
+            params: Vec::new(),
+            objects: Vec::new(),
+            blocks: vec![Block {
+                label: "entry".to_string(),
+                insts: vec![
+                    Inst::Load {
+                        dst: value,
+                        src: LoadSource::Imm(42),
+                    },
+                    Inst::Store {
+                        dst: Address::Global("sink".to_string()),
+                        src: Operand::Reg(value),
+                    },
+                ],
+                terminator: Some(Terminator::Ret {
+                    value: Some(Operand::Imm(0)),
+                }),
+            }],
+        }],
+    };
+    let allocation = AllocatedProgram {
+        functions: HashMap::from([(
+            "main".to_string(),
+            FunctionAllocation {
+                locations: HashMap::from([(value, RegLocation::Spill)]),
+                used_callee_saved: Vec::new(),
+            },
+        )]),
+    };
+
+    let asm = emit_asm_program(&ir, &allocation)
+        .unwrap()
+        .to_text()
+        .unwrap();
+
+    assert!(asm.contains("li "));
+    assert!(asm.contains(", 42"));
+    assert!(!asm.contains("lw "));
+}
+
+#[test]
 fn backend_blocks_stack_call_args_from_arg_registers() {
     let stack_arg = VirtualReg(0);
     let mut args = (1..=8).map(Operand::Imm).collect::<Vec<_>>();

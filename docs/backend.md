@@ -64,7 +64,7 @@ Current allocation strategy:
 1. `regalloc.rs` computes liveness for the function through the shared IR data-flow worklist.
 2. `regalloc.rs` computes a register-pressure summary from instruction live sets. Live sets that exceed the allocatable register count add pressure cost to the values they contain, with loop-weighted blocks contributing more.
 3. `regalloc.rs` builds an interference graph over all `VirtualReg` values.
-4. `regalloc.rs` computes a spill cost for each virtual register from weighted uses and definitions. Blocks inside simple layout back-edges are treated as hotter than straight-line blocks.
+4. `regalloc.rs` computes a spill cost for each virtual register from weighted uses and definitions. Blocks inside simple layout back-edges are treated as hotter than straight-line blocks, while cheap rematerializable values such as immediates, labels, and stack-object addresses receive a lower spill cost.
 5. `AllocationHints` collects placement preferences. Ordinary `Move` instructions and virtual-register `Phi` incoming edges create weighted virtual-register affinity edges; function parameters, call arguments, call results, and return values create ABI physical-register affinities.
 6. The allocator conservatively coalesces non-interfering move/phi webs before coloring. A merge is skipped when the classes interfere, when it would block an existing ABI physical-register preference, or when a Briggs-style high-degree check predicts that the merged class is too constrained.
 7. Coalesced classes are sorted by descending spill-cost/pressure/degree priority, with class degree and representative virtual-register id as stable tie-breakers.
@@ -95,7 +95,7 @@ The `a` and `t` registers are caller-saved. The allocator may use `a0-a7` and `t
 2. `CALLEE_SAVED_REGS`: `s0-s11`, used to collect `FunctionAllocation::used_callee_saved`
 3. `ALLOCATABLE_REGS`: `a0-a7`, `t3-t6`, and `s0-s11`, used as the greedy coloring candidates
 
-Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns each spilled virtual register a stack slot, and `emit.rs` loads from or stores to that slot with `sp`-relative addressing when the offset fits, using scratch registers only when the concrete instruction requires materializing an address or value.
+Spilled virtual registers are not assigned stack slots by the allocator itself. Instead, `frame.rs` assigns ordinary spilled virtual registers a stack slot, and `emit.rs` loads from or stores to that slot with `sp`-relative addressing when the offset fits, using scratch registers only when the concrete instruction requires materializing an address or value. Spilled immediates, labels, and stack-object addresses are rematerialized at their use sites instead of receiving stack slots; their pure defining instructions are skipped when the value is not assigned a physical register.
 
 ## 5. Frame Layout
 
