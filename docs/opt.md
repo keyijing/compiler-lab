@@ -354,7 +354,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 5. Mem2Reg only fully promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction. Global handling is deliberately limited to direct scalar load forwarding and keeps global stores visible.
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
 7. Induction-variable strength reduction only handles single-latch affine integer recurrences and does not yet do full induction-variable elimination, exit-value rewriting, or target-aware profitability.
-8. The backend still relies on later assembly peephole cleanup, but register allocation now uses biased coloring for legal `Move`, `Phi` edge-copy, and ABI argument/return-register coalescing before code generation.
+8. The backend still relies on later assembly peephole cleanup, but register allocation now uses pressure-aware conservative coalescing for legal `Move` and `Phi` edge-copy webs, plus ABI argument/return-register preferences, before code generation.
 
 ## 16. Roadmap
 
@@ -365,4 +365,4 @@ The next optimization work should proceed in small, verifiable steps:
 3. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
 4. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
 5. Extend loop-aware optimizations with richer induction-variable simplification, including multiple latches where safe and exit-value rewriting when all uses can be preserved.
-6. Continue improving register allocation with a full coalescing worklist or live-range splitting if biased coloring and spill-cost ordering leave too much copy or spill traffic.
+6. Continue improving register allocation with explicit IR live-range splitting, rematerialization, or a full coalescing worklist if the current conservative coalescing and pressure-aware spill ordering leave too much copy or spill traffic.

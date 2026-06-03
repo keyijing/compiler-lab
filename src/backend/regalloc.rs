@@ -114,33 +114,19 @@ pub fn allocate_program(program: &Program) -> Result<AllocatedProgram, BackendEr
 
 fn allocate_function(function: &Function) -> Result<FunctionAllocation, BackendError> {
     let liveness = analyze_liveness(function)?;
+    let pressure = compute_register_pressure(function, &liveness);
     let graph = build_interference(function, &liveness);
     let spill_costs = compute_spill_costs(function);
-    let move_preferences = collect_move_preferences(function);
-    let mut regs = function.virtual_regs().into_iter().collect::<Vec<_>>();
-    regs.sort_by(|lhs, rhs| compare_allocation_priority(*lhs, *rhs, &graph, &spill_costs));
-
-    let mut locations = HashMap::new();
-    for reg in regs {
-        let neighbor_phys = graph
-            .edges
-            .get(&InterferenceNode::Virtual(reg))
-            .into_iter()
-            .flat_map(|neighbors| neighbors.iter())
-            .filter_map(|neighbor| match neighbor {
-                InterferenceNode::Phys(reg) => Some(*reg),
-                InterferenceNode::Virtual(neighbor) => match locations.get(neighbor) {
-                    Some(RegLocation::Phys(reg)) => Some(*reg),
-                    _ => None,
-                },
-            })
-            .collect::<HashSet<_>>();
-        let location = candidate_registers(reg, &locations, &move_preferences)
-            .into_iter()
-            .find(|candidate| !neighbor_phys.contains(candidate))
-            .map_or(RegLocation::Spill, RegLocation::Phys);
-        locations.insert(reg, location);
-    }
+    let hints = collect_allocation_hints(function);
+    let coalescing = coalesce_registers(function, &graph, &spill_costs, &hints, &pressure);
+    let locations = color_coalesced_classes(
+        function,
+        &graph,
+        &spill_costs,
+        &hints,
+        &pressure,
+        &coalescing,
+    );
 
     let used_callee_saved = CALLEE_SAVED_REGS
         .into_iter()
@@ -163,6 +149,8 @@ struct LivenessAfter {
     entry: LiveRegs,
     insts: HashMap<InstPosition, LiveRegs>,
 }
+
+type RegisterPressure = HashMap<VirtualReg, u32>;
 
 struct LivenessAnalysis;
 
@@ -246,6 +234,95 @@ impl DataflowAnalysis for LivenessAnalysis {
             },
             insts,
         )
+    }
+}
+
+fn compute_register_pressure(function: &Function, liveness: &LivenessAfter) -> RegisterPressure {
+    let block_weights = compute_block_weights(function);
+    let mut pressure = RegisterPressure::default();
+
+    add_pressure_sample(
+        &mut pressure,
+        &liveness.entry,
+        block_weights.first().copied().unwrap_or(1),
+    );
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let block_weight = block_weights[block_index];
+        for inst_index in 0..block.insts.len() {
+            let live_after = liveness
+                .insts
+                .get(&InstPosition(block_index, inst_index))
+                .cloned()
+                .unwrap_or_default();
+            add_pressure_sample(&mut pressure, &live_after, block_weight);
+        }
+    }
+
+    pressure
+}
+
+fn add_pressure_sample(pressure: &mut RegisterPressure, live: &LiveRegs, block_weight: u32) {
+    let Some(excess) = live
+        .len()
+        .checked_sub(ALLOCATABLE_REGS.len())
+        .map(|excess| excess.saturating_add(1))
+    else {
+        return;
+    };
+    let excess = u32::try_from(excess).unwrap_or(u32::MAX);
+    let weighted_excess = block_weight.saturating_mul(excess);
+    for reg in live {
+        let cost = pressure.entry(*reg).or_default();
+        *cost = cost.saturating_add(weighted_excess);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InterferenceNode {
+    Virtual(VirtualReg),
+    Phys(Reg),
+}
+
+#[derive(Default)]
+struct InterferenceGraph {
+    edges: HashMap<InterferenceNode, HashSet<InterferenceNode>>,
+}
+
+impl InterferenceGraph {
+    fn add_node(&mut self, node: InterferenceNode) {
+        self.edges.entry(node).or_default();
+    }
+
+    fn add_edge(&mut self, lhs: InterferenceNode, rhs: InterferenceNode) {
+        if lhs == rhs {
+            self.add_node(lhs);
+            return;
+        }
+        self.edges.entry(lhs).or_default().insert(rhs);
+        self.edges.entry(rhs).or_default().insert(lhs);
+    }
+
+    fn virtual_neighbors(&self, reg: VirtualReg) -> impl Iterator<Item = VirtualReg> + '_ {
+        self.edges
+            .get(&InterferenceNode::Virtual(reg))
+            .into_iter()
+            .flat_map(|neighbors| neighbors.iter())
+            .filter_map(|neighbor| match neighbor {
+                InterferenceNode::Virtual(reg) => Some(*reg),
+                InterferenceNode::Phys(_) => None,
+            })
+    }
+
+    fn physical_neighbors(&self, reg: VirtualReg) -> impl Iterator<Item = Reg> + '_ {
+        self.edges
+            .get(&InterferenceNode::Virtual(reg))
+            .into_iter()
+            .flat_map(|neighbors| neighbors.iter())
+            .filter_map(|neighbor| match neighbor {
+                InterferenceNode::Phys(reg) => Some(*reg),
+                InterferenceNode::Virtual(_) => None,
+            })
     }
 }
 
@@ -346,36 +423,6 @@ fn add_fixed_register_interference(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum InterferenceNode {
-    Virtual(VirtualReg),
-    Phys(Reg),
-}
-
-#[derive(Default)]
-struct InterferenceGraph {
-    edges: HashMap<InterferenceNode, HashSet<InterferenceNode>>,
-}
-
-impl InterferenceGraph {
-    fn add_node(&mut self, node: InterferenceNode) {
-        self.edges.entry(node).or_default();
-    }
-
-    fn add_edge(&mut self, lhs: InterferenceNode, rhs: InterferenceNode) {
-        if lhs == rhs {
-            self.add_node(lhs);
-            return;
-        }
-        self.edges.entry(lhs).or_default().insert(rhs);
-        self.edges.entry(rhs).or_default().insert(lhs);
-    }
-
-    fn degree(&self, node: InterferenceNode) -> usize {
-        self.edges.get(&node).map_or(0, HashSet::len)
-    }
-}
-
 type SpillCosts = HashMap<VirtualReg, u32>;
 
 fn compute_spill_costs(function: &Function) -> SpillCosts {
@@ -437,33 +484,540 @@ fn add_spill_cost(costs: &mut SpillCosts, reg: VirtualReg, weight: u32) {
     *cost = cost.saturating_add(weight);
 }
 
-fn compare_allocation_priority(
+#[derive(Clone, Debug, Default)]
+struct AllocationHints {
+    virtual_affinities: HashMap<(VirtualReg, VirtualReg), u32>,
+    physical_affinities: HashMap<VirtualReg, HashMap<Reg, u32>>,
+}
+
+impl AllocationHints {
+    fn coalesce_edges(&self) -> Vec<CoalesceEdge> {
+        self.virtual_affinities
+            .iter()
+            .map(|((lhs, rhs), weight)| CoalesceEdge {
+                lhs: *lhs,
+                rhs: *rhs,
+                weight: *weight,
+            })
+            .collect()
+    }
+
+    fn add_virtual_affinity(&mut self, lhs: VirtualReg, rhs: VirtualReg, weight: u32) {
+        if lhs == rhs {
+            return;
+        }
+        let key = ordered_reg_pair(lhs, rhs);
+        let weight_slot = self.virtual_affinities.entry(key).or_default();
+        *weight_slot = weight_slot.saturating_add(weight);
+    }
+
+    fn add_physical_affinity(&mut self, reg: VirtualReg, phys: Reg, weight: u32) {
+        let weight_slot = self
+            .physical_affinities
+            .entry(reg)
+            .or_default()
+            .entry(phys)
+            .or_default();
+        *weight_slot = weight_slot.saturating_add(weight);
+    }
+
+    fn physical_preferences(&self, members: &[VirtualReg]) -> HashSet<Reg> {
+        members
+            .iter()
+            .filter_map(|member| self.physical_affinities.get(member))
+            .flat_map(|preferences| preferences.keys().copied())
+            .collect()
+    }
+}
+
+fn collect_allocation_hints(function: &Function) -> AllocationHints {
+    let block_weights = compute_block_weights(function);
+    let label_to_index = function.block_labels();
+    let mut hints = AllocationHints::default();
+    let entry_weight = block_weights.first().copied().unwrap_or(1);
+
+    for (index, param) in function.params.iter().copied().enumerate() {
+        if let Some(arg_reg) = ARG_REGS.get(index).copied() {
+            hints.add_physical_affinity(param, arg_reg, entry_weight);
+        }
+    }
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let block_weight = block_weights[block_index];
+        for inst in &block.insts {
+            match inst {
+                Inst::Move { dst, src } => {
+                    hints.add_virtual_affinity(*dst, *src, block_weight);
+                }
+                Inst::Phi { dst, incoming } => {
+                    for (pred, value) in incoming {
+                        let Operand::Reg(src) = value else {
+                            continue;
+                        };
+                        let weight = label_to_index
+                            .get(pred.as_str())
+                            .map_or(block_weight, |index| block_weights[*index]);
+                        hints.add_virtual_affinity(*dst, *src, weight);
+                    }
+                }
+                Inst::Call { dst, args, .. } => {
+                    for (index, arg) in args.iter().enumerate() {
+                        let Some(arg_reg) = ARG_REGS.get(index).copied() else {
+                            continue;
+                        };
+                        let Operand::Reg(reg) = arg else {
+                            continue;
+                        };
+                        hints.add_physical_affinity(*reg, arg_reg, block_weight);
+                    }
+                    if let Some(dst) = dst {
+                        hints.add_physical_affinity(*dst, Reg::A0, block_weight);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(Terminator::Ret {
+            value: Some(Operand::Reg(reg)),
+        }) = &block.terminator
+        {
+            hints.add_physical_affinity(*reg, Reg::A0, block_weight);
+        }
+    }
+
+    hints
+}
+
+fn ordered_reg_pair(lhs: VirtualReg, rhs: VirtualReg) -> (VirtualReg, VirtualReg) {
+    if lhs.index() <= rhs.index() {
+        (lhs, rhs)
+    } else {
+        (rhs, lhs)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Coalescing {
+    parent: HashMap<VirtualReg, VirtualReg>,
+}
+
+impl Coalescing {
+    fn new(regs: impl IntoIterator<Item = VirtualReg>) -> Self {
+        Self {
+            parent: regs.into_iter().map(|reg| (reg, reg)).collect(),
+        }
+    }
+
+    fn find(&self, reg: VirtualReg) -> VirtualReg {
+        let mut root = reg;
+        while let Some(parent) = self.parent.get(&root).copied() {
+            if parent == root {
+                return root;
+            }
+            root = parent;
+        }
+        reg
+    }
+
+    fn union(&mut self, lhs: VirtualReg, rhs: VirtualReg) {
+        let lhs = self.find(lhs);
+        let rhs = self.find(rhs);
+        if lhs == rhs {
+            return;
+        }
+
+        let (root, child) = if lhs.index() <= rhs.index() {
+            (lhs, rhs)
+        } else {
+            (rhs, lhs)
+        };
+        self.parent.insert(child, root);
+    }
+
+    fn classes(
+        &self,
+        regs: impl IntoIterator<Item = VirtualReg>,
+    ) -> HashMap<VirtualReg, Vec<VirtualReg>> {
+        let mut classes = HashMap::<VirtualReg, Vec<VirtualReg>>::new();
+        for reg in regs {
+            classes.entry(self.find(reg)).or_default().push(reg);
+        }
+        for members in classes.values_mut() {
+            members.sort_by_key(|reg| reg.index());
+        }
+        classes
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoalesceEdge {
     lhs: VirtualReg,
     rhs: VirtualReg,
+    weight: u32,
+}
+
+fn coalesce_registers(
+    function: &Function,
     graph: &InterferenceGraph,
     spill_costs: &SpillCosts,
+    hints: &AllocationHints,
+    pressure: &RegisterPressure,
+) -> Coalescing {
+    let regs = function.virtual_regs();
+    let mut coalescing = Coalescing::new(regs.iter().copied());
+    let mut edges = hints.coalesce_edges();
+    edges.sort_by(|lhs, rhs| {
+        rhs.weight
+            .cmp(&lhs.weight)
+            .then_with(|| lhs.lhs.index().cmp(&rhs.lhs.index()))
+            .then_with(|| lhs.rhs.index().cmp(&rhs.rhs.index()))
+    });
+
+    for edge in edges {
+        if can_coalesce(
+            edge,
+            &regs,
+            graph,
+            spill_costs,
+            hints,
+            pressure,
+            &coalescing,
+        ) {
+            coalescing.union(edge.lhs, edge.rhs);
+        }
+    }
+
+    coalescing
+}
+
+fn can_coalesce(
+    edge: CoalesceEdge,
+    regs: &HashSet<VirtualReg>,
+    graph: &InterferenceGraph,
+    spill_costs: &SpillCosts,
+    hints: &AllocationHints,
+    pressure: &RegisterPressure,
+    coalescing: &Coalescing,
+) -> bool {
+    let lhs = coalescing.find(edge.lhs);
+    let rhs = coalescing.find(edge.rhs);
+    if lhs == rhs {
+        return false;
+    }
+
+    let classes = coalescing.classes(regs.iter().copied());
+    let lhs_members = &classes[&lhs];
+    let rhs_members = &classes[&rhs];
+    if classes_interfere(lhs_members, rhs_members, graph) {
+        return false;
+    }
+    if abi_preference_would_be_blocked(lhs_members, rhs_members, graph, hints) {
+        return false;
+    }
+
+    briggs_allows_merge(
+        lhs_members,
+        rhs_members,
+        graph,
+        coalescing,
+        spill_costs,
+        pressure,
+    )
+}
+
+fn classes_interfere(
+    lhs_members: &[VirtualReg],
+    rhs_members: &[VirtualReg],
+    graph: &InterferenceGraph,
+) -> bool {
+    let rhs = rhs_members.iter().copied().collect::<HashSet<_>>();
+    lhs_members.iter().copied().any(|reg| {
+        graph
+            .virtual_neighbors(reg)
+            .any(|neighbor| rhs.contains(&neighbor))
+    })
+}
+
+fn abi_preference_would_be_blocked(
+    lhs_members: &[VirtualReg],
+    rhs_members: &[VirtualReg],
+    graph: &InterferenceGraph,
+    hints: &AllocationHints,
+) -> bool {
+    let lhs_preferences = hints.physical_preferences(lhs_members);
+    let rhs_preferences = hints.physical_preferences(rhs_members);
+    let lhs_blocked = physical_interferences(lhs_members, graph);
+    let rhs_blocked = physical_interferences(rhs_members, graph);
+
+    lhs_preferences.iter().any(|reg| rhs_blocked.contains(reg))
+        || rhs_preferences.iter().any(|reg| lhs_blocked.contains(reg))
+}
+
+fn physical_interferences(members: &[VirtualReg], graph: &InterferenceGraph) -> HashSet<Reg> {
+    members
+        .iter()
+        .copied()
+        .flat_map(|member| graph.physical_neighbors(member))
+        .collect()
+}
+
+fn briggs_allows_merge(
+    lhs_members: &[VirtualReg],
+    rhs_members: &[VirtualReg],
+    graph: &InterferenceGraph,
+    coalescing: &Coalescing,
+    spill_costs: &SpillCosts,
+    pressure: &RegisterPressure,
+) -> bool {
+    let mut members = lhs_members.to_vec();
+    members.extend_from_slice(rhs_members);
+    let blocked = physical_interferences(&members, graph);
+    let available = ALLOCATABLE_REGS
+        .iter()
+        .filter(|reg| !blocked.contains(reg))
+        .count();
+    if available == 0 {
+        return false;
+    }
+
+    let high_degree_neighbors = class_virtual_neighbors(&members, graph, coalescing)
+        .into_iter()
+        .filter(|neighbor| {
+            class_degree_score(*neighbor, graph, coalescing, spill_costs, pressure) >= available
+        })
+        .count();
+    high_degree_neighbors < available
+}
+
+fn class_virtual_neighbors(
+    members: &[VirtualReg],
+    graph: &InterferenceGraph,
+    coalescing: &Coalescing,
+) -> HashSet<VirtualReg> {
+    let member_roots = members
+        .iter()
+        .copied()
+        .map(|member| coalescing.find(member))
+        .collect::<HashSet<_>>();
+    members
+        .iter()
+        .copied()
+        .flat_map(|member| graph.virtual_neighbors(member))
+        .map(|neighbor| coalescing.find(neighbor))
+        .filter(|neighbor| !member_roots.contains(neighbor))
+        .collect()
+}
+
+fn class_degree_score(
+    root: VirtualReg,
+    graph: &InterferenceGraph,
+    coalescing: &Coalescing,
+    spill_costs: &SpillCosts,
+    pressure: &RegisterPressure,
+) -> usize {
+    let pressure_bonus = pressure.get(&root).copied().unwrap_or_default();
+    let spill_bonus = spill_costs.get(&root).copied().unwrap_or_default();
+    class_degree(root, graph, coalescing)
+        .saturating_add(usize::from((pressure_bonus > 0) || (spill_bonus > 1)))
+}
+
+fn color_coalesced_classes(
+    function: &Function,
+    graph: &InterferenceGraph,
+    spill_costs: &SpillCosts,
+    hints: &AllocationHints,
+    pressure: &RegisterPressure,
+    coalescing: &Coalescing,
+) -> HashMap<VirtualReg, RegLocation> {
+    let regs = function.virtual_regs();
+    let classes = coalescing.classes(regs.iter().copied());
+    let mut roots = classes.keys().copied().collect::<Vec<_>>();
+    roots.sort_by(|lhs, rhs| {
+        compare_class_allocation_priority(
+            *lhs,
+            *rhs,
+            &classes,
+            graph,
+            spill_costs,
+            pressure,
+            coalescing,
+        )
+    });
+
+    let mut class_locations = HashMap::<VirtualReg, RegLocation>::new();
+    for root in roots {
+        let members = &classes[&root];
+        let unavailable =
+            unavailable_registers_for_class(root, members, graph, coalescing, &class_locations);
+        let location =
+            candidate_registers_for_class(root, members, hints, coalescing, &class_locations)
+                .into_iter()
+                .find(|candidate| !unavailable.contains(candidate))
+                .map_or(RegLocation::Spill, RegLocation::Phys);
+        class_locations.insert(root, location);
+    }
+
+    let mut locations = HashMap::new();
+    for (root, members) in classes {
+        let location = class_locations
+            .get(&root)
+            .copied()
+            .unwrap_or(RegLocation::Spill);
+        for member in members {
+            locations.insert(member, location);
+        }
+    }
+    locations
+}
+
+fn unavailable_registers_for_class(
+    root: VirtualReg,
+    members: &[VirtualReg],
+    graph: &InterferenceGraph,
+    coalescing: &Coalescing,
+    class_locations: &HashMap<VirtualReg, RegLocation>,
+) -> HashSet<Reg> {
+    let mut unavailable = physical_interferences(members, graph);
+    for member in members {
+        for neighbor in graph.virtual_neighbors(*member) {
+            let neighbor_root = coalescing.find(neighbor);
+            if neighbor_root == root {
+                continue;
+            }
+            if let Some(RegLocation::Phys(reg)) = class_locations.get(&neighbor_root) {
+                unavailable.insert(*reg);
+            }
+        }
+    }
+    unavailable
+}
+
+fn compare_class_allocation_priority(
+    lhs: VirtualReg,
+    rhs: VirtualReg,
+    classes: &HashMap<VirtualReg, Vec<VirtualReg>>,
+    graph: &InterferenceGraph,
+    spill_costs: &SpillCosts,
+    pressure: &RegisterPressure,
+    coalescing: &Coalescing,
 ) -> std::cmp::Ordering {
-    let lhs_cost = u64::from(spill_costs.get(&lhs).copied().unwrap_or(1).max(1));
-    let rhs_cost = u64::from(spill_costs.get(&rhs).copied().unwrap_or(1).max(1));
-    let lhs_degree = graph_degree_score(graph, lhs);
-    let rhs_degree = graph_degree_score(graph, rhs);
-    let lhs_score = lhs_cost.saturating_mul(rhs_degree);
-    let rhs_score = rhs_cost.saturating_mul(lhs_degree);
+    let lhs_cost = class_cost(lhs, classes, spill_costs, pressure).max(1);
+    let rhs_cost = class_cost(rhs, classes, spill_costs, pressure).max(1);
+    let lhs_degree = class_degree(lhs, graph, coalescing);
+    let rhs_degree = class_degree(rhs, graph, coalescing);
+    let lhs_degree_score = u64::try_from(lhs_degree).unwrap_or(u64::MAX - 1);
+    let rhs_degree_score = u64::try_from(rhs_degree).unwrap_or(u64::MAX - 1);
+    let lhs_score = lhs_cost.saturating_mul(rhs_degree_score.saturating_add(1));
+    let rhs_score = rhs_cost.saturating_mul(lhs_degree_score.saturating_add(1));
 
     match lhs_score.cmp(&rhs_score) {
         std::cmp::Ordering::Greater => std::cmp::Ordering::Less,
         std::cmp::Ordering::Less => std::cmp::Ordering::Greater,
-        std::cmp::Ordering::Equal => graph
-            .degree(InterferenceNode::Virtual(rhs))
-            .cmp(&graph.degree(InterferenceNode::Virtual(lhs)))
+        std::cmp::Ordering::Equal => rhs_degree
+            .cmp(&lhs_degree)
             .then_with(|| lhs.index().cmp(&rhs.index())),
     }
 }
 
-fn graph_degree_score(graph: &InterferenceGraph, reg: VirtualReg) -> u64 {
-    u64::try_from(graph.degree(InterferenceNode::Virtual(reg)))
-        .unwrap_or(u64::MAX - 1)
-        .saturating_add(1)
+fn class_cost(
+    root: VirtualReg,
+    classes: &HashMap<VirtualReg, Vec<VirtualReg>>,
+    spill_costs: &SpillCosts,
+    pressure: &RegisterPressure,
+) -> u64 {
+    classes
+        .get(&root)
+        .into_iter()
+        .flat_map(|members| members.iter())
+        .map(|member| {
+            u64::from(spill_costs.get(member).copied().unwrap_or(1))
+                .saturating_add(u64::from(pressure.get(member).copied().unwrap_or_default()))
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+fn class_degree(root: VirtualReg, graph: &InterferenceGraph, coalescing: &Coalescing) -> usize {
+    let mut degree = HashSet::<InterferenceNode>::new();
+    for (node, neighbors) in &graph.edges {
+        let InterferenceNode::Virtual(reg) = node else {
+            continue;
+        };
+        if coalescing.find(*reg) != root {
+            continue;
+        }
+        for neighbor in neighbors {
+            match neighbor {
+                InterferenceNode::Virtual(reg) => {
+                    let neighbor_root = coalescing.find(*reg);
+                    if neighbor_root != root {
+                        degree.insert(InterferenceNode::Virtual(neighbor_root));
+                    }
+                }
+                InterferenceNode::Phys(reg) => {
+                    degree.insert(InterferenceNode::Phys(*reg));
+                }
+            }
+        }
+    }
+    degree.len()
+}
+
+fn candidate_registers_for_class(
+    root: VirtualReg,
+    members: &[VirtualReg],
+    hints: &AllocationHints,
+    coalescing: &Coalescing,
+    class_locations: &HashMap<VirtualReg, RegLocation>,
+) -> Vec<Reg> {
+    let mut candidates = ALLOCATABLE_REGS.to_vec();
+    candidates.sort_by(|lhs, rhs| {
+        class_preference_score(*rhs, root, members, hints, coalescing, class_locations)
+            .cmp(&class_preference_score(
+                *lhs,
+                root,
+                members,
+                hints,
+                coalescing,
+                class_locations,
+            ))
+            .then_with(|| reg_priority(*lhs).cmp(&reg_priority(*rhs)))
+    });
+    candidates
+}
+
+fn class_preference_score(
+    candidate: Reg,
+    root: VirtualReg,
+    members: &[VirtualReg],
+    hints: &AllocationHints,
+    coalescing: &Coalescing,
+    class_locations: &HashMap<VirtualReg, RegLocation>,
+) -> u32 {
+    let physical_score = members
+        .iter()
+        .filter_map(|member| hints.physical_affinities.get(member))
+        .filter_map(|preferences| preferences.get(&candidate).copied())
+        .fold(0_u32, u32::saturating_add);
+    let virtual_score = hints
+        .virtual_affinities
+        .iter()
+        .filter_map(|((lhs, rhs), weight)| {
+            let lhs_root = coalescing.find(*lhs);
+            let rhs_root = coalescing.find(*rhs);
+            let partner = match (lhs_root == root, rhs_root == root) {
+                (true, false) => rhs_root,
+                (false, true) => lhs_root,
+                _ => return None,
+            };
+            match class_locations.get(&partner) {
+                Some(RegLocation::Phys(assigned)) if *assigned == candidate => Some(*weight),
+                _ => None,
+            }
+        })
+        .fold(0_u32, u32::saturating_add);
+
+    physical_score.saturating_add(virtual_score)
 }
 
 fn compute_block_weights(function: &Function) -> Vec<u32> {
@@ -487,139 +1041,6 @@ fn compute_block_weights(function: &Function) -> Vec<u32> {
         .into_iter()
         .map(|depth| 10_u32.saturating_pow(depth))
         .collect()
-}
-
-type MovePreferences = HashMap<VirtualReg, HashMap<MovePreference, u32>>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MovePreference {
-    Virtual(VirtualReg),
-    Phys(Reg),
-}
-
-fn collect_move_preferences(function: &Function) -> MovePreferences {
-    let block_weights = compute_block_weights(function);
-    let label_to_index = function.block_labels();
-    let mut preferences = MovePreferences::new();
-    let entry_weight = block_weights.first().copied().unwrap_or(1);
-
-    for (index, param) in function.params.iter().copied().enumerate() {
-        if let Some(arg_reg) = ARG_REGS.get(index).copied() {
-            add_phys_preference(&mut preferences, param, arg_reg, entry_weight);
-        }
-    }
-
-    for (block_index, block) in function.blocks.iter().enumerate() {
-        let block_weight = block_weights[block_index];
-        for inst in &block.insts {
-            match inst {
-                Inst::Move { dst, src } => {
-                    add_move_preference(&mut preferences, *dst, *src, block_weight);
-                }
-                Inst::Phi { dst, incoming } => {
-                    for (pred, value) in incoming {
-                        let Operand::Reg(src) = value else {
-                            continue;
-                        };
-                        let weight = label_to_index
-                            .get(pred.as_str())
-                            .map_or(block_weight, |index| block_weights[*index]);
-                        add_move_preference(&mut preferences, *dst, *src, weight);
-                    }
-                }
-                Inst::Call { dst, args, .. } => {
-                    for (index, arg) in args.iter().enumerate() {
-                        let Some(arg_reg) = ARG_REGS.get(index).copied() else {
-                            continue;
-                        };
-                        let Operand::Reg(reg) = arg else {
-                            continue;
-                        };
-                        add_phys_preference(&mut preferences, *reg, arg_reg, block_weight);
-                    }
-                    if let Some(dst) = dst {
-                        add_phys_preference(&mut preferences, *dst, Reg::A0, block_weight);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(Terminator::Ret {
-            value: Some(Operand::Reg(reg)),
-        }) = &block.terminator
-        {
-            add_phys_preference(&mut preferences, *reg, Reg::A0, block_weight);
-        }
-    }
-
-    preferences
-}
-
-fn add_move_preference(
-    preferences: &mut MovePreferences,
-    lhs: VirtualReg,
-    rhs: VirtualReg,
-    weight: u32,
-) {
-    if lhs == rhs {
-        return;
-    }
-    add_preference_edge(preferences, lhs, MovePreference::Virtual(rhs), weight);
-    add_preference_edge(preferences, rhs, MovePreference::Virtual(lhs), weight);
-}
-
-fn add_phys_preference(preferences: &mut MovePreferences, reg: VirtualReg, phys: Reg, weight: u32) {
-    add_preference_edge(preferences, reg, MovePreference::Phys(phys), weight);
-}
-
-fn add_preference_edge(
-    preferences: &mut MovePreferences,
-    reg: VirtualReg,
-    preference: MovePreference,
-    weight: u32,
-) {
-    let weight_slot = preferences
-        .entry(reg)
-        .or_default()
-        .entry(preference)
-        .or_default();
-    *weight_slot = weight_slot.saturating_add(weight);
-}
-
-fn candidate_registers(
-    reg: VirtualReg,
-    locations: &HashMap<VirtualReg, RegLocation>,
-    move_preferences: &MovePreferences,
-) -> Vec<Reg> {
-    let mut candidates = ALLOCATABLE_REGS.to_vec();
-    let preferences = move_preferences.get(&reg);
-    candidates.sort_by(|lhs, rhs| {
-        preference_score(*rhs, preferences, locations)
-            .cmp(&preference_score(*lhs, preferences, locations))
-            .then_with(|| reg_priority(*lhs).cmp(&reg_priority(*rhs)))
-    });
-    candidates
-}
-
-fn preference_score(
-    candidate: Reg,
-    preferences: Option<&HashMap<MovePreference, u32>>,
-    locations: &HashMap<VirtualReg, RegLocation>,
-) -> u32 {
-    preferences.map_or(0, |preferences| {
-        preferences
-            .iter()
-            .filter_map(|(preference, weight)| match preference {
-                MovePreference::Phys(phys) if *phys == candidate => Some(*weight),
-                MovePreference::Virtual(reg) => match locations.get(reg) {
-                    Some(RegLocation::Phys(assigned)) if *assigned == candidate => Some(*weight),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .fold(0_u32, u32::saturating_add)
-    })
 }
 
 fn reg_priority(reg: Reg) -> usize {
