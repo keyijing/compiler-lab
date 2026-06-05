@@ -703,6 +703,18 @@ impl Analyzer {
                         self.expect_condition_type(&operand_attr.ty, operand.span)?;
                         (Type::bool(), false)
                     }
+                    UnaryOp::AddressOf => {
+                        if !operand_attr.is_lvalue {
+                            return Err(SemanticError {
+                                kind: SemanticErrorKind::InvalidUnaryOperand {
+                                    op: *op,
+                                    found: operand_attr.ty,
+                                },
+                                span: operand.span,
+                            });
+                        }
+                        (Type::Pointer(Box::new(operand_attr.ty)), false)
+                    }
                     UnaryOp::Deref => match operand_attr.ty {
                         Type::Pointer(pointee) => (*pointee, true),
                         found => {
@@ -717,6 +729,7 @@ impl Analyzer {
                     UnaryOp::Positive => operand_attr.value,
                     UnaryOp::Negative => operand_attr.value.and_then(|value| value.checked_neg()),
                     UnaryOp::Not => operand_attr.value.map(|value| i64::from(value == 0)),
+                    UnaryOp::AddressOf => None,
                     UnaryOp::Deref => None,
                 };
                 (

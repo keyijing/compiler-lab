@@ -104,6 +104,10 @@ mod ast_tests {
             Some(UnaryOp::Not)
         );
         assert_eq!(
+            UnaryOp::from_token_kind(&TokenKind::Ampersand),
+            Some(UnaryOp::AddressOf)
+        );
+        assert_eq!(
             UnaryOp::from_token_kind(&TokenKind::Star),
             Some(UnaryOp::Deref)
         );
@@ -236,7 +240,7 @@ mod lexer_tests {
 
     #[test]
     fn lex_basic_program() {
-        let tokens = Lexer::tokenize("const bool flag = true && false;").unwrap();
+        let tokens = Lexer::tokenize("const bool flag = true && false; int *p = &value;").unwrap();
         let kinds = tokens
             .into_iter()
             .map(|token| token.kind)
@@ -252,6 +256,13 @@ mod lexer_tests {
                 TokenKind::BoolLiteral(true),
                 TokenKind::AndAnd,
                 TokenKind::BoolLiteral(false),
+                TokenKind::Semicolon,
+                TokenKind::KwInt,
+                TokenKind::Star,
+                TokenKind::Identifier("p".into()),
+                TokenKind::Assign,
+                TokenKind::Ampersand,
+                TokenKind::Identifier("value".into()),
                 TokenKind::Semicolon,
             ]
         );
@@ -318,9 +329,9 @@ mod lexer_tests {
     }
 
     #[test]
-    fn reject_lone_logical_operator_character() {
-        let error = Lexer::tokenize("a & b").unwrap_err();
-        assert_eq!(error.kind, LexErrorKind::UnexpectedCharacter('&'));
+    fn reject_lone_logical_or_character() {
+        let error = Lexer::tokenize("a | b").unwrap_err();
+        assert_eq!(error.kind, LexErrorKind::UnexpectedCharacter('|'));
     }
 
     #[test]
@@ -412,6 +423,21 @@ mod parser_tests {
         match expr.kind {
             ExprKind::Unary {
                 op: UnaryOp::Deref,
+                operand,
+            } => {
+                assert!(matches!(operand.kind, ExprKind::Index { .. }));
+            }
+            other => panic!("unexpected expression: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_address_of_as_unary_operator() {
+        let expr = test_support::parse_complete_expression("&values[0]").unwrap();
+
+        match expr.kind {
+            ExprKind::Unary {
+                op: UnaryOp::AddressOf,
                 operand,
             } => {
                 assert!(matches!(operand.kind, ExprKind::Index { .. }));

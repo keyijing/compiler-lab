@@ -97,7 +97,7 @@ The parser currently handles:
 8. `while`.
 9. `break`, `continue`, and `return`.
 10. Expression statements, including empty `;`.
-11. Expressions with identifiers, integer literals, boolean literals, grouping, unary operators, binary operators, function calls, indexing, and pointer dereference.
+11. Expressions with identifiers, integer literals, boolean literals, grouping, unary operators, binary operators, function calls, indexing, pointer dereference, and address-of.
 
 Declarator behavior:
 
@@ -125,7 +125,8 @@ Current unary operators:
 1. `+`
 2. `-`
 3. `!`
-4. `*` for pointer dereference
+4. `&` for address-of
+5. `*` for pointer dereference
 
 Precedence overview, from lowest to highest:
 

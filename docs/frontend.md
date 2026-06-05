@@ -81,7 +81,7 @@ Lexing behavior:
 5. the lexer validates only literal spelling and leaves numeric conversion to semantic analysis
 6. end of input is represented by iterator termination, not by an EOF token
 
-`next_token` is the internal dispatcher: it skips trivia, checks for end of input, then routes to identifier, number, or punctuation/operator handling. Two-character operators such as `==`, `!=`, `<=`, `>=`, `&&`, and `||` are recognized with one-character lookahead.
+`next_token` is the internal dispatcher: it skips trivia, checks for end of input, then routes to identifier, number, or punctuation/operator handling. Two-character operators such as `==`, `!=`, `<=`, `>=`, `&&`, and `||` are recognized with one-character lookahead; single `&` is a unary address-of token, while lone `|` remains invalid.
 
 Current lexical errors:
 
@@ -109,7 +109,7 @@ The supported syntax surface includes:
 4. function parameters and block bodies
 5. `if` / `else`, `while`, `break`, `continue`, and `return`
 6. expression statements, including empty statements
-7. unary, binary, call, index, assignment, and comma expressions
+7. unary, binary, call, index, assignment, and comma expressions, including pointer dereference and address-of
 
 Expression parsing uses precedence climbing. Assignment is right-associative; the other current binary operators are left-associative. Calls and indexing bind tighter than unary operators, and unary operators bind tighter than binary operators.
 

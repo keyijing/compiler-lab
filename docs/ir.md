@@ -146,12 +146,13 @@ Function declarations create callable global bindings but do not produce IR func
 
 1. scalar variables live in `Object` storage and materialize through explicit `Load`
 2. arrays decay to pointer values by materializing object or global addresses
-3. pointer and array indexing lowers to scaled multiply plus add
-4. short-circuit `&&` and `||` lower through control flow
-5. calls keep argument operands ordered for the backend ABI pass
-6. function values materialize as the address of their label, using `LoadSource::Label`
-7. constant expression results come from semantic `Analysis` values instead of recomputing or reparsing them during IR generation
-8. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
+3. unary address-of materializes the address of an lvalue using the same place-address helper as array decay
+4. pointer and array indexing lowers to scaled multiply plus add
+5. short-circuit `&&` and `||` lower through control flow
+6. calls keep argument operands ordered for the backend ABI pass
+7. function values materialize as the address of their label, using `LoadSource::Label`
+8. constant expression results come from semantic `Analysis` values instead of recomputing or reparsing them during IR generation
+9. array initializers arrive from sema as a flat list of `InitItem::Expr` and `InitItem::Zero` entries
 
 When expression lowering finds `Attributes::value`, it still lowers the expression normally so side effects such as assignment, comma-left operands, and calls are preserved. The final `TypedValue` returned to the parent expression is then replaced with the constant immediate. This lets `(x = 1) + 2` store into `x` while returning the immediate result `3`.
 

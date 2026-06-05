@@ -739,6 +739,14 @@ impl IrGenerator {
             let place = self.lower_deref_place(operand, span)?;
             return self.materialize_place(place, span);
         }
+        if op == UnaryOp::AddressOf {
+            let place = self.lower_place(operand)?;
+            let operand = Operand::Reg(self.place_addr_reg(&place.place)?);
+            return Ok(TypedValue {
+                ty: Type::Pointer(Box::new(place.ty)),
+                operand,
+            });
+        }
 
         let operand = self.lower_value(operand)?;
         let value = match op {
@@ -764,11 +772,15 @@ impl IrGenerator {
                 Operand::Reg(dst)
             }
             UnaryOp::Deref => unreachable!("dereference is handled before rvalue materialization"),
+            UnaryOp::AddressOf => {
+                unreachable!("address-of is handled before rvalue materialization")
+            }
         };
         Ok(TypedValue {
             ty: match op {
                 UnaryOp::Not => Type::bool(),
                 UnaryOp::Deref => unreachable!("dereference is handled before result typing"),
+                UnaryOp::AddressOf => unreachable!("address-of is handled before result typing"),
                 _ => Type::int(),
             },
             operand: value,

@@ -49,6 +49,7 @@ pub enum TokenKind {
     Greater,
     GreaterEq,
     Not,
+    Ampersand,
     AndAnd,
     OrOr,
 
@@ -110,6 +111,7 @@ impl TokenKind {
             Self::Greater => ">",
             Self::GreaterEq => ">=",
             Self::Not => "!",
+            Self::Ampersand => "&",
             Self::AndAnd => "&&",
             Self::OrOr => "||",
             Self::Comma => ",",

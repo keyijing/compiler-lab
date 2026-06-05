@@ -37,7 +37,7 @@ EqualityExp   ::= RelationalExp {("==" | "!=") RelationalExp};
 RelationalExp ::= AddExp {("<" | "<=" | ">" | ">=") AddExp};
 AddExp        ::= MulExp {("+" | "-") MulExp};
 MulExp        ::= UnaryExp {("*" | "/" | "%") UnaryExp};
-UnaryExp      ::= ("+" | "-" | "!" | "*") UnaryExp | PostfixExp;
+UnaryExp      ::= ("+" | "-" | "!" | "&" | "*") UnaryExp | PostfixExp;
 PostfixExp    ::= PrimaryExp {CallSuffix | IndexSuffix};
 CallSuffix    ::= "(" [AssignmentExp {"," AssignmentExp}] ")";
 IndexSuffix   ::= "[" Exp "]";

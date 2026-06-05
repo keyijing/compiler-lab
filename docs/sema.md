@@ -264,7 +264,16 @@ Result behavior:
 2. assignment expressions inherit the right-hand side constant value when it is known
 3. comma expressions inherit the right-hand side `Attributes`, including constant value
 
-### 7.3 Pointer Dereference
+### 7.3 Address-Of
+
+Unary `&` is checked as address-of:
+
+1. the operand must be an lvalue
+2. the result type is `Type::Pointer` to the operand type
+3. the result is not an lvalue
+4. address-of does not produce a foldable compile-time value
+
+### 7.4 Pointer Dereference
 
 Unary `*` is checked as pointer dereference:
 
@@ -273,7 +282,7 @@ Unary `*` is checked as pointer dereference:
 3. the result is an lvalue, so forms such as `*values = 2` are assignable when the pointee type is mutable
 4. dereference does not produce a foldable compile-time value
 
-### 7.4 Array Length Resolution
+### 7.5 Array Length Resolution
 
 Array lengths are analyzed during type construction:
 

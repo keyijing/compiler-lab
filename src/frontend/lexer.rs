@@ -166,13 +166,7 @@ impl<'src> Lexer<'src> {
                 if self.consume_if('&') {
                     TokenKind::AndAnd
                 } else {
-                    return Err(LexError {
-                        kind: LexErrorKind::UnexpectedCharacter('&'),
-                        span: Span {
-                            start,
-                            end: self.position,
-                        },
-                    });
+                    TokenKind::Ampersand
                 }
             }
             '|' => {

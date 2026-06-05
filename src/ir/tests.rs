@@ -250,6 +250,16 @@ fn lower_pointer_dereference() {
 }
 
 #[test]
+fn lower_address_of_lvalues() {
+    let ir = lower("int main() { int value = 1; int *ptr = &value; *ptr = 4; return value; }");
+
+    assert!(ir.contains("source value: 4 bytes"));
+    assert!(ir.contains("source ptr: 4 bytes"));
+    assert!(ir.contains("addr value"));
+    assert!(ir.contains("store 4"));
+}
+
+#[test]
 fn lower_indexing_with_typed_pointer_ops() {
     let ir = lower("int pick(int values[], int matrix[][2]) { return values[1] + matrix[1][1]; }");
 

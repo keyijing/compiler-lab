@@ -727,6 +727,46 @@ fn allow_dereferencing_pointer_params() {
 }
 
 #[test]
+fn allow_taking_addresses_of_lvalues() {
+    let tokens =
+        Lexer::tokenize("int main() { int value = 1; int *ptr = &value; return *ptr; }").unwrap();
+    let unit = parse_comp_unit(tokens).unwrap();
+    let (ast, analysis) = analyze_comp_unit(&unit).unwrap();
+
+    let CompUnitItem::FuncDef(func) = &ast.items[0] else {
+        panic!("expected normalized function");
+    };
+    let BlockItem::Decl(ptr_decl) = &func.body.items[1] else {
+        panic!("expected pointer declaration");
+    };
+    let init = ptr_decl
+        .init
+        .as_ref()
+        .expect("expected pointer initializer");
+    let [InitItem::Expr(expr)] = init.items.as_slice() else {
+        panic!("expected expression initializer");
+    };
+    let attr = analysis.expr_attributes(expr).unwrap();
+
+    assert_eq!(attr.ty, Type::Pointer(Box::new(Type::int())));
+    assert!(!attr.is_lvalue);
+    assert_eq!(attr.value, None);
+}
+
+#[test]
+fn reject_taking_addresses_of_non_lvalues() {
+    let error = analyze_err("int main() { int *ptr = &(1 + 2); return 0; }");
+
+    assert_eq!(
+        error.kind,
+        SemanticErrorKind::InvalidUnaryOperand {
+            op: UnaryOp::AddressOf,
+            found: Type::int(),
+        }
+    );
+}
+
+#[test]
 fn reject_dereferencing_non_pointer_values() {
     let error = analyze_err("int main() { int value; return *value; }");
 
