@@ -13,7 +13,7 @@ let program = lab::opt::optimize_program(raw);
 
 Raw IR preserves the operand order produced by lowering. Canonicalization for commutative binary expressions belongs to optimization, where CSE compares value-numbered operands instead of rewriting IR construction.
 
-The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads to SSA values, propagates integer constants, simplifies local identity instructions, folds local affine algebraic chains, eliminates common pure expressions, performs loop-invariant code motion and induction-variable strength reduction, and deletes instructions whose results cannot affect observable behavior.
+The optimizer is intentionally conservative. It preserves the IR data model, removes unreachable control-flow structure, promotes safe scalar memory reads and forwards provable memory values to SSA values, propagates integer constants, simplifies local identity instructions, folds local affine algebraic chains, eliminates common pure expressions, performs loop-invariant code motion and induction-variable strength reduction, and deletes instructions whose results cannot affect observable behavior.
 
 ## 2. Source Layout
 
@@ -42,7 +42,7 @@ Responsibilities:
 1. `mod.rs`: module declarations and public optimization entry re-export
 2. `cleanup.rs`: CFG cleanup over `ir::Program`
 3. `constprop.rs`: IR-level constant propagation and constant folding
-4. `mem2reg.rs`: promotion of safe scalar source objects and direct scalar global loads to SSA virtual registers
+4. `mem2reg.rs`: promotion of safe scalar source objects and forwarding of provable scalar memory loads to SSA virtual registers
 5. `phi.rs`: redundant `Phi` simplification into ordinary copy or load instructions
 6. `simplify.rs`: local instruction simplification
 7. `algebraic_simplify.rs`: local affine algebraic simplification for expressions shaped like `imm1 * Reg + imm2`
@@ -64,7 +64,7 @@ Responsibilities:
 2. remove empty blocks that only forward through an unconditional `Jump`
 3. simplify branches whose true and false successors are the same block
 4. merge linear single-predecessor blocks
-5. promote safe scalar source object loads and safe direct scalar global loads to SSA virtual registers
+5. promote safe scalar source object loads and forward safe scalar memory loads to SSA virtual registers
 6. split conditional edges that feed `Phi` nodes
 7. constant propagation and folding
 8. local instruction simplification
@@ -127,7 +127,7 @@ Branch simplification can expose unreachable blocks. Because the pipeline runs t
 
 ## 6. Mem2Reg
 
-`mem2reg.rs` promotes safe scalar memory reads into SSA virtual registers. It first handles local source `Object` storage, then handles direct scalar global loads. Shared helper routines for phi register allocation and operand assignment live at the end of the file.
+`mem2reg.rs` promotes safe scalar memory reads into SSA virtual registers. It first handles local source `Object` storage, then forwards scalar loads from any memory location whose base and byte offset can be proven from pointer facts. Shared helper routines for phi register allocation and operand assignment live at the end of the file.
 
 For local objects, the pass promotes word-sized `Object` storage into SSA virtual registers when the object's address is never materialized with `AddrOf`. The pass only runs on objects that still have direct object loads, stores, or zeros; objects with partial-width `Zero` operations are left in memory.
 
@@ -139,9 +139,9 @@ Because phi placement is data-flow based rather than dominance-frontier/liveness
 
 This pass does not remove entries from `Function::objects` directly. Later cleanup prunes source objects that no remaining IR instruction references, so optimized IR dumps do not list stack objects that frame layout will never allocate.
 
-For globals, mem2reg performs conservative direct-load forwarding rather than full global store promotion. It tracks only scalar globals initialized as a single `.word` or 4-byte `.zero` entry. In `main`, the tracked entry value starts from the global initializer; in other functions, the entry value starts unknown because external callers may observe or establish arbitrary global state before entry.
+For other memory, mem2reg performs conservative load forwarding rather than full store promotion. It models word-sized memory places as a global, local object, or unknown SSA base-register plus a byte offset. Pointer facts are derived from `LoadSource::Label`, `AddrOf`, copies, and constant `Add`/`Sub` offsets; unresolved indirect addresses can still be tracked by their exact SSA base register and memory offset, such as repeated `0(R1)` loads.
 
-Direct `Store` and 4-byte `Zero` instructions to the tracked global update the current value, and later direct `LoadSource::Address(Address::Global(_))` loads can be rewritten to a move, immediate load, or phi value. A direct load from the tracked global also makes the post-load value known as that load's destination register, so repeated loads after an invalidating call can still forward to the first reload. The original global stores and zeros remain in the IR because global memory is externally visible. Indirect memory stores and zeros invalidate the tracked global value unless the address base is known to come from a distinct global label or a local source object; calls not proven pure still invalidate tracked global values. When all known predecessor values at a merge disagree, the pass inserts a `Phi`; when any predecessor value is unknown, the merged value is unknown and loads stay in memory until a direct load establishes a new known value.
+Direct and resolved indirect `Store` instructions update the tracked memory value when they write the exact word-sized place, and 4-byte `Zero` instructions update it to immediate zero. Later direct or resolved indirect loads from that same place can be rewritten to a move, immediate load, or phi value. A memory load also makes the post-load value known as that load's destination register, so repeated loads after an invalidating operation can still forward to the first reload. Global and indirect stores remain in the IR because memory effects can be observable; this phase only removes loads. Stores, zeros, or calls that may touch the tracked place but cannot be proven exact invalidate the tracked value. When all known predecessor values at a merge disagree, the pass inserts a `Phi`; when any predecessor value is unknown, the merged value is unknown and loads stay in memory until a load or exact write establishes a new known value.
 
 ## 7. Phi Simplification
 

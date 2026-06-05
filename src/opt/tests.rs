@@ -2139,6 +2139,334 @@ fn forwards_global_load_across_indirect_store_to_distinct_global_base() {
 }
 
 #[test]
+fn forwards_global_load_after_indirect_store_to_same_global_base() {
+    let ptr = VirtualReg(1);
+    let loaded = VirtualReg(2);
+    let program = program_with_globals(
+        vec![scalar_global("g", 0)],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: ptr,
+                    src: LoadSource::Label("g".into()),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: ptr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(9),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Global("g".into())),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            src: LoadSource::Address(Address::Global(label)),
+            ..
+        } if label == "g"
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(9))
+        })
+    );
+}
+
+#[test]
+fn forwards_indirect_load_from_matching_global_offset() {
+    let ptr = VirtualReg(1);
+    let addr = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let program = program_with_globals(
+        vec![Global {
+            section: Section::Bss,
+            align: 2,
+            label: "arr".into(),
+            data: vec![Data::Zero(16)],
+        }],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: ptr,
+                    src: LoadSource::Label("arr".into()),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: addr,
+                    lhs: Operand::Reg(ptr),
+                    rhs: Operand::Imm(4),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: addr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(7),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Mem(Mem {
+                        base: ptr,
+                        offset: 4,
+                    })),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(_)),
+        } if *dst == loaded
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Imm(7))
+        })
+    );
+}
+
+#[test]
+fn keeps_indirect_load_from_distinct_global_offset() {
+    let ptr = VirtualReg(1);
+    let addr = VirtualReg(2);
+    let loaded = VirtualReg(3);
+    let program = program_with_globals(
+        vec![Global {
+            section: Section::Bss,
+            align: 2,
+            label: "arr".into(),
+            data: vec![Data::Zero(16)],
+        }],
+        vec![Block {
+            label: "entry".into(),
+            insts: vec![
+                Inst::Load {
+                    dst: ptr,
+                    src: LoadSource::Label("arr".into()),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: addr,
+                    lhs: Operand::Reg(ptr),
+                    rhs: Operand::Imm(4),
+                },
+                Inst::Store {
+                    dst: Address::Mem(Mem {
+                        base: addr,
+                        offset: 0,
+                    }),
+                    src: Operand::Imm(7),
+                },
+                Inst::Load {
+                    dst: loaded,
+                    src: LoadSource::Address(Address::Mem(Mem {
+                        base: ptr,
+                        offset: 0,
+                    })),
+                },
+            ],
+            terminator: Some(Terminator::Ret {
+                value: Some(Operand::Reg(loaded)),
+            }),
+        }],
+    );
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(Mem { offset: 0, .. })),
+        } if *dst == loaded
+    )));
+}
+
+#[test]
+fn forwards_repeated_indirect_load_from_same_unknown_base() {
+    let ptr = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Load {
+                dst: first,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+            Inst::Load {
+                dst: second,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.push(ptr);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(Mem { base, offset: 0 })),
+        } if *dst == first && *base == ptr
+    )));
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(_)),
+        } if *dst == second
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn forwards_unknown_base_load_across_distinct_offset_store() {
+    let ptr = VirtualReg(1);
+    let first = VirtualReg(2);
+    let second = VirtualReg(3);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Load {
+                dst: first,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+            Inst::Store {
+                dst: Address::Mem(Mem {
+                    base: ptr,
+                    offset: 4,
+                }),
+                src: Operand::Imm(9),
+            },
+            Inst::Load {
+                dst: second,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.push(ptr);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(_)),
+        } if *dst == second
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(first))
+        })
+    );
+}
+
+#[test]
+fn keeps_unknown_base_load_after_store_through_different_unknown_base() {
+    let ptr = VirtualReg(1);
+    let other = VirtualReg(2);
+    let first = VirtualReg(3);
+    let second = VirtualReg(4);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Load {
+                dst: first,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+            Inst::Store {
+                dst: Address::Mem(Mem {
+                    base: other,
+                    offset: 0,
+                }),
+                src: Operand::Imm(9),
+            },
+            Inst::Load {
+                dst: second,
+                src: LoadSource::Address(Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                })),
+            },
+        ],
+        terminator: Some(Terminator::Ret {
+            value: Some(Operand::Reg(second)),
+        }),
+    }]);
+    program.functions[0].params.extend([ptr, other]);
+
+    let program = optimize_program(program);
+    let block = &program.functions[0].blocks[0];
+
+    assert!(block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(Mem { base, offset: 0 })),
+        } if *dst == second && *base == ptr
+    )));
+}
+
+#[test]
 fn keeps_global_load_after_indirect_store_through_unknown_base() {
     let ptr = VirtualReg(1);
     let loaded = VirtualReg(2);
@@ -2354,7 +2682,7 @@ fn removes_overwritten_object_stores() {
 }
 
 #[test]
-fn keeps_object_store_read_through_materialized_address() {
+fn forwards_object_store_to_materialized_address_load() {
     let x = object(1, "x");
     let value = VirtualReg(1);
     let ptr = VirtualReg(2);
@@ -2390,20 +2718,19 @@ fn keeps_object_store_read_through_materialized_address() {
     let program = optimize_program(program);
     let block = &program.functions[0].blocks[0];
 
-    assert!(matches!(
-        block.insts.as_slice(),
-        [
-            Inst::Store {
-                dst: Address::Object(_),
-                src: Operand::Reg(reg),
-            },
-            Inst::AddrOf { dst, .. },
-            Inst::Load {
-                src: LoadSource::Address(Address::Mem(_)),
-                ..
-            },
-        ] if *reg == value && *dst == ptr
-    ));
+    assert!(!block.insts.iter().any(|inst| matches!(
+        inst,
+        Inst::Load {
+            src: LoadSource::Address(Address::Mem(_)),
+            ..
+        }
+    )));
+    assert_eq!(
+        block.terminator,
+        Some(Terminator::Ret {
+            value: Some(Operand::Reg(value))
+        })
+    );
 }
 
 #[test]
@@ -2848,7 +3175,7 @@ fn promotes_object_with_maybe_uninitialized_load() {
 }
 
 #[test]
-fn indirect_stores_invalidate_object_constants() {
+fn forwards_indirect_object_store_to_direct_load() {
     let x = object(1, "x");
     let ptr = VirtualReg(1);
     let loaded = VirtualReg(2);
@@ -2886,12 +3213,12 @@ fn indirect_stores_invalidate_object_constants() {
     let program = optimize_program(program);
     let block = &program.functions[0].blocks[0];
 
-    assert!(matches!(
+    assert_eq!(
         block.terminator,
         Some(Terminator::Ret {
-            value: Some(Operand::Reg(reg))
-        }) if reg == loaded
-    ));
+            value: Some(Operand::Imm(9))
+        })
+    );
 }
 
 #[test]

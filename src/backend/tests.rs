@@ -169,8 +169,9 @@ fn lower_call_and_save_ra() {
 
 #[test]
 fn lower_global_and_indexing_to_riscv() {
-    let asm =
-        lower("const int g = 1; int main() { int values[3]; values[1] = g; return values[1]; }");
+    let asm = lower(
+        "const int g = 1; int main(int i) { int values[3]; values[1] = g; return values[i]; }",
+    );
 
     assert!(asm.contains(".data"));
     assert!(asm.contains("g:"));
