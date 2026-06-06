@@ -225,22 +225,52 @@ fn lower_affine_address_inst(
     affine_regs: &HashMap<VirtualReg, Affine>,
     next_reg: &mut u32,
 ) -> Option<Vec<Inst>> {
-    let Inst::Load {
-        dst,
-        src: LoadSource::Address(Address::Mem(mem)),
-    } = inst
-    else {
-        return None;
+    let mut prefix = Vec::new();
+    let replacement = match inst {
+        Inst::Load {
+            dst,
+            src: LoadSource::Address(Address::Mem(mem)),
+        } => Inst::Load {
+            dst: *dst,
+            src: LoadSource::Address(Address::Mem(lower_affine_mem(
+                mem.clone(),
+                use_counts,
+                affine_regs,
+                next_reg,
+                &mut prefix,
+            )?)),
+        },
+        Inst::Store {
+            dst: Address::Mem(mem),
+            src,
+        } => Inst::Store {
+            dst: Address::Mem(lower_affine_mem(
+                mem.clone(),
+                use_counts,
+                affine_regs,
+                next_reg,
+                &mut prefix,
+            )?),
+            src: src.clone(),
+        },
+        Inst::Zero {
+            dst: Address::Mem(mem),
+            size,
+        } => Inst::Zero {
+            dst: Address::Mem(lower_affine_mem(
+                mem.clone(),
+                use_counts,
+                affine_regs,
+                next_reg,
+                &mut prefix,
+            )?),
+            size: *size,
+        },
+        _ => return None,
     };
 
-    let mut prefix = Vec::new();
-    let mem = lower_affine_mem(mem.clone(), use_counts, affine_regs, next_reg, &mut prefix)?;
-    let mut insts = prefix;
-    insts.push(Inst::Load {
-        dst: *dst,
-        src: LoadSource::Address(Address::Mem(mem)),
-    });
-    Some(insts)
+    prefix.push(replacement);
+    Some(prefix)
 }
 
 fn lower_affine_mem(

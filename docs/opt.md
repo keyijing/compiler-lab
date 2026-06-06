@@ -212,7 +212,7 @@ R3 = add R2, 8  ->  R3 = add R2, 8
 
 For affine forms that require both a scaled base and an offset, the pass only materializes a new scaled register when the source affine register being consumed is used once. This keeps the transformation from adding extra work for values that still need the original form elsewhere. Later DCE removes the now-dead intermediate definition when the rewrite is profitable at the IR level.
 
-The pass also rewrites indirect load addresses. If a load is shaped like `Load imm(reg)` and `reg` is known as `k * base + b`, it can become `Load imm + b(k * base)`. When a register already holds `k * base`, the pass reuses it as the memory base. Otherwise, it materializes that scaled base only for a single-use affine source. The folded memory offset must still fit the backend's signed 12-bit load/store immediate range, so the rewrite is skipped unless `imm + b` is in `[-2048, 2047]`.
+The pass also rewrites indirect memory addresses on loads, stores, and zeroing operations. If a memory access is shaped like `imm(reg)` and `reg` is known as `k * base + b`, it can become `imm + b(k * base)`. When a register already holds `k * base`, the pass reuses it as the memory base. Otherwise, it materializes that scaled base only for a single-use affine source. The folded memory offset must still fit the backend's signed 12-bit load/store immediate range, so the rewrite is skipped unless `imm + b` is in `[-2048, 2047]`.
 
 Affine tracking is local to one basic block. The pass does not look through `Phi` nodes, calls, memory loads, or non-arithmetic operations, and it does not try to prove global profitability through register-pressure analysis. It is intended as a conservative canonicalization step before CSE, copy propagation, and DCE.
 

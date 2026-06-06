@@ -1746,6 +1746,45 @@ fn algebraic_simplify_folds_affine_offset_into_load_address() {
 }
 
 #[test]
+fn algebraic_simplify_folds_affine_offset_into_store_address() {
+    let base = VirtualReg(1);
+    let ptr = VirtualReg(2);
+    let mut program = program_with_blocks(vec![Block {
+        label: "entry".into(),
+        insts: vec![
+            Inst::Binary {
+                op: BinaryOp::Add,
+                dst: ptr,
+                lhs: Operand::Reg(base),
+                rhs: Operand::Imm(4),
+            },
+            Inst::Store {
+                dst: Address::Mem(Mem {
+                    base: ptr,
+                    offset: 0,
+                }),
+                src: Operand::Imm(2),
+            },
+        ],
+        terminator: Some(Terminator::Ret { value: None }),
+    }]);
+    program.functions[0].params.push(base);
+
+    let program = optimize_program(program);
+
+    assert!(matches!(
+        program.functions[0].blocks[0].insts.as_slice(),
+        [Inst::Store {
+            dst: Address::Mem(Mem {
+                base: store_base,
+                offset: 4,
+            }),
+            src: Operand::Imm(2),
+        }] if *store_base == base
+    ));
+}
+
+#[test]
 fn algebraic_simplify_materializes_scaled_load_base_for_single_use_affine_reg() {
     let src = VirtualReg(1);
     let offset = VirtualReg(2);
