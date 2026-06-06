@@ -33,19 +33,24 @@ struct BasicInduction {
     reg: VirtualReg,
     init: Operand,
     step: i32,
-    latch: usize,
+    latches: Vec<InductionLatch>,
+}
+
+#[derive(Clone, Debug)]
+struct InductionLatch {
+    block: usize,
     update_reg: VirtualReg,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Affine {
     iv: VirtualReg,
-    scale: i32,
-    offset: InvariantOffset,
+    scale: InvariantExpr,
+    offset: InvariantExpr,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-struct InvariantOffset {
+struct InvariantExpr {
     constant: i32,
     terms: Vec<InvariantTerm>,
 }
@@ -72,7 +77,7 @@ fn reduce_loop(function: &mut Function, loop_info: &LoopInfo, next_reg: &mut u32
         return false;
     };
     let predecessors = &cfg.predecessors[&loop_info.header];
-    if predecessors.len() != 2 {
+    if predecessors.len() < 2 {
         return false;
     }
 
@@ -85,7 +90,7 @@ fn reduce_loop(function: &mut Function, loop_info: &LoopInfo, next_reg: &mut u32
     let def_insts = loop_def_insts(function, loop_info);
     let update_regs = inductions
         .iter()
-        .map(|induction| induction.update_reg)
+        .flat_map(|induction| induction.latches.iter().map(|latch| latch.update_reg))
         .collect::<HashSet<_>>();
     let candidates = candidates(
         function,
@@ -105,13 +110,11 @@ fn reduce_loop(function: &mut Function, loop_info: &LoopInfo, next_reg: &mut u32
     let preheader_label = function.blocks[loop_info.preheader.0].label.clone();
 
     for candidate in candidates {
-        let Some(delta) = candidate.induction.step.checked_mul(candidate.affine.scale) else {
+        let Some(delta) = candidate.affine.scale.scale(candidate.induction.step) else {
             continue;
         };
 
         let reduced = VirtualReg(*next_reg);
-        *next_reg += 1;
-        let reduced_next = VirtualReg(*next_reg);
         *next_reg += 1;
 
         let Some(init) = lower_initial_value(
@@ -123,19 +126,31 @@ fn reduce_loop(function: &mut Function, loop_info: &LoopInfo, next_reg: &mut u32
         ) else {
             continue;
         };
-        let latch_label = function.blocks[candidate.induction.latch].label.clone();
+        let Some(delta) = lower_invariant_offset(
+            function,
+            loop_info.preheader.0,
+            Operand::Imm(0),
+            &delta,
+            next_reg,
+        ) else {
+            continue;
+        };
+        let mut incoming = PhiIncoming::from([(preheader_label.clone(), init)]);
+        for latch in &candidate.induction.latches {
+            let reduced_next = VirtualReg(*next_reg);
+            *next_reg += 1;
+            let latch_label = function.blocks[latch.block].label.clone();
+            incoming.insert(latch_label, Operand::Reg(reduced_next));
+            latch_updates
+                .entry(latch.block)
+                .or_default()
+                .push(add_operand_inst(reduced_next, reduced, delta.clone()));
+        }
         header_phis.push(Inst::Phi {
             dst: reduced,
-            incoming: PhiIncoming::from([
-                (preheader_label.clone(), init),
-                (latch_label, Operand::Reg(reduced_next)),
-            ]),
+            incoming,
         });
 
-        latch_updates
-            .entry(candidate.induction.latch)
-            .or_default()
-            .push(add_const_inst(reduced_next, reduced, delta));
         replacements.insert(candidate.dst, reduced);
     }
 
@@ -162,13 +177,16 @@ fn basic_inductions(
         .copied()
         .filter(|pred| pred.0 != loop_info.preheader.0)
         .collect::<Vec<_>>();
-    let [latch] = loop_predecessors.as_slice() else {
+    if loop_predecessors.is_empty() {
         return Vec::new();
-    };
-    if !matches!(
-        function.blocks[latch.0].terminator,
-        Some(Terminator::Jump { ref target }) if target == &function.blocks[loop_info.header.0].label
-    ) {
+    }
+    if loop_predecessors.iter().any(|latch| {
+        !matches!(
+            function.blocks[latch.0].terminator,
+            Some(Terminator::Jump { ref target })
+                if target == &function.blocks[loop_info.header.0].label
+        )
+    }) {
         return Vec::new();
     }
 
@@ -180,12 +198,25 @@ fn basic_inductions(
                 return None;
             };
             let init = incoming.get(preheader_label)?.clone();
-            let latch_value = incoming.get(&function.blocks[latch.0].label)?;
-            let Operand::Reg(update_reg) = latch_value else {
-                return None;
-            };
-            let update = find_def(function, loop_info, *update_reg)?;
-            let step = induction_step(update, *dst)?;
+            let mut step = None;
+            let mut latches = Vec::new();
+            for latch in &loop_predecessors {
+                let latch_value = incoming.get(&function.blocks[latch.0].label)?;
+                let Operand::Reg(update_reg) = latch_value else {
+                    return None;
+                };
+                let update = find_def(function, loop_info, *update_reg)?;
+                let latch_step = induction_step(update, *dst)?;
+                if step.is_some_and(|step| step != latch_step) {
+                    return None;
+                }
+                step = Some(latch_step);
+                latches.push(InductionLatch {
+                    block: latch.0,
+                    update_reg: *update_reg,
+                });
+            }
+            let step = step?;
             if step == 0 {
                 return None;
             }
@@ -193,8 +224,7 @@ fn basic_inductions(
                 reg: *dst,
                 init,
                 step,
-                latch: latch.0,
-                update_reg: *update_reg,
+                latches,
             })
         })
         .collect()
@@ -227,7 +257,7 @@ fn candidates(
                 else {
                     continue;
                 };
-                if affine.scale == 0 || (affine.scale == 1 && affine.offset.is_zero()) {
+                if affine.scale.is_zero() || (affine.scale.is_one() && affine.offset.is_zero()) {
                     continue;
                 }
                 if seen.insert((dst, affine.clone())) {
@@ -306,8 +336,8 @@ fn inst_affine(
             ..
         } => Some(Affine {
             iv,
-            scale: 0,
-            offset: InvariantOffset::constant(*value),
+            scale: InvariantExpr::zero(),
+            offset: InvariantExpr::constant(*value),
         }),
         Inst::Phi { .. }
         | Inst::Load { .. }
@@ -328,8 +358,8 @@ fn operand_affine(
     match operand {
         Operand::Imm(value) => Some(Affine {
             iv,
-            scale: 0,
-            offset: InvariantOffset::constant(*value),
+            scale: InvariantExpr::zero(),
+            offset: InvariantExpr::constant(*value),
         }),
         Operand::Reg(reg) => reg_affine(*reg, iv, def_insts, value_facts, visiting),
     }
@@ -345,15 +375,15 @@ fn reg_affine(
     if reg == iv {
         return Some(Affine {
             iv,
-            scale: 1,
-            offset: InvariantOffset::zero(),
+            scale: InvariantExpr::constant(1),
+            offset: InvariantExpr::zero(),
         });
     }
     if value_facts.is_invariant_reg(reg) {
         return Some(Affine {
             iv,
-            scale: 0,
-            offset: InvariantOffset::reg(reg),
+            scale: InvariantExpr::zero(),
+            offset: InvariantExpr::reg(reg),
         });
     }
     if !visiting.insert(reg) {
@@ -373,14 +403,14 @@ impl Affine {
         }
         Some(Self {
             iv: self.iv,
-            scale: self.scale.checked_add(rhs.scale)?,
+            scale: self.scale.add(&rhs.scale)?,
             offset: self.offset.add(&rhs.offset)?,
         })
     }
 
     fn sub(self, rhs: Self) -> Option<Self> {
         self.add(Self {
-            scale: rhs.scale.checked_neg()?,
+            scale: rhs.scale.scale(-1)?,
             offset: rhs.offset.scale(-1)?,
             ..rhs
         })
@@ -390,31 +420,29 @@ impl Affine {
         if self.iv != rhs.iv {
             return None;
         }
-        if let Some(value) = self.constant_value() {
-            rhs.scale_by(value)
-        } else if let Some(value) = rhs.constant_value() {
-            self.scale_by(value)
+        if self.is_invariant() {
+            rhs.scale_by_expr(&self.offset)
+        } else if rhs.is_invariant() {
+            self.scale_by_expr(&rhs.offset)
         } else {
             None
         }
     }
 
-    fn constant_value(&self) -> Option<i32> {
-        (self.scale == 0)
-            .then(|| self.offset.constant_value())
-            .flatten()
+    fn is_invariant(&self) -> bool {
+        self.scale.is_zero()
     }
 
-    fn scale_by(self, value: i32) -> Option<Self> {
+    fn scale_by_expr(self, value: &InvariantExpr) -> Option<Self> {
         Some(Self {
             iv: self.iv,
-            scale: self.scale.checked_mul(value)?,
-            offset: self.offset.scale(value)?,
+            scale: self.scale.mul(value)?,
+            offset: self.offset.mul(value)?,
         })
     }
 }
 
-impl InvariantOffset {
+impl InvariantExpr {
     fn zero() -> Self {
         Self::default()
     }
@@ -435,6 +463,10 @@ impl InvariantOffset {
 
     fn is_zero(&self) -> bool {
         self.constant == 0 && self.terms.is_empty()
+    }
+
+    fn is_one(&self) -> bool {
+        self.constant == 1 && self.terms.is_empty()
     }
 
     fn constant_value(&self) -> Option<i32> {
@@ -470,6 +502,16 @@ impl InvariantOffset {
         result.normalize()
     }
 
+    fn mul(&self, rhs: &Self) -> Option<Self> {
+        if let Some(value) = self.constant_value() {
+            rhs.scale(value)
+        } else if let Some(value) = rhs.constant_value() {
+            self.scale(value)
+        } else {
+            None
+        }
+    }
+
     fn normalize(mut self) -> Option<Self> {
         self.terms.sort_by_key(|term| term.reg.index());
         let mut terms: Vec<InvariantTerm> = Vec::new();
@@ -500,7 +542,7 @@ fn lower_initial_value(
     affine: Affine,
     next_reg: &mut u32,
 ) -> Option<Operand> {
-    let init = scale_initial_operand(function, preheader, init, affine.scale, next_reg)?;
+    let init = scale_initial_operand(function, preheader, init, &affine.scale, next_reg)?;
     lower_invariant_offset(function, preheader, init, &affine.offset, next_reg)
 }
 
@@ -508,18 +550,44 @@ fn scale_initial_operand(
     function: &mut Function,
     preheader: usize,
     init: Operand,
-    scale: i32,
+    scale: &InvariantExpr,
     next_reg: &mut u32,
 ) -> Option<Operand> {
+    if let Some(scale) = scale.constant_value() {
+        return match init {
+            Operand::Imm(value) => Some(Operand::Imm(value.checked_mul(scale)?)),
+            Operand::Reg(reg) if scale == 1 => Some(Operand::Reg(reg)),
+            Operand::Reg(reg) => {
+                let dst = VirtualReg(*next_reg);
+                *next_reg += 1;
+                function.blocks[preheader]
+                    .insts
+                    .push(scale_inst(dst, reg, scale));
+                Some(Operand::Reg(dst))
+            }
+        };
+    }
+
     match init {
-        Operand::Imm(value) => Some(Operand::Imm(value.checked_mul(scale)?)),
-        Operand::Reg(reg) if scale == 1 => Some(Operand::Reg(reg)),
+        Operand::Imm(0) => Some(Operand::Imm(0)),
+        Operand::Imm(value) => {
+            let scaled = scale.scale(value)?;
+            lower_invariant_offset(function, preheader, Operand::Imm(0), &scaled, next_reg)
+        }
         Operand::Reg(reg) => {
+            let scale =
+                lower_invariant_offset(function, preheader, Operand::Imm(0), scale, next_reg)?;
+            let Operand::Reg(scale) = scale else {
+                return Some(Operand::Imm(0));
+            };
             let dst = VirtualReg(*next_reg);
             *next_reg += 1;
-            function.blocks[preheader]
-                .insts
-                .push(scale_inst(dst, reg, scale));
+            function.blocks[preheader].insts.push(Inst::Binary {
+                op: BinaryOp::Mul,
+                dst,
+                lhs: Operand::Reg(reg),
+                rhs: Operand::Reg(scale),
+            });
             Some(Operand::Reg(dst))
         }
     }
@@ -529,7 +597,7 @@ fn lower_invariant_offset(
     function: &mut Function,
     preheader: usize,
     base: Operand,
-    offset: &InvariantOffset,
+    offset: &InvariantExpr,
     next_reg: &mut u32,
 ) -> Option<Operand> {
     let mut value = match base {
@@ -753,5 +821,14 @@ fn add_const_inst(dst: VirtualReg, base: VirtualReg, offset: i32) -> Inst {
         dst,
         lhs: Operand::Reg(base),
         rhs: Operand::Imm(offset),
+    }
+}
+
+fn add_operand_inst(dst: VirtualReg, base: VirtualReg, offset: Operand) -> Inst {
+    Inst::Binary {
+        op: BinaryOp::Add,
+        dst,
+        lhs: Operand::Reg(base),
+        rhs: offset,
     }
 }

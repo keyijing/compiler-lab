@@ -695,6 +695,217 @@ fn strength_reduces_scaled_induction_with_invariant_offset() {
 }
 
 #[test]
+fn strength_reduces_induction_with_invariant_scale() {
+    let limit = VirtualReg(1);
+    let stride = VirtualReg(2);
+    let index = VirtualReg(3);
+    let cond = VirtualReg(4);
+    let scaled = VirtualReg(5);
+    let next_index = VirtualReg(6);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "loop"),
+        Block {
+            label: "loop".into(),
+            insts: vec![
+                Inst::Phi {
+                    dst: index,
+                    incoming: PhiIncoming::from([
+                        ("entry".into(), Operand::Imm(0)),
+                        ("body".into(), Operand::Reg(next_index)),
+                    ]),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Lt,
+                    dst: cond,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(limit),
+                },
+            ],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "body".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        Block {
+            label: "body".into(),
+            insts: vec![
+                Inst::Binary {
+                    op: BinaryOp::Mul,
+                    dst: scaled,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(stride),
+                },
+                Inst::Store {
+                    dst: Address::Global("sink".into()),
+                    src: Operand::Reg(scaled),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: next_index,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Imm(1),
+                },
+            ],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+    program.functions[0].params.extend([limit, stride]);
+
+    let program = optimize_program(program);
+    let function = &program.functions[0];
+    let body = function
+        .blocks
+        .iter()
+        .find(|block| block.label == "body")
+        .unwrap();
+
+    assert!(!function.blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Binary { dst, .. } if *dst == scaled))
+    }));
+    assert!(body.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Binary {
+                op: BinaryOp::Add,
+                lhs: Operand::Reg(_),
+                rhs: Operand::Reg(reg),
+                ..
+            } if *reg == stride
+        )
+    }));
+    assert!(body.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            Inst::Store {
+                dst: Address::Global(label),
+                src: Operand::Reg(reg),
+            } if label == "sink" && *reg != scaled
+        )
+    }));
+}
+
+#[test]
+fn strength_reduces_invariant_scale_with_multiple_latches() {
+    let limit = VirtualReg(1);
+    let stride = VirtualReg(2);
+    let flag = VirtualReg(3);
+    let index = VirtualReg(4);
+    let cond = VirtualReg(5);
+    let scaled = VirtualReg(6);
+    let next_skip = VirtualReg(7);
+    let next_body = VirtualReg(8);
+    let mut program = program_with_blocks(vec![
+        empty_jump("entry", "loop"),
+        Block {
+            label: "loop".into(),
+            insts: vec![
+                Inst::Phi {
+                    dst: index,
+                    incoming: PhiIncoming::from([
+                        ("entry".into(), Operand::Imm(0)),
+                        ("skip".into(), Operand::Reg(next_skip)),
+                        ("body".into(), Operand::Reg(next_body)),
+                    ]),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Lt,
+                    dst: cond,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(limit),
+                },
+            ],
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(cond)),
+                then_bb: "dispatch".into(),
+                else_bb: "exit".into(),
+            }),
+        },
+        Block {
+            label: "dispatch".into(),
+            insts: Vec::new(),
+            terminator: Some(Terminator::Branch {
+                cond: BranchCond::Truthy(Operand::Reg(flag)),
+                then_bb: "skip".into(),
+                else_bb: "body".into(),
+            }),
+        },
+        Block {
+            label: "skip".into(),
+            insts: vec![Inst::Binary {
+                op: BinaryOp::Add,
+                dst: next_skip,
+                lhs: Operand::Reg(index),
+                rhs: Operand::Imm(1),
+            }],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        Block {
+            label: "body".into(),
+            insts: vec![
+                Inst::Binary {
+                    op: BinaryOp::Mul,
+                    dst: scaled,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Reg(stride),
+                },
+                Inst::Store {
+                    dst: Address::Global("sink".into()),
+                    src: Operand::Reg(scaled),
+                },
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    dst: next_body,
+                    lhs: Operand::Reg(index),
+                    rhs: Operand::Imm(1),
+                },
+            ],
+            terminator: Some(Terminator::Jump {
+                target: "loop".into(),
+            }),
+        },
+        ret("exit", 0),
+    ]);
+    program.functions[0].params.extend([limit, stride, flag]);
+
+    let program = optimize_program(program);
+    let function = &program.functions[0];
+
+    assert!(!function.blocks.iter().any(|block| {
+        block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::Binary { dst, .. } if *dst == scaled))
+    }));
+    for label in ["skip", "body"] {
+        let block = function
+            .blocks
+            .iter()
+            .find(|block| block.label == label)
+            .unwrap();
+        assert!(block.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                Inst::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Operand::Reg(_),
+                    rhs: Operand::Reg(reg),
+                    ..
+                } if *reg == stride
+            )
+        }));
+    }
+}
+
+#[test]
 fn cleanup_removes_objects_not_referenced_by_insts() {
     let unused = object(1, "unused");
     let loaded = object(2, "loaded");

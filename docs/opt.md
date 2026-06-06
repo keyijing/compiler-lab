@@ -263,8 +263,8 @@ Induction-variable strength reduction in `induction.rs` reuses the same natural-
 The pass is deliberately narrow. It only rewrites loops that already have:
 
 1. a direct preheader jump into the loop header
-2. exactly two header predecessors: the preheader and one in-loop latch
-3. a latch block that jumps directly back to the header
+2. one preheader predecessor plus one or more in-loop latches
+3. latch blocks that jump directly back to the header
 
 A basic induction variable is recognized as a header `Phi` whose preheader incoming value is the initial value and whose latch incoming value is defined in the loop as:
 
@@ -275,6 +275,7 @@ iv.next = sub iv, step
 ```
 
 The step must be a non-zero immediate. This covers the common SSA loop shape produced after mem2reg, phi simplification, and cleanup.
+When a loop has multiple latch predecessors, all latch incoming values for a basic induction variable must use the same non-zero immediate step.
 
 After finding basic induction variables, the pass scans definitions inside the loop and recognizes affine expressions relative to each induction variable:
 
@@ -282,7 +283,7 @@ After finding basic induction variables, the pass scans definitions inside the l
 derived = scale * iv + invariant_offset
 ```
 
-The affine recognizer follows `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on the induction variable. The offset may contain constants and virtual registers not defined by the loop, so values such as `iv + param` and `(iv + param) * 4` are treated as derived induction variables. Loop-local expressions whose operands are all invariant can also contribute to the offset when they reduce to constants and loop-external registers. Multiplication is still limited to scaling an affine value by a proven integer constant; products such as `iv * param` are not rewritten. All scale, offset, and update-delta arithmetic is checked; if an immediate calculation would overflow, the candidate is skipped. Candidates are also skipped when they are the induction update register itself, when the derived value has no loop use, or when the expression is just the original `iv`.
+The affine recognizer follows `Move`, immediate `Load`, and `Add`, `Sub`, or `Mul` instructions where at most one side depends on the induction variable. The offset may contain constants and virtual registers not defined by the loop, so values such as `iv + param`, `(iv + param) * 4`, and `iv * stride` are treated as derived induction variables when `stride` is loop-invariant. Loop-local expressions whose operands are all invariant can also contribute to the offset when they reduce to constants and loop-external registers. Multiplication can scale an affine value by a proven invariant expression as long as the result stays linear in invariant registers; products that would require multiplying two independent invariant registers are skipped. All scale, offset, and update-delta arithmetic is checked; if an immediate calculation would overflow, the candidate is skipped. Candidates are also skipped when they are the induction update register itself, when the derived value has no loop use, or when the expression is just the original `iv`.
 
 For each accepted derived value, the pass creates a new reduced induction variable:
 
@@ -328,7 +329,7 @@ body:
   jump loop
 ```
 
-This reduces per-iteration multiplication into addition while preserving strict SSA form. The pass does not currently insert missing preheaders, handle multiple latches, perform loop-exit canonical induction-variable elimination, or use a register-pressure/profitability model.
+This reduces per-iteration multiplication into addition while preserving strict SSA form. The pass does not currently insert missing preheaders, handle latches with different update steps, perform loop-exit canonical induction-variable elimination, or use a register-pressure/profitability model.
 
 ## 14. Dead Code Elimination
 
@@ -353,7 +354,7 @@ The optimizer is intentionally conservative, and several existing passes still l
 4. CSE has a narrow PRE-style merge-phi extension, but it does not perform full partial redundancy elimination for values that are available on only some paths or first become useful in later descendant blocks.
 5. Mem2Reg only fully promotes word-sized local objects whose address never escapes. It does not split aggregate objects or promote independent fields inside larger storage, and its unpruned phi placement can leave extra copy traffic compared with a dominance-frontier construction. Global handling is deliberately limited to direct scalar load forwarding and keeps global stores visible.
 6. LICM currently uses existing preheaders instead of inserting new loop guards or preheaders.
-7. Induction-variable strength reduction only handles single-latch affine integer recurrences and does not yet do full induction-variable elimination, exit-value rewriting, or target-aware profitability.
+7. Induction-variable strength reduction only handles affine integer recurrences with direct latches that share one immediate step, and does not yet do full induction-variable elimination, exit-value rewriting, or target-aware profitability.
 8. The backend still relies on later assembly peephole cleanup, but register allocation now uses pressure-aware conservative coalescing for legal `Move` and `Phi` edge-copy webs, plus ABI argument/return-register preferences, before code generation. Spilled immediates, labels, and stack-object addresses are rematerialized instead of stored in spill slots.
 
 ## 16. Roadmap
@@ -364,5 +365,5 @@ The next optimization work should proceed in small, verifiable steps:
 2. Add a sparse conditional constant propagation pass, then decide whether it should replace or complement the current dense constant propagation.
 3. Strengthen alias-aware memory forwarding and dead-store elimination for direct object and global accesses without weakening observable side effects.
 4. Add SROA for local aggregate objects, feeding the resulting scalar pieces back into mem2reg.
-5. Extend loop-aware optimizations with richer induction-variable simplification, including multiple latches where safe and exit-value rewriting when all uses can be preserved.
+5. Extend loop-aware optimizations with richer induction-variable simplification, including latch-specific steps where safe and exit-value rewriting when all uses can be preserved.
 6. Continue improving register allocation with explicit IR live-range splitting, broader rematerialization, or a full coalescing worklist if the current conservative coalescing and pressure-aware spill ordering leave too much copy or spill traffic.

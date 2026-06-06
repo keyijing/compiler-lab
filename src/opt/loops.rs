@@ -33,7 +33,7 @@ impl LoopAnalysis {
 
     pub fn natural_loops(&self) -> Vec<LoopInfo> {
         let mut loops = Vec::new();
-        let mut seen = HashSet::new();
+        let mut back_edges = HashMap::<BlockPosition, Vec<BlockPosition>>::new();
 
         for (tail, successors) in &self.cfg.successors {
             for header in successors {
@@ -41,30 +41,30 @@ impl LoopAnalysis {
                     continue;
                 }
 
-                let blocks = self.collect_natural_loop(*header, *tail);
-                let outside_predecessors = self.cfg.predecessors[header]
-                    .iter()
-                    .copied()
-                    .filter(|pred| !blocks.contains(pred))
-                    .collect::<Vec<_>>();
-                if outside_predecessors.len() != 1 {
-                    continue;
-                }
-
-                let loop_info = LoopInfo {
-                    header: *header,
-                    preheader: outside_predecessors[0],
-                    blocks,
-                };
-                let key = (
-                    loop_info.header,
-                    loop_info.preheader,
-                    loop_info.sorted_blocks(),
-                );
-                if seen.insert(key) {
-                    loops.push(loop_info);
-                }
+                back_edges.entry(*header).or_default().push(*tail);
             }
+        }
+
+        for (header, tails) in back_edges {
+            let mut blocks = HashSet::from([header]);
+            for tail in tails {
+                blocks.extend(self.collect_natural_loop(header, tail));
+            }
+
+            let outside_predecessors = self.cfg.predecessors[&header]
+                .iter()
+                .copied()
+                .filter(|pred| !blocks.contains(pred))
+                .collect::<Vec<_>>();
+            if outside_predecessors.len() != 1 {
+                continue;
+            }
+
+            loops.push(LoopInfo {
+                header,
+                preheader: outside_predecessors[0],
+                blocks,
+            });
         }
 
         loops.sort_by_key(|loop_info| loop_info.blocks.len());
