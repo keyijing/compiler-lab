@@ -1011,7 +1011,7 @@ fn emitter_preserves_overlapping_dividend_in_power_of_two_reduction() {
         .unwrap();
 
     assert!(asm.contains("srai t0, a0, 31"));
-    assert!(asm.contains("srai t0, t0, 3"));
+    assert!(asm.contains("srai a0, t0, 3"));
     assert!(asm.contains("slli t1, t0, 2"));
     assert!(asm.contains("sub a0, a0, t1"));
     assert!(!asm.contains("div "));

@@ -1580,7 +1580,7 @@ fn emit_signed_div_power_of_two_quotient(
         rs2: bias,
     });
     out.push(AsmInst::Srai {
-        rd: bias,
+        rd: dst,
         rs: bias,
         imm: power.shift,
     });
@@ -1589,10 +1589,8 @@ fn emit_signed_div_power_of_two_quotient(
         out.push(AsmInst::Sub {
             rd: dst,
             rs1: Reg::Zero,
-            rs2: bias,
+            rs2: dst,
         });
-    } else if bias != dst {
-        out.push(AsmInst::Mv { rd: dst, rs: bias });
     }
 }
 
